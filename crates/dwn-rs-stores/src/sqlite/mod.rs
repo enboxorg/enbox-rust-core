@@ -3,6 +3,7 @@ use dwn_rs_core::errors::StoreError;
 pub mod conn;
 mod data_migrations;
 pub mod data_store;
+pub mod did_resolution_cache;
 pub mod event_log;
 pub mod message_store;
 mod migrations;
@@ -14,6 +15,7 @@ pub mod store;
 mod sync_ledger;
 
 pub use self::conn::SqliteConnection;
+pub use self::did_resolution_cache::SqliteDidResolutionCache;
 #[doc(hidden)]
 #[deprecated(note = "Use DurableEventLog instead")]
 pub use self::event_log::SqliteEventLog;
