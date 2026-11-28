@@ -87,19 +87,36 @@ the surrounding network/runtime policy until it is added here.
 
 `UniversalResolver` uses an in-memory, complete-document cache by default. Entries are keyed by
 the canonical DID string, never by an individual verification method or `kid`. Applications may
-replace it with another `DidResolutionCache` implementation through
-`with_resolution_cache` or `with_resolution_cache_arc`.
+replace it through `with_resolution_cache` or `with_resolution_cache_arc`; a durable SQLite backend
+is available as `dwn_rs_stores::SqliteDidResolutionCache`, which shares the native store and its
+migrations.
 
-Only successfully resolved documents are cached. The default freshness window is 15 minutes and
-is capped by a parseable DID-resolution `expires` value when the method supplies one. Cache backend
-failures are non-fatal; they neither turn a successful resolution into a failure nor conceal a
-resolver failure. Cached documents are checked again against the requested DID before use; a bad
-entry is invalidated and resolved again.
+Retention is one policy shared by every backend (`DidResolutionCacheConfig`), defaulting to a
+15-minute freshness TTL, a 90-day unused-retention window, a 32 MiB budget for unpinned entries,
+and a 1-hour last-used touch interval. `ttl`, `max_idle`, and `touch_interval` must be positive and
+`max_bytes` must be positive or unbounded; the effective touch interval is clamped to
+`min(touch_interval, max_idle / 2)`. All time-dependent decisions go through an injectable
+`ResolutionClock` defaulting to `Utc::now()`.
 
-The cache serves fresh entries only. Concurrent cache misses for one DID coalesce into a single
-method resolution; followers receive that result, including a typed failure. If the leading caller
-is cancelled, the in-flight entry is removed and a remaining caller retries. Stale-while-revalidate
-for agent-managed DIDs and a durable cache backend remain separate follow-up work.
+Only successfully resolved documents are cached, and the freshness window is capped by a parseable
+DID-resolution `expires` value when the method supplies one. Cache backend failures are non-fatal;
+they neither turn a successful resolution into a failure nor conceal a resolver failure. Cached
+documents are checked again against the requested DID before use; a bad entry is invalidated and
+resolved again.
+
+A retained entry stays readable past its freshness window until it is idle-expired or evicted to
+satisfy the unpinned byte budget (least recently used first, ties broken by DID). `pin(did,
+fallback)` exempts an entry from both from automatic eviction; `unpin(did)` restores normal
+retention, and `invalidate`/`clear` remove entries regardless of pin state.
+
+A fresh entry is served immediately. Concurrent cache misses for one DID coalesce into a single
+method resolution; followers receive that result, including a typed failure. When that refresh
+fails for a transient network reason, the resolver serves the retained stale entry if one exists
+and renews its last-used time; authoritative failures (`notFound`, invalid signature or document,
+redirect loops, invalid gateway target) are returned without deleting the retained entry. Errors
+are never cached. `refresh_resolution` resolves through the method without reading the cache and
+without stale fallback, `cache_resolution` primes a validated document, and `pin_resolution` /
+`unpin_resolution` delegate to the cache.
 
 ## Errors
 
@@ -107,10 +124,11 @@ for agent-managed DIDs and a durable cache backend remain separate follow-up wor
 | --- | --- |
 | Invalid DID, percent encoding, or derived URL | `InvalidDid` (`invalidDid`) |
 | Resolver called for a different method | `MethodNotSupported` (`methodNotSupported`) |
-| `did:web` network, timeout, redirect, literal-host policy, non-2xx status, or JSON/document parsing failure | `NotFound` (`notFound`) |
+| `did:web` transient transport, timeout, interrupted body, or HTTP `408`/`429`/`5xx` | `NetworkUnavailable` (`internalError`) |
+| `did:web` literal-host policy, redirect loop, other non-2xx status, or JSON/document parsing failure | `NotFound` (`notFound`) |
 | Returned document ID differs from the requested DID | `InvalidDocument` (`invalidData`) |
-| `did:dht` invalid gateway target | `InvalidGatewayUri` (`invalidGatewayUri`) |
-| `did:dht` relay transport failure | `Internal` (`internalError`) |
+| `did:dht` invalid gateway target or redirect loop | `InvalidGatewayUri` (`invalidGatewayUri`) |
+| `did:dht` relay transport failure or gateway throttling/outage | `NetworkUnavailable` (`internalError`) |
 | `did:dht` invalid identity key, relay payload, DNS document, or verification method | typed `invalid*` resolver error |
 | `did:dht` invalid BEP44 signature | `InvalidSignature` (`invalidSignature`) |
 
@@ -146,7 +164,7 @@ Remaining work:
 - Resolution and document metadata are still empty for `did:web`.
 - Encryption recipient selection does not yet consume resolved `keyAgreement` methods or perform
   the upstream Ed25519-to-X25519 public-key conversion.
-- The default cache is process-local; agent stale-while-revalidate and durable storage are not
-  implemented.
+- Agent-aware refresh policy that writes back the DWN-backed managed DID store, and publish-time
+  prime-and-pin call sites, are not implemented.
 - DNS resolution enforcement and a transport-level response-size limit are not implemented.
 - Verification method object IDs must remain absolute because SSI represents them as `DIDURLBuf`.
