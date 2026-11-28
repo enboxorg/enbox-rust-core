@@ -364,12 +364,22 @@ pub struct RecordsWriteRequest {
 }
 
 /// Ciphertext plus the envelope that describes it.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EncryptedPayload {
     /// Ciphertext bytes.
     pub data: Vec<u8>,
     /// Encryption envelope.
     pub encryption: EncryptionEnvelope,
+}
+
+impl fmt::Debug for EncryptedPayload {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("EncryptedPayload")
+            .field("ciphertext_len", &self.data.len())
+            .field("encryption", &self.encryption)
+            .finish()
+    }
 }
 
 /// Narrow host seam for the DWN operations the stores need.
@@ -401,6 +411,10 @@ pub trait AgentDwnClient: Send + Sync {
     ) -> StoreFuture<'a, Result<RecordsWriteReply, StoreError>>;
 
     /// Submits a `RecordsRead` by record ID.
+    ///
+    /// Implementations must return only admission-verified records whose
+    /// author matches `tenant`; a read of another tenant's record must not
+    /// be surfaced.
     fn records_read<'a>(
         &'a self,
         tenant: &'a str,
@@ -408,6 +422,10 @@ pub trait AgentDwnClient: Send + Sync {
     ) -> StoreFuture<'a, Result<RecordsReadReply, StoreError>>;
 
     /// Submits a `RecordsQuery`.
+    ///
+    /// Implementations must return only admission-verified records whose
+    /// author matches `tenant`; entries authored by another tenant must not
+    /// be surfaced.
     fn records_query<'a>(
         &'a self,
         tenant: &'a str,
@@ -559,7 +577,7 @@ where
     }
 
     fn clear_caches(&self) {
-        self.lock().clear();
+        // The entries are primary data, not a cache; there is nothing to evict.
     }
 }
 
@@ -612,5 +630,23 @@ mod tests {
             &serde_json::json!({"kty": "OKP", "d": "secret"})
         ));
         assert!(!is_private_jwk(&serde_json::json!({"kty": "OKP"})));
+    }
+
+    #[test]
+    fn encrypted_payload_debug_redacts_ciphertext() {
+        let payload = EncryptedPayload {
+            data: vec![0xde, 0xad, 0xbe, 0xef],
+            encryption: serde_json::from_value(serde_json::json!({
+                "algorithm": "A256CTR",
+                "initializationVector": "initialization",
+                "keyEncryption": []
+            }))
+            .unwrap(),
+        };
+
+        let debug = format!("{payload:?}");
+        assert!(debug.contains("ciphertext_len: 4"), "{debug}");
+        assert!(!debug.contains("222"), "{debug}");
+        assert!(!debug.contains("data:"), "{debug}");
     }
 }

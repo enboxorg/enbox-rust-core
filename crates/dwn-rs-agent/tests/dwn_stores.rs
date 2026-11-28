@@ -644,6 +644,45 @@ async fn key_store_clear_caches_evicts_plaintext() {
 }
 
 #[tokio::test]
+async fn clear_caches_preserves_in_memory_entries_and_evicts_only_dwn_caches() {
+    // Covers: DWN-PROTO-006
+    let did = portable_did(TENANT_A, None);
+
+    let memory = InMemoryDidStore::default();
+    memory
+        .set(Some(TENANT_A), &did.uri, did.clone(), SetOptions::default())
+        .await
+        .unwrap();
+    memory.clear_caches();
+    assert_eq!(
+        memory.get(Some(TENANT_A), &did.uri, false).await.unwrap(),
+        Some(did.clone()),
+        "an in-memory store has no separate cache to evict"
+    );
+
+    let context = open_context(None).await;
+    let recording = Arc::new(RecordingClient::new(context.client.clone()));
+    let store = DwnDidStore::new(recording.clone());
+    store
+        .set(Some(TENANT_A), &did.uri, did.clone(), set_options(true))
+        .await
+        .unwrap();
+    store.get(Some(TENANT_A), &did.uri, true).await.unwrap();
+    assert_eq!(recording.reads(), 0, "cached reads must not hit the DWN");
+
+    store.clear_caches();
+    assert_eq!(
+        store.get(Some(TENANT_A), &did.uri, true).await.unwrap(),
+        Some(did),
+        "primary data must survive cache eviction"
+    );
+    assert!(
+        recording.reads() >= 1,
+        "evicted cache must read from the DWN"
+    );
+}
+
+#[tokio::test]
 async fn stores_isolate_tenants() {
     // Covers: DWN-AUTH-006
     let context = open_context(None).await;
