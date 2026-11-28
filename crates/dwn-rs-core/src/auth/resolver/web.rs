@@ -91,10 +91,17 @@ impl DidMethodResolver for WebResolver {
                 "did:web document URL",
             )
             .await
-            .map_err(|error| resolution_not_found(did, error))?;
+            .map_err(|error| resolution_failure(did, error))?;
 
             if !response.status.is_success() {
-                return Err(ResolverError::NotFound);
+                return Err(if is_transient_status(response.status) {
+                    ResolverError::NetworkUnavailable(format!(
+                        "did:web document request failed with status {}",
+                        response.status
+                    ))
+                } else {
+                    ResolverError::NotFound
+                });
             }
 
             let document = serde_json::from_slice::<Document>(&response.body).map_err(|error| {
@@ -156,9 +163,25 @@ fn validate_percent_encoding(value: &str) -> Result<(), ResolverError> {
     Ok(())
 }
 
-fn resolution_not_found(did: &DID, error: PublicHttpError) -> ResolverError {
+fn resolution_failure(did: &DID, error: PublicHttpError) -> ResolverError {
     tracing::debug!(%did, %error, "did:web document could not be fetched");
-    ResolverError::NotFound
+    match error {
+        PublicHttpError::DeadlineExceeded
+        | PublicHttpError::ClientUnavailable(_)
+        | PublicHttpError::Request(_)
+        | PublicHttpError::ResponseBody(_) => ResolverError::NetworkUnavailable(error.to_string()),
+        // A rejected target or redirect chain is a permanent resolution failure, never evidence
+        // that a later retry could succeed against a retained document.
+        PublicHttpError::InvalidScheme { .. }
+        | PublicHttpError::MissingHostname { .. }
+        | PublicHttpError::PrivateHostname { .. }
+        | PublicHttpError::InvalidRedirect
+        | PublicHttpError::TooManyRedirects(_) => ResolverError::NotFound,
+    }
+}
+
+fn is_transient_status(status: reqwest::StatusCode) -> bool {
+    status.as_u16() == 408 || status.as_u16() == 429 || status.is_server_error()
 }
 
 #[cfg(test)]
@@ -469,23 +492,50 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn maps_http_transport_status_and_json_failures_to_not_found() {
-        let cases = [
-            resolver(FakeExecutor::failing(PublicHttpError::Request(
-                "offline".to_string(),
-            ))),
+    async fn classifies_transient_and_permanent_fetch_failures_separately() {
+        let permanent = [
+            resolver(FakeExecutor::failing(PublicHttpError::TooManyRedirects(5))),
+            resolver(FakeExecutor::failing(PublicHttpError::InvalidRedirect)),
             resolver(FakeExecutor::responding(
                 StatusCode::NOT_FOUND,
                 Bytes::new(),
             )),
             resolver(FakeExecutor::responding(StatusCode::OK, "not json")),
         ];
-
-        for resolver in cases {
+        for resolver in permanent {
             assert_eq!(
                 resolver.resolve(&did("did:web:example.com")).await,
                 Err(ResolverError::NotFound)
             );
+        }
+
+        let transient = [
+            resolver(FakeExecutor::failing(PublicHttpError::Request(
+                "offline".to_string(),
+            ))),
+            resolver(FakeExecutor::failing(PublicHttpError::DeadlineExceeded)),
+            resolver(FakeExecutor::failing(PublicHttpError::ResponseBody(
+                "interrupted".to_string(),
+            ))),
+        ];
+        for resolver in transient {
+            let error = resolver
+                .resolve(&did("did:web:example.com"))
+                .await
+                .unwrap_err();
+            assert!(error.is_network_unavailable(), "{error:?}");
+        }
+
+        for status in [
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            let error = resolver(FakeExecutor::responding(status, Bytes::new()))
+                .resolve(&did("did:web:example.com"))
+                .await
+                .unwrap_err();
+            assert!(error.is_network_unavailable(), "status {status}");
         }
     }
 
