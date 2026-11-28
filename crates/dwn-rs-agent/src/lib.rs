@@ -86,3 +86,4 @@ mod secrets_store;
 pub mod stores;
 #[cfg(feature = "sqlite")]
 pub use self::secrets_store::SqliteSecretStore;
+pub use self::stores::*;

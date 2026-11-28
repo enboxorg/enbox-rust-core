@@ -6,12 +6,18 @@
 //! in-memory caches here accelerate reads and never carry authority.
 
 mod data;
+mod did;
+mod identity;
+mod key;
 mod modules;
 
 pub use self::data::{
     DwnDataStore, NativeDwnStoreClient, StoreDwnProcessor, StoreDwnSigner, StoreSigningPayload,
     StoreTenantDids,
 };
+pub use self::did::{DwnDidStore, InMemoryDidStore};
+pub use self::identity::{DwnIdentityStore, InMemoryIdentityStore};
+pub use self::key::{DwnKeyStore, InMemoryKeyStore, KEY_URI_PREFIX_JWK};
 pub use self::modules::{
     identity_module_definition, jwk_module_definition, IDENTITY_METADATA_SCHEMA,
     IDENTITY_STORE_MODULE_URI, JWK_STORE_MODULE_URI, PORTABLE_DID_SCHEMA, PRIVATE_JWK_SCHEMA,
