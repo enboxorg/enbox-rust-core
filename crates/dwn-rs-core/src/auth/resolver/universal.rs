@@ -7,18 +7,17 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use chrono::{DateTime, Duration, Utc};
+use chrono::{DateTime, Utc};
 use ssi_dids_core::{DIDBuf, DID};
 use ssi_jwk::JWK;
 use tokio::sync::watch;
 
 use super::{
+    cache::{DidResolutionCacheConfig, ResolutionClock, SystemClock},
     dht::{new_dht_resolver, DhtResolverConfig},
     DidMethodResolver, DidResolutionCache, DidResolver, JwkResolver, KeyResolver,
     MemoryDidResolutionCache, Resolution, ResolverError, ResolverFuture, WebResolver,
 };
-
-const DEFAULT_CACHE_TTL: Duration = Duration::minutes(15);
 
 type ResolutionResult = Result<Resolution, ResolverError>;
 
@@ -96,6 +95,7 @@ pub struct UniversalResolver {
     fallback: Option<Arc<dyn DidResolver>>,
     cache: Arc<dyn DidResolutionCache>,
     in_flight: InFlightResolutions,
+    clock: Arc<dyn ResolutionClock>,
 }
 
 impl UniversalResolver {
@@ -105,6 +105,7 @@ impl UniversalResolver {
             fallback: None,
             cache: Arc::new(MemoryDidResolutionCache::default()),
             in_flight: InFlightResolutions::default(),
+            clock: Arc::new(SystemClock),
         };
         resolver.register(JwkResolver);
         resolver.register(KeyResolver);
@@ -142,6 +143,12 @@ impl UniversalResolver {
         self
     }
 
+    /// Replace the time source used for freshness, touch, and fallback decisions.
+    pub fn with_clock(mut self, clock: Arc<dyn ResolutionClock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
     pub fn with_method<R>(mut self, resolver: R) -> Self
     where
         R: DidMethodResolver + 'static,
@@ -162,24 +169,46 @@ impl UniversalResolver {
         self.methods.insert(method_name, resolver);
     }
 
-    async fn cached_resolution(&self, did: &DID, now: DateTime<Utc>) -> Option<Resolution> {
-        let did_str = did.as_str();
-        let entry = self.cache.get(did_str).await.ok().flatten()?;
+    fn now(&self) -> DateTime<Utc> {
+        self.clock.now()
+    }
+
+    fn cache_config(&self) -> &DidResolutionCacheConfig {
+        self.cache.config()
+    }
+
+    async fn cached_fresh(&self, did: &DID, now: DateTime<Utc>) -> Option<Resolution> {
+        let entry = self.cache.get(did.as_str()).await.ok().flatten()?;
         if !entry.is_fresh_at(now) {
             return None;
         }
+        self.validate_cached_entry(did, entry.resolution).await
+    }
 
-        match validate_document_id(did, entry.resolution) {
+    async fn cached_usable_stale(&self, did: &DID, now: DateTime<Utc>) -> Option<Resolution> {
+        let entry = self.cache.get(did.as_str()).await.ok().flatten()?;
+        if !entry.is_usable_stale_at(now) {
+            return None;
+        }
+        self.validate_cached_entry(did, entry.resolution).await
+    }
+
+    async fn validate_cached_entry(&self, did: &DID, resolution: Resolution) -> Option<Resolution> {
+        match validate_document_id(did, resolution) {
             Ok(resolution) => Some(resolution),
             Err(_) => {
-                let _ = self.cache.invalidate(did_str).await;
+                let _ = self.cache.invalidate(did.as_str()).await;
                 None
             }
         }
     }
 
-    async fn cache_resolution(&self, did: &DID, resolution: &Resolution, now: DateTime<Utc>) {
-        let fresh_until = cache_fresh_until(resolution, now);
+    fn fresh_until(&self, resolution: &Resolution, now: DateTime<Utc>) -> DateTime<Utc> {
+        cache_fresh_until(resolution, now, self.cache_config().ttl)
+    }
+
+    async fn write_cached(&self, did: &DID, resolution: &Resolution, now: DateTime<Utc>) {
+        let fresh_until = self.fresh_until(resolution, now);
         if fresh_until <= now {
             return;
         }
@@ -188,7 +217,7 @@ impl UniversalResolver {
         let _ = self.cache.put(did.to_string(), entry).await;
     }
 
-    async fn resolve_and_cache(&self, did: &DID) -> ResolutionResult {
+    async fn resolve_via_method(&self, did: &DID) -> ResolutionResult {
         let resolution = match self.methods.get(did.method_name()) {
             Some(method) => method.resolve(did).await?,
             None => match &self.fallback {
@@ -201,14 +230,32 @@ impl UniversalResolver {
             },
         };
 
-        let resolution = validate_document_id(did, resolution)?;
-        self.cache_resolution(did, &resolution, Utc::now()).await;
+        validate_document_id(did, resolution)
+    }
+
+    async fn resolve_and_cache(&self, did: &DID) -> ResolutionResult {
+        let resolution = self.resolve_via_method(did).await?;
+        self.write_cached(did, &resolution, self.now()).await;
         Ok(resolution)
+    }
+
+    /// A retained entry only backs a refresh that failed for transient network reasons.
+    async fn resolve_with_stale_fallback(&self, did: &DID) -> ResolutionResult {
+        match self.resolve_and_cache(did).await {
+            Ok(resolution) => Ok(resolution),
+            Err(error) if error.is_network_unavailable() => {
+                match self.cached_usable_stale(did, self.now()).await {
+                    Some(resolution) => Ok(resolution),
+                    None => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn resolve_single_flight(&self, did: &DID) -> ResolutionResult {
         loop {
-            if let Some(resolution) = self.cached_resolution(did, Utc::now()).await {
+            if let Some(resolution) = self.cached_fresh(did, self.now()).await {
                 return Ok(resolution);
             }
 
@@ -216,9 +263,9 @@ impl UniversalResolver {
                 InFlightResolution::Leader(leader) => {
                     // The cache may have been filled after this caller's first lookup but before
                     // it became the leader. Recheck it before invoking a method resolver.
-                    let result = match self.cached_resolution(did, Utc::now()).await {
+                    let result = match self.cached_fresh(did, self.now()).await {
                         Some(resolution) => Ok(resolution),
-                        None => self.resolve_and_cache(did).await,
+                        None => self.resolve_with_stale_fallback(did).await,
                     };
                     leader.finish(&result);
                     return result;
@@ -232,6 +279,73 @@ impl UniversalResolver {
                 }
             }
         }
+    }
+
+    /// Resolve through the method resolver, bypassing fresh cache reads and single-flight.
+    ///
+    /// A successful result is written through. Failures are returned as typed errors and never
+    /// fall back to a retained entry: callers need the authoritative outcome.
+    pub async fn refresh_resolution(&self, did: &str) -> ResolutionResult {
+        let did = did
+            .parse::<DIDBuf>()
+            .map_err(|_| ResolverError::InvalidDid)?;
+        let resolution = self.resolve_via_method(&did).await?;
+        self.write_cached(&did, &resolution, self.now()).await;
+        Ok(resolution)
+    }
+
+    /// Prime the cache with a known validated document.
+    pub async fn cache_resolution(
+        &self,
+        did: &str,
+        resolution: Resolution,
+    ) -> Result<(), ResolverError> {
+        let did = did
+            .parse::<DIDBuf>()
+            .map_err(|_| ResolverError::InvalidDid)?;
+        let resolution = validate_document_id(&did, resolution)?;
+        let now = self.now();
+        let fresh_until = self.fresh_until(&resolution, now);
+        if fresh_until <= now {
+            return Err(ResolverError::InvalidDocument(
+                "resolution metadata expiry has already passed".to_string(),
+            ));
+        }
+
+        self.cache
+            .put(did.to_string(), resolution.cached(now, fresh_until))
+            .await
+            .map_err(|error| ResolverError::Internal(error.to_string()))
+    }
+
+    /// Pin a known validated document so it is immune to automatic eviction.
+    pub async fn pin_resolution(
+        &self,
+        did: &str,
+        fallback: Resolution,
+    ) -> Result<(), ResolverError> {
+        let did = did
+            .parse::<DIDBuf>()
+            .map_err(|_| ResolverError::InvalidDid)?;
+        let fallback = validate_document_id(&did, fallback)?;
+        let now = self.now();
+        let fresh_until = self.fresh_until(&fallback, now);
+        let entry = fallback.cached(now, fresh_until);
+        self.cache
+            .pin(did.to_string(), entry)
+            .await
+            .map_err(|error| ResolverError::Internal(error.to_string()))
+    }
+
+    /// Clear the pin flag, leaving the entry subject to idle and byte-cap eviction.
+    pub async fn unpin_resolution(&self, did: &str) -> Result<bool, ResolverError> {
+        let did = did
+            .parse::<DIDBuf>()
+            .map_err(|_| ResolverError::InvalidDid)?;
+        self.cache
+            .unpin(did.as_str())
+            .await
+            .map_err(|error| ResolverError::Internal(error.to_string()))
     }
 }
 
@@ -262,8 +376,12 @@ impl DidResolver for UniversalResolver {
     }
 }
 
-fn cache_fresh_until(resolution: &Resolution, now: DateTime<Utc>) -> DateTime<Utc> {
-    let default_expiry = now + DEFAULT_CACHE_TTL;
+fn cache_fresh_until(
+    resolution: &Resolution,
+    now: DateTime<Utc>,
+    ttl: chrono::Duration,
+) -> DateTime<Utc> {
+    let default_expiry = now + ttl;
     resolution
         .resolution_metadata
         .expires
@@ -293,14 +411,43 @@ mod tests {
 
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine as _;
+    use chrono::{Duration, TimeZone};
     use ssi_dids_core::Document;
     use ssi_jwk::{Base64urlUInt, OctetParams, Params};
     use tokio::sync::Notify;
 
     use super::*;
     use crate::auth::resolver::{
-        CachedResolution, MemoryDidResolutionCache, ResolutionCacheError, StaticPublicKeyResolver,
+        CachedResolution, DidResolutionCacheConfig, ManualClock, MemoryDidResolutionCache,
+        ResolutionCacheError, StaticPublicKeyResolver, DEFAULT_MAX_IDLE, DEFAULT_TTL,
     };
+
+    fn at_start() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 8, 7, 12, 0, 0).unwrap()
+    }
+
+    fn marked_resolution(did: &str, marker: &str) -> Resolution {
+        let mut document = Document::new(did.parse().unwrap());
+        document.property_set.insert(
+            "resolvedBy".to_string(),
+            serde_json::Value::String(marker.to_string()),
+        );
+        Resolution::new(document)
+    }
+
+    fn marked_cache(
+        clock: &Arc<ManualClock>,
+        touch_interval: Duration,
+    ) -> MemoryDidResolutionCache {
+        MemoryDidResolutionCache::new(
+            DidResolutionCacheConfig {
+                touch_interval,
+                ..Default::default()
+            },
+            clock.clone(),
+        )
+        .unwrap()
+    }
 
     fn jwk(byte: u8) -> JWK {
         JWK::from(Params::OKP(OctetParams {
@@ -374,7 +521,7 @@ mod tests {
         calls: Arc<AtomicUsize>,
         started: Arc<Notify>,
         release: Arc<Notify>,
-        fail: bool,
+        error: Option<ResolverError>,
     }
 
     impl DidMethodResolver for GatedMethod {
@@ -390,10 +537,32 @@ mod tests {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 self.started.notify_waiters();
                 self.release.notified().await;
-                if self.fail {
-                    return Err(ResolverError::NotFound);
+                if let Some(error) = &self.error {
+                    return Err(error.clone());
                 }
                 Ok(Resolution::new(Document::new(did.to_owned())))
+            })
+        }
+    }
+
+    struct ErrorMethod {
+        method_name: &'static str,
+        calls: Arc<AtomicUsize>,
+        error: ResolverError,
+    }
+
+    impl DidMethodResolver for ErrorMethod {
+        fn method_name(&self) -> &str {
+            self.method_name
+        }
+
+        fn resolve<'a>(
+            &'a self,
+            _did: &'a DID,
+        ) -> ResolverFuture<'a, Result<Resolution, ResolverError>> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(self.error.clone())
             })
         }
     }
@@ -422,9 +591,16 @@ mod tests {
         }
     }
 
-    struct FailingCache;
+    #[derive(Default)]
+    struct FailingCache {
+        config: DidResolutionCacheConfig,
+    }
 
     impl DidResolutionCache for FailingCache {
+        fn config(&self) -> &DidResolutionCacheConfig {
+            &self.config
+        }
+
         fn get<'a>(
             &'a self,
             _did: &'a str,
@@ -440,11 +616,30 @@ mod tests {
             Box::pin(async { Err(ResolutionCacheError::Backend("write failure".to_string())) })
         }
 
+        fn pin<'a>(
+            &'a self,
+            _did: String,
+            _fallback: CachedResolution,
+        ) -> ResolverFuture<'a, Result<(), ResolutionCacheError>> {
+            Box::pin(async { Err(ResolutionCacheError::Backend("pin failure".to_string())) })
+        }
+
+        fn unpin<'a>(
+            &'a self,
+            _did: &'a str,
+        ) -> ResolverFuture<'a, Result<bool, ResolutionCacheError>> {
+            Box::pin(async { Err(ResolutionCacheError::Backend("unpin failure".to_string())) })
+        }
+
         fn invalidate<'a>(
             &'a self,
             _did: &'a str,
         ) -> ResolverFuture<'a, Result<bool, ResolutionCacheError>> {
             Box::pin(async { Err(ResolutionCacheError::Backend("delete failure".to_string())) })
+        }
+
+        fn clear<'a>(&'a self) -> ResolverFuture<'a, Result<(), ResolutionCacheError>> {
+            Box::pin(async { Err(ResolutionCacheError::Backend("clear failure".to_string())) })
         }
     }
 
@@ -576,7 +771,7 @@ mod tests {
             calls: calls.clone(),
             started: started.clone(),
             release: release.clone(),
-            fail: false,
+            error: None,
         }));
 
         let first_started = started.notified();
@@ -608,7 +803,7 @@ mod tests {
             calls: calls.clone(),
             started: started.clone(),
             release: release.clone(),
-            fail: true,
+            error: Some(ResolverError::NotFound),
         }));
 
         let first_started = started.notified();
@@ -646,7 +841,7 @@ mod tests {
             calls: calls.clone(),
             started: started.clone(),
             release: release.clone(),
-            fail: false,
+            error: None,
         }));
 
         let first_started = started.notified();
@@ -712,7 +907,7 @@ mod tests {
     async fn resolution_and_cache_errors_are_not_cached_or_masked() {
         let calls = Arc::new(AtomicUsize::new(0));
         let resolver = UniversalResolver::new()
-            .with_resolution_cache(FailingCache)
+            .with_resolution_cache(FailingCache::default())
             .with_method(CountingMethod {
                 method_name: "cached",
                 marker: "method",
@@ -749,10 +944,297 @@ mod tests {
         resolution.resolution_metadata.expires = Some((now + Duration::minutes(5)).to_rfc3339());
 
         assert_eq!(
-            cache_fresh_until(&resolution, now),
+            cache_fresh_until(&resolution, now, DEFAULT_TTL),
             now + Duration::minutes(5)
         );
         resolution.resolution_metadata.expires = Some((now + Duration::minutes(20)).to_rfc3339());
-        assert_eq!(cache_fresh_until(&resolution, now), now + DEFAULT_CACHE_TTL);
+        assert_eq!(
+            cache_fresh_until(&resolution, now, DEFAULT_TTL),
+            now + DEFAULT_TTL
+        );
+    }
+
+    #[tokio::test]
+    // Covers: DWN-ID-001, DWN-ID-002
+    async fn serves_the_retained_entry_when_a_refresh_fails_transiently() {
+        let did = "did:cached:alice";
+        let clock = Arc::new(ManualClock::new(at_start()));
+        let cache = marked_cache(&clock, Duration::minutes(1));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let resolver = UniversalResolver::new()
+            .with_resolution_cache(cache.clone())
+            .with_clock(clock.clone())
+            .with_method(ErrorMethod {
+                method_name: "cached",
+                calls: calls.clone(),
+                error: ResolverError::NetworkUnavailable("gateway down".to_string()),
+            });
+
+        resolver
+            .cache_resolution(did, marked_resolution(did, "v1"))
+            .await
+            .unwrap();
+        clock.set(at_start() + Duration::minutes(16));
+
+        let resolution = resolver.resolve(did).await.unwrap();
+        assert_eq!(resolution.document.property_set["resolvedBy"], "v1");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let retained = cache.get(did).await.unwrap().unwrap();
+        assert_eq!(retained.fresh_until, at_start() + DEFAULT_TTL);
+        assert_eq!(retained.last_used_at, at_start() + Duration::minutes(16));
+        assert!(retained.is_usable_stale_at(clock.now()));
+    }
+
+    #[tokio::test]
+    // Covers: DWN-ID-001
+    async fn does_not_serve_stale_after_an_authoritative_failure() {
+        let did = "did:cached:alice";
+        let clock = Arc::new(ManualClock::new(at_start()));
+        let cache = marked_cache(&clock, Duration::minutes(1));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let resolver = UniversalResolver::new()
+            .with_resolution_cache(cache.clone())
+            .with_clock(clock.clone())
+            .with_method(ErrorMethod {
+                method_name: "cached",
+                calls: calls.clone(),
+                error: ResolverError::NotFound,
+            });
+
+        resolver
+            .cache_resolution(did, marked_resolution(did, "v1"))
+            .await
+            .unwrap();
+        clock.set(at_start() + Duration::minutes(16));
+
+        assert_eq!(resolver.resolve(did).await, Err(ResolverError::NotFound));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            cache
+                .get(did)
+                .await
+                .unwrap()
+                .unwrap()
+                .resolution
+                .document
+                .property_set["resolvedBy"],
+            "v1"
+        );
+    }
+
+    #[tokio::test]
+    // Covers: DWN-ID-001
+    async fn successful_refresh_replaces_the_stale_entry() {
+        let did = "did:cached:alice";
+        let clock = Arc::new(ManualClock::new(at_start()));
+        let cache = marked_cache(&clock, Duration::minutes(1));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let resolver = UniversalResolver::new()
+            .with_resolution_cache(cache.clone())
+            .with_clock(clock.clone())
+            .with_method(CountingMethod {
+                method_name: "cached",
+                marker: "v2",
+                calls: calls.clone(),
+                fail: false,
+            });
+
+        resolver
+            .cache_resolution(did, marked_resolution(did, "v1"))
+            .await
+            .unwrap();
+        clock.set(at_start() + Duration::minutes(16));
+
+        let resolution = resolver.resolve(did).await.unwrap();
+        assert_eq!(resolution.document.property_set["resolvedBy"], "v2");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+        let refreshed = cache.get(did).await.unwrap().unwrap();
+        assert_eq!(
+            refreshed.resolution.document.property_set["resolvedBy"],
+            "v2"
+        );
+        assert_eq!(
+            refreshed.fresh_until,
+            at_start() + Duration::minutes(16) + DEFAULT_TTL
+        );
+    }
+
+    #[tokio::test]
+    // Covers: DWN-ID-001, DWN-ID-002
+    async fn concurrent_stale_refreshes_share_the_retained_entry() {
+        let did = "did:cached:alice";
+        let clock = Arc::new(ManualClock::new(at_start()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let resolver = Arc::new(
+            UniversalResolver::new()
+                .with_resolution_cache(marked_cache(&clock, Duration::minutes(1)))
+                .with_clock(clock.clone())
+                .with_method(GatedMethod {
+                    method_name: "cached",
+                    calls: calls.clone(),
+                    started: started.clone(),
+                    release: release.clone(),
+                    error: Some(ResolverError::NetworkUnavailable("timeout".to_string())),
+                }),
+        );
+        resolver
+            .cache_resolution(did, marked_resolution(did, "v1"))
+            .await
+            .unwrap();
+        clock.set(at_start() + Duration::minutes(16));
+
+        let first_started = started.notified();
+        let first = tokio::spawn({
+            let resolver = resolver.clone();
+            async move { resolver.resolve(did).await }
+        });
+        first_started.await;
+        let second = tokio::spawn({
+            let resolver = resolver.clone();
+            async move { resolver.resolve(did).await }
+        });
+        tokio::task::yield_now().await;
+
+        release.notify_one();
+        for call in [first, second] {
+            let resolution = call.await.unwrap().unwrap();
+            assert_eq!(resolution.document.property_set["resolvedBy"], "v1");
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    // Covers: DWN-ID-001
+    async fn refresh_resolution_bypasses_the_fresh_cache_and_writes_through() {
+        let did = "did:cached:alice";
+        let clock = Arc::new(ManualClock::new(at_start()));
+        let cache = marked_cache(&clock, Duration::minutes(1));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let resolver = UniversalResolver::new()
+            .with_resolution_cache(cache.clone())
+            .with_clock(clock.clone())
+            .with_method(CountingMethod {
+                method_name: "cached",
+                marker: "v2",
+                calls: calls.clone(),
+                fail: false,
+            });
+        resolver
+            .cache_resolution(did, marked_resolution(did, "v1"))
+            .await
+            .unwrap();
+
+        let refreshed = resolver.refresh_resolution(did).await.unwrap();
+        assert_eq!(refreshed.document.property_set["resolvedBy"], "v2");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            cache
+                .get(did)
+                .await
+                .unwrap()
+                .unwrap()
+                .resolution
+                .document
+                .property_set["resolvedBy"],
+            "v2"
+        );
+    }
+
+    #[tokio::test]
+    // Covers: DWN-ID-001
+    async fn refresh_resolution_never_falls_back_to_a_retained_entry() {
+        let did = "did:cached:alice";
+        let clock = Arc::new(ManualClock::new(at_start()));
+        let cache = marked_cache(&clock, Duration::minutes(1));
+        let resolver = UniversalResolver::new()
+            .with_resolution_cache(cache.clone())
+            .with_clock(clock.clone())
+            .with_method(ErrorMethod {
+                method_name: "cached",
+                calls: Arc::new(AtomicUsize::new(0)),
+                error: ResolverError::NetworkUnavailable("offline".to_string()),
+            });
+        resolver
+            .cache_resolution(did, marked_resolution(did, "v1"))
+            .await
+            .unwrap();
+
+        assert!(resolver.refresh_resolution(did).await.is_err());
+        let retained = cache.get(did).await.unwrap().unwrap();
+        assert_eq!(retained.fresh_until, at_start() + DEFAULT_TTL);
+        assert_eq!(
+            retained.resolution.document.property_set["resolvedBy"],
+            "v1"
+        );
+    }
+
+    #[tokio::test]
+    // Covers: DWN-ID-001
+    async fn primes_and_pins_a_known_document() {
+        let did = "did:cached:alice";
+        let clock = Arc::new(ManualClock::new(at_start()));
+        let cache = marked_cache(&clock, Duration::minutes(1));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let resolver = UniversalResolver::new()
+            .with_resolution_cache(cache.clone())
+            .with_clock(clock.clone())
+            .with_method(CountingMethod {
+                method_name: "cached",
+                marker: "method",
+                calls: calls.clone(),
+                fail: false,
+            });
+
+        resolver
+            .cache_resolution(did, marked_resolution(did, "v1"))
+            .await
+            .unwrap();
+        resolver
+            .pin_resolution(did, marked_resolution(did, "v2"))
+            .await
+            .unwrap();
+
+        let resolution = resolver.resolve(did).await.unwrap();
+        assert_eq!(resolution.document.property_set["resolvedBy"], "v1");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(cache.get(did).await.unwrap().unwrap().pinned);
+
+        clock.set(at_start() + DEFAULT_MAX_IDLE);
+        assert!(resolver.resolve(did).await.is_ok());
+
+        assert!(resolver.unpin_resolution(did).await.unwrap());
+        assert!(!resolver.unpin_resolution(did).await.unwrap());
+        assert!(!cache.get(did).await.unwrap().unwrap().pinned);
+    }
+
+    #[tokio::test]
+    async fn rejects_mismatched_documents_on_prime_and_pin() {
+        let did = "did:cached:alice";
+        let clock = Arc::new(ManualClock::new(at_start()));
+        let cache = marked_cache(&clock, Duration::minutes(1));
+        let resolver = UniversalResolver::new()
+            .with_resolution_cache(cache.clone())
+            .with_clock(clock)
+            .with_method(CountingMethod {
+                method_name: "cached",
+                marker: "method",
+                calls: Arc::new(AtomicUsize::new(0)),
+                fail: false,
+            });
+        let mismatch = || marked_resolution("did:cached:other", "v1");
+
+        assert!(matches!(
+            resolver.cache_resolution(did, mismatch()).await,
+            Err(ResolverError::InvalidDocument(_))
+        ));
+        assert!(matches!(
+            resolver.pin_resolution(did, mismatch()).await,
+            Err(ResolverError::InvalidDocument(_))
+        ));
+        assert!(cache.get(did).await.unwrap().is_none());
     }
 }
