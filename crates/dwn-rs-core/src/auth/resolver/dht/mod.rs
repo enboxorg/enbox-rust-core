@@ -98,9 +98,11 @@ fn map_transport_error(error: PublicHttpError) -> DhtPublishError {
         PublicHttpError::InvalidScheme { .. }
         | PublicHttpError::MissingHostname { .. }
         | PublicHttpError::PrivateHostname { .. }
-        | PublicHttpError::InvalidRedirect => DhtPublishError::InvalidGatewayUri(error.to_string()),
-        PublicHttpError::TooManyRedirects(_)
-        | PublicHttpError::DeadlineExceeded
+        | PublicHttpError::InvalidRedirect
+        | PublicHttpError::TooManyRedirects(_) => {
+            DhtPublishError::InvalidGatewayUri(error.to_string())
+        }
+        PublicHttpError::DeadlineExceeded
         | PublicHttpError::ClientUnavailable(_)
         | PublicHttpError::Request(_)
         | PublicHttpError::ResponseBody(_) => DhtPublishError::Transport(error.to_string()),
@@ -158,12 +160,12 @@ fn map_resolve_error(error: DhtPublishError) -> ResolverError {
             ResolverError::InvalidPublicKeyType { found }
         }
         DhtPublishError::InvalidSignature => ResolverError::InvalidSignature,
-        DhtPublishError::Transport(message) => ResolverError::Internal(message),
+        DhtPublishError::Transport(message) => ResolverError::NetworkUnavailable(message),
         // A throttled or unavailable gateway is a resolution failure, never
         // evidence that the DID does not exist.
-        DhtPublishError::GatewayUnavailable { status } => {
-            ResolverError::Internal(format!("DID DHT gateway unavailable: status {status}"))
-        }
+        DhtPublishError::GatewayUnavailable { status } => ResolverError::NetworkUnavailable(
+            format!("DID DHT gateway unavailable: status {status}"),
+        ),
         // Publish-only variants never surface on the resolve path.
         DhtPublishError::GatewayRejected { status, sequence } => ResolverError::Internal(format!(
             "gateway rejected publication: status {status}, sequence {sequence}"
@@ -326,7 +328,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn maps_unavailable_gateways_to_internal_errors() {
+    async fn maps_unavailable_gateways_to_transient_network_failures() {
         let did = "did:dht:cyuoqaf7itop8ohww4yn5ojg13qaq83r9zihgqntc5i9zwrfdfoo"
             .parse::<DIDBuf>()
             .unwrap();
@@ -340,12 +342,30 @@ mod tests {
             assert!(
                 matches!(
                     DidMethodResolver::resolve(&resolver, &did).await,
-                    Err(ResolverError::Internal(_))
+                    Err(error) if error.is_network_unavailable()
                 ),
                 "status {status}"
             );
             assert_eq!(http.request_count(), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn does_not_treat_a_redirect_loop_as_a_network_failure() {
+        let did = "did:dht:cyuoqaf7itop8ohww4yn5ojg13qaq83r9zihgqntc5i9zwrfdfoo"
+            .parse::<DIDBuf>()
+            .unwrap();
+        let (resolver, http) = resolver(
+            DhtResolverConfig::default(),
+            Err(PublicHttpError::TooManyRedirects(5)),
+        );
+
+        let error = DidMethodResolver::resolve(&resolver, &did)
+            .await
+            .unwrap_err();
+        assert!(!error.is_network_unavailable(), "{error:?}");
+        assert!(matches!(error, ResolverError::InvalidGatewayUri(_)));
+        assert_eq!(http.request_count(), 1);
     }
 
     #[tokio::test]
@@ -382,19 +402,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn maps_gateway_transport_failures_to_internal_errors() {
+    async fn maps_gateway_transport_failures_to_transient_network_failures() {
         let did = "did:dht:cyuoqaf7itop8ohww4yn5ojg13qaq83r9zihgqntc5i9zwrfdfoo"
             .parse::<DIDBuf>()
             .unwrap();
-        let (resolver, http) = resolver(
-            DhtResolverConfig::default(),
-            Err(PublicHttpError::Request("connection refused".to_string())),
-        );
+        for failure in [
+            PublicHttpError::Request("connection refused".to_string()),
+            PublicHttpError::DeadlineExceeded,
+            PublicHttpError::ResponseBody("interrupted".to_string()),
+        ] {
+            let (resolver, http) = resolver(DhtResolverConfig::default(), Err(failure));
 
-        assert!(matches!(
-            DidMethodResolver::resolve(&resolver, &did).await,
-            Err(ResolverError::Internal(_))
-        ));
-        assert_eq!(http.request_count(), 1);
+            assert!(matches!(
+                DidMethodResolver::resolve(&resolver, &did).await,
+                Err(error) if error.is_network_unavailable()
+            ));
+            assert_eq!(http.request_count(), 1);
+        }
     }
 }

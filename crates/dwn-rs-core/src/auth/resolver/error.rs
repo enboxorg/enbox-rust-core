@@ -76,6 +76,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_transient_failures_are_network_unavailable() {
+        assert!(
+            ResolverError::NetworkUnavailable("connection refused".into()).is_network_unavailable()
+        );
+        assert_eq!(
+            ResolverError::NetworkUnavailable("timeout".into()).code(),
+            "internalError"
+        );
+
+        for permanent in [
+            ResolverError::NotFound,
+            ResolverError::InvalidDid,
+            ResolverError::MethodNotSupported("example".into()),
+            ResolverError::InvalidGatewayUri("http://localhost".into()),
+            ResolverError::InvalidSignature,
+            ResolverError::InvalidDocument("mismatch".into()),
+            ResolverError::Internal("failure".into()),
+        ] {
+            assert!(!permanent.is_network_unavailable(), "{permanent:?}");
+        }
+    }
+
+    #[test]
     fn dht_errors_expose_enbox_codes() {
         let errors = [
             (ResolverError::Internal("failure".into()), "internalError"),
