@@ -5,8 +5,13 @@
 //! update, delete, and module install passes through normal DWN admission; the
 //! in-memory caches here accelerate reads and never carry authority.
 
+mod data;
 mod modules;
 
+pub use self::data::{
+    DwnDataStore, NativeDwnStoreClient, StoreDwnProcessor, StoreDwnSigner, StoreSigningPayload,
+    StoreTenantDids,
+};
 pub use self::modules::{
     identity_module_definition, jwk_module_definition, IDENTITY_METADATA_SCHEMA,
     IDENTITY_STORE_MODULE_URI, JWK_STORE_MODULE_URI, PORTABLE_DID_SCHEMA, PRIVATE_JWK_SCHEMA,

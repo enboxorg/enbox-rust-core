@@ -1491,6 +1491,7 @@ dependencies = [
  "aes-gcm",
  "base64 0.23.1",
  "bip39",
+ "bytes",
  "chrono",
  "did-dht",
  "dwn-rs-core",
