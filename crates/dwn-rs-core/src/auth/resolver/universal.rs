@@ -551,6 +551,30 @@ mod tests {
         error: ResolverError,
     }
 
+    struct ExpiringMethod {
+        method_name: &'static str,
+        expires: DateTime<Utc>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl DidMethodResolver for ExpiringMethod {
+        fn method_name(&self) -> &str {
+            self.method_name
+        }
+
+        fn resolve<'a>(
+            &'a self,
+            did: &'a DID,
+        ) -> ResolverFuture<'a, Result<Resolution, ResolverError>> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let mut resolution = Resolution::new(Document::new(did.to_owned()));
+                resolution.resolution_metadata.expires = Some(self.expires.to_rfc3339());
+                Ok(resolution)
+            })
+        }
+    }
+
     impl DidMethodResolver for ErrorMethod {
         fn method_name(&self) -> &str {
             self.method_name
@@ -1236,5 +1260,54 @@ mod tests {
             Err(ResolverError::InvalidDocument(_))
         ));
         assert!(cache.get(did).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn cache_resolution_rejects_an_already_expired_document() {
+        let did = "did:cached:alice";
+        // `expires` caps freshness, so a boundary value of `now` is already unusable.
+        for expires in [at_start() - Duration::minutes(1), at_start()] {
+            let clock = Arc::new(ManualClock::new(at_start()));
+            let cache = marked_cache(&clock, Duration::minutes(1));
+            let resolver = UniversalResolver::new()
+                .with_resolution_cache(cache.clone())
+                .with_clock(clock);
+            let mut resolution = marked_resolution(did, "v1");
+            resolution.resolution_metadata.expires = Some(expires.to_rfc3339());
+
+            assert!(matches!(
+                resolver.cache_resolution(did, resolution).await,
+                Err(ResolverError::InvalidDocument(_))
+            ));
+            assert!(cache.get(did).await.unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn does_not_cache_a_resolved_document_that_is_already_expired() {
+        let did = "did:cached:alice";
+        for expires in [at_start() - Duration::minutes(1), at_start()] {
+            let clock = Arc::new(ManualClock::new(at_start()));
+            let cache = marked_cache(&clock, Duration::minutes(1));
+            let calls = Arc::new(AtomicUsize::new(0));
+            let resolver = UniversalResolver::new()
+                .with_resolution_cache(cache.clone())
+                .with_clock(clock)
+                .with_method(ExpiringMethod {
+                    method_name: "cached",
+                    expires,
+                    calls: calls.clone(),
+                });
+
+            for expected_calls in 1..=2 {
+                let resolution = resolver.resolve(did).await.unwrap();
+                assert_eq!(
+                    resolution.resolution_metadata.expires,
+                    Some(expires.to_rfc3339())
+                );
+                assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+            }
+            assert!(cache.get(did).await.unwrap().is_none());
+        }
     }
 }
