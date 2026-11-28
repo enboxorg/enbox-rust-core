@@ -817,7 +817,7 @@ async fn restore_failure_matrix_on_initialized_and_fresh() {
     // A DID entry that decrypts under the recovered CEK but fails agent-DID
     // validation (no X25519 key agreement or private material).
     let mut invalid_did = source.get_did().await.unwrap();
-    invalid_did.private_keys.clear();
+    invalid_did.private_keys = None;
     invalid_did
         .document
         .verification_relationships

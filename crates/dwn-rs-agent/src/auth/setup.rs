@@ -810,9 +810,9 @@ mod tests {
             .verification_relationships
             .key_agreement
             .clear();
-        agent_did
-            .private_keys
-            .retain(|jwk| jwk_curve(jwk) != Some("X25519"));
+        if let Some(private_keys) = &mut agent_did.private_keys {
+            private_keys.retain(|jwk| jwk_curve(jwk) != Some("X25519"));
+        }
         let endpoint = MemoryModuleEndpoint::default();
 
         let error =

@@ -237,7 +237,7 @@ where
     K: AgentKeyManager,
 {
     let imported = did_provider.import_did(portable_did).await?;
-    for private_jwk in &imported.private_keys {
+    for private_jwk in imported.private_keys.iter().flatten() {
         key_manager.import_private_jwk(private_jwk.clone()).await?;
     }
     Ok(imported)
@@ -748,7 +748,7 @@ mod tests {
             .await
             .unwrap();
 
-        for private_jwk in imported.private_keys {
+        for private_jwk in imported.private_keys.unwrap_or_default() {
             let key_uri = private_jwk.key_id.unwrap();
             assert!(key_manager
                 .export_private_jwk(&key_uri)

@@ -48,6 +48,7 @@ pub fn signer_from_portable_did(
     let private_jwk = portable_did
         .private_keys
         .iter()
+        .flatten()
         .find(|jwk| {
             matches!(
                 &jwk.params,

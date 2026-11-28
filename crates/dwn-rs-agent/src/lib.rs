@@ -80,5 +80,6 @@ pub mod agent;
 pub mod auth;
 #[cfg(feature = "sqlite")]
 mod secrets_store;
+pub mod stores;
 #[cfg(feature = "sqlite")]
 pub use self::secrets_store::SqliteSecretStore;

@@ -190,12 +190,11 @@ pub fn validate_agent_did_key_requirements(portable_did: &PortableDid) -> AgentI
                     method,
                 )
         });
-    let has_ed25519_private = portable_did
-        .private_keys
+    let private_keys = portable_did.private_keys.as_deref().unwrap_or_default();
+    let has_ed25519_private = private_keys
         .iter()
         .any(|jwk| jwk_curve(jwk) == Some("Ed25519") && !jwk.is_public());
-    let has_x25519_private = portable_did
-        .private_keys
+    let has_x25519_private = private_keys
         .iter()
         .any(|jwk| jwk_curve(jwk) == Some("X25519") && !jwk.is_public());
 
@@ -449,9 +448,9 @@ mod tests {
             .verification_relationships
             .key_agreement
             .clear();
-        portable_did
-            .private_keys
-            .retain(|jwk| jwk_curve(jwk) != Some("X25519"));
+        if let Some(private_keys) = &mut portable_did.private_keys {
+            private_keys.retain(|jwk| jwk_curve(jwk) != Some("X25519"));
+        }
 
         let error = provider.import_did(portable_did).await.unwrap_err();
 

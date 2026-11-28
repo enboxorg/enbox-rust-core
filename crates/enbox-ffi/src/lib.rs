@@ -1799,7 +1799,7 @@ pub(crate) async fn import_private_keys(
     portable_did: &PortableDid,
 ) -> Result<(), dwn_rs_agent::agent::AgentIdentityError> {
     use dwn_rs_agent::agent::AgentKeyManager;
-    for jwk in &portable_did.private_keys {
+    for jwk in portable_did.private_keys.iter().flatten() {
         key_manager.import_private_jwk(jwk.clone()).await?;
     }
     Ok(())
@@ -3089,7 +3089,7 @@ mod tests {
                 .runtime
                 .block_on(core.credential_vault.get_did())
                 .unwrap();
-            let derived = serde_json::json!({"rootKeyId":"root", "derivationScheme":"modulePath", "derivedPrivateKey":did.private_keys.last().unwrap()});
+            let derived = serde_json::json!({"rootKeyId":"root", "derivationScheme":"modulePath", "derivedPrivateKey":did.private_keys.as_deref().unwrap_or_default().last().unwrap()});
             decryption = serde_json::json!([{"module":"https://example.com/module", "scope":{"kind":"module"}, "derivedPrivateKey":derived}]);
             context = serde_json::json!([{"module":"https://example.com/module", "contextId":"context", "derivedPrivateKey":derived}]);
             core.save_delegate_decryption_keys(decryption.to_string())

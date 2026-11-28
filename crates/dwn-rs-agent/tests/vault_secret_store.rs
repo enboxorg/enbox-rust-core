@@ -482,6 +482,8 @@ async fn auth_helpers_use_envelopes_and_propagate_lock_and_legacy_errors() {
         .await
         .unwrap()
         .private_keys
+        .as_deref()
+        .unwrap_or_default()
         .last()
         .unwrap()
         .clone();
