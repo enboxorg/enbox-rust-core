@@ -23,7 +23,7 @@ use crate::agent::{key_agreement_root_key_id, AgentIdentityError, AgentKeyManage
 use crate::auth::setup::inject_module_encryption;
 
 use super::{
-    AgentDataStore, AgentDwnClient, DwnStatus, EncryptedPayload, ModulesQueryReply,
+    partition_key, AgentDataStore, AgentDwnClient, DwnStatus, EncryptedPayload, ModulesQueryReply,
     RecordsQueryReply, RecordsReadReply, RecordsWriteReply, RecordsWriteRequest, SetOptions,
     StoreError, StoreFuture, StoreRecord, StoredObject, TENANT_SEPARATOR,
 };
@@ -136,12 +136,8 @@ impl<T: StoredObject> DwnDataStore<T> {
         super::resolve_tenant(tenant, self.client.agent_did(), id)
     }
 
-    fn index_key(tenant: &str, id: &str) -> String {
-        format!("{tenant}{TENANT_SEPARATOR}{id}")
-    }
-
     async fn lookup_record_id(&self, tenant: &str, id: &str) -> Result<Option<String>, StoreError> {
-        let key = Self::index_key(tenant, id);
+        let key = partition_key(tenant, id);
         if let Some(record_id) = self.index.get(&key) {
             return Ok(Some(record_id));
         }
@@ -200,7 +196,7 @@ impl<T: StoredObject> DwnDataStore<T> {
                 continue;
             };
             let id = object.stored_object_id()?;
-            self.index.insert(Self::index_key(tenant, &id), record_id);
+            self.index.insert(partition_key(tenant, &id), record_id);
             stored.push(object);
         }
         Ok(stored)
@@ -295,7 +291,7 @@ impl<T: StoredObject> DwnDataStore<T> {
         use_cache: bool,
     ) -> Result<Option<T>, StoreError> {
         if use_cache {
-            if let Some(object) = self.objects.get(record_id) {
+            if let Some(object) = self.objects.get(&partition_key(tenant, record_id)) {
                 return Ok(Some(object));
             }
         }
@@ -320,7 +316,8 @@ impl<T: StoredObject> DwnDataStore<T> {
             return Ok(None);
         };
         if use_cache {
-            self.objects.insert(record_id.to_string(), object.clone());
+            self.objects
+                .insert(partition_key(tenant, record_id), object.clone());
         }
         Ok(Some(object))
     }
@@ -445,9 +442,10 @@ impl<T: StoredObject> AgentDataStore<T> for DwnDataStore<T> {
             };
 
             self.index
-                .insert(Self::index_key(&tenant, id), record_id.clone());
+                .insert(partition_key(&tenant, id), record_id.clone());
             if options.use_cache {
-                self.objects.insert(record_id, data);
+                self.objects
+                    .insert(partition_key(&tenant, &record_id), data);
             }
             Ok(())
         })
@@ -495,8 +493,8 @@ impl<T: StoredObject> AgentDataStore<T> for DwnDataStore<T> {
                     detail: status.detail,
                 });
             }
-            self.index.remove(&Self::index_key(&tenant, id));
-            self.objects.remove(&record_id);
+            self.index.remove(&partition_key(&tenant, id));
+            self.objects.remove(&partition_key(&tenant, &record_id));
             Ok(true)
         })
     }
