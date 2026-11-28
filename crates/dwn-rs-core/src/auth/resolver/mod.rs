@@ -21,8 +21,12 @@ pub mod r#static;
 pub mod universal;
 pub mod web;
 
+#[cfg(any(test, feature = "test-utils"))]
+pub use cache::ManualClock;
 pub use cache::{
-    CachedResolution, DidResolutionCache, MemoryDidResolutionCache, ResolutionCacheError,
+    cached_resolution_size, CachedResolution, DidResolutionCache, DidResolutionCacheConfig,
+    MemoryDidResolutionCache, ResolutionCacheError, ResolutionClock, SystemClock,
+    DEFAULT_MAX_BYTES, DEFAULT_MAX_IDLE, DEFAULT_TOUCH_INTERVAL, DEFAULT_TTL,
 };
 pub use dht::{new_dht_resolver, DhtPublishError, DhtResolver, DhtResolverConfig};
 pub use error::ResolverError;
@@ -83,6 +87,8 @@ impl Resolution {
             cached_at,
             fresh_until,
             stale_until: None,
+            last_used_at: cached_at,
+            pinned: false,
         }
     }
 }
