@@ -379,6 +379,51 @@ async fn did_store_rejects_private_keys_before_dwn_write() {
 }
 
 #[tokio::test]
+async fn portable_did_private_keys_wire_format() {
+    // Covers: ENBOX-AGENT-001
+    let context = open_context(None).await;
+    let recording = Arc::new(RecordingClient::new(context.client.clone()));
+    let store = DwnDidStore::new(recording.clone());
+
+    let value = serde_json::to_value(portable_did(TENANT_A, None)).unwrap();
+    assert!(value.get("privateKeys").is_none());
+    let accepted: PortableDid = serde_json::from_value(value).unwrap();
+    assert!(accepted.private_keys.is_none());
+    assert!(serde_json::to_value(&accepted)
+        .unwrap()
+        .get("privateKeys")
+        .is_none());
+    let uri = accepted.uri.clone();
+    store
+        .set(Some(TENANT_A), &uri, accepted, SetOptions::default())
+        .await
+        .unwrap();
+
+    let (private_key, _) = ed25519_pair(14, &format!("{TENANT_A}#key1"));
+    for private_keys in [Vec::<JWK>::new(), vec![private_key]] {
+        let mut value = serde_json::to_value(portable_did(TENANT_B, None)).unwrap();
+        value["privateKeys"] = serde_json::to_value(&private_keys).unwrap();
+        let did: PortableDid = serde_json::from_value(value).unwrap();
+        assert_eq!(did.private_keys, Some(private_keys));
+
+        let uri = did.uri.clone();
+        let calls = recording.calls();
+        let rejected = store
+            .set(Some(TENANT_B), &uri, did, SetOptions::default())
+            .await;
+        assert!(
+            matches!(&rejected, Err(StoreError::InvalidData { .. })),
+            "{rejected:?}"
+        );
+        assert_eq!(
+            recording.calls(),
+            calls,
+            "rejection must precede any DWN call"
+        );
+    }
+}
+
+#[tokio::test]
 async fn key_store_encrypts_and_reads_back() {
     // Covers: DWN-PROTO-006, DWN-REC-001
     let context = open_context(None).await;
@@ -458,6 +503,7 @@ async fn key_store_fails_closed_without_x25519_key_agreement() {
 
 struct RecordingClient {
     inner: Arc<dyn AgentDwnClient>,
+    calls: AtomicUsize,
     reads: AtomicUsize,
     strip_query_data: AtomicBool,
     tamper_query_data_cid: AtomicBool,
@@ -468,11 +514,16 @@ impl RecordingClient {
     fn new(inner: Arc<dyn AgentDwnClient>) -> Self {
         Self {
             inner,
+            calls: AtomicUsize::new(0),
             reads: AtomicUsize::new(0),
             strip_query_data: AtomicBool::new(false),
             tamper_query_data_cid: AtomicBool::new(false),
             tamper_read_data_cid: AtomicBool::new(false),
         }
+    }
+
+    fn calls(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
     }
 
     fn reads(&self) -> usize {
@@ -490,6 +541,7 @@ impl AgentDwnClient for RecordingClient {
         tenant: &'a str,
         module: &'a str,
     ) -> StoreFuture<'a, Result<ModulesQueryReply, StoreError>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.modules_query(tenant, module)
     }
 
@@ -498,6 +550,7 @@ impl AgentDwnClient for RecordingClient {
         tenant: &'a str,
         definition: Definition,
     ) -> StoreFuture<'a, Result<DwnStatus, StoreError>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.modules_configure(tenant, definition)
     }
 
@@ -505,6 +558,7 @@ impl AgentDwnClient for RecordingClient {
         &'a self,
         request: RecordsWriteRequest,
     ) -> StoreFuture<'a, Result<RecordsWriteReply, StoreError>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.records_write(request)
     }
 
@@ -514,6 +568,7 @@ impl AgentDwnClient for RecordingClient {
         record_id: &'a str,
     ) -> StoreFuture<'a, Result<RecordsReadReply, StoreError>> {
         Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
             self.reads.fetch_add(1, Ordering::SeqCst);
             let mut reply = self.inner.records_read(tenant, record_id).await?;
             if self.tamper_read_data_cid.load(Ordering::SeqCst) {
@@ -531,6 +586,7 @@ impl AgentDwnClient for RecordingClient {
         filter: RecordsFilter,
     ) -> StoreFuture<'a, Result<RecordsQueryReply, StoreError>> {
         Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
             let mut reply = self.inner.records_query(tenant, filter).await?;
             for entry in &mut reply.entries {
                 if self.strip_query_data.load(Ordering::SeqCst) {
@@ -549,6 +605,7 @@ impl AgentDwnClient for RecordingClient {
         tenant: &'a str,
         record_id: &'a str,
     ) -> StoreFuture<'a, Result<DwnStatus, StoreError>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.records_delete(tenant, record_id)
     }
 
@@ -559,6 +616,7 @@ impl AgentDwnClient for RecordingClient {
         module_path: &'a str,
         plaintext: Vec<u8>,
     ) -> StoreFuture<'a, Result<EncryptedPayload, StoreError>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner
             .encrypt_module_path(tenant, module, module_path, plaintext)
     }
@@ -571,6 +629,7 @@ impl AgentDwnClient for RecordingClient {
         encryption: &'a EncryptionEnvelope,
         ciphertext: &'a [u8],
     ) -> StoreFuture<'a, Result<Vec<u8>, StoreError>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner
             .decrypt_module_path(tenant, module, module_path, encryption, ciphertext)
     }
