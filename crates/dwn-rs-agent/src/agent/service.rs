@@ -267,7 +267,7 @@ where
         validate_agent_did_key_requirements(&portable_did)?;
 
         let mut key_uris = Vec::new();
-        for private_jwk in &portable_did.private_keys {
+        for private_jwk in portable_did.private_keys.iter().flatten() {
             key_uris.push(
                 self.key_manager
                     .import_private_jwk(private_jwk.clone())

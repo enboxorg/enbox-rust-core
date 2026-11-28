@@ -28,8 +28,8 @@ pub struct PortableDid {
     pub uri: String,
     pub document: Document,
     pub metadata: DidMetadata,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub private_keys: Vec<JWK>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub private_keys: Option<Vec<JWK>>,
 }
 
 impl Debug for PortableDid {
@@ -134,11 +134,11 @@ impl DidProvider for DeterministicDidJwkProvider {
                     published: Some(false),
                     extra: BTreeMap::new(),
                 },
-                private_keys: vec![
+                private_keys: Some(vec![
                     identity_private_jwk,
                     signing_private_jwk,
                     encryption_private_jwk,
-                ],
+                ]),
             };
             self.dids.insert(portable_did)
         })
@@ -230,11 +230,11 @@ impl DidProvider for DidDhtProvider {
                     published: Some(false),
                     extra: BTreeMap::new(),
                 },
-                private_keys: vec![
+                private_keys: Some(vec![
                     with_key_id(request.identity_private_jwk, identity_id),
                     with_key_id(request.signing_private_jwk, sig_id),
                     with_key_id(request.encryption_private_jwk, enc_id),
-                ],
+                ]),
             };
             self.dids.insert(portable_did)
         })
@@ -312,11 +312,12 @@ mod tests {
             assert_eq!(jwk["kid"], parsed.thumbprint().unwrap());
         }
 
-        assert_eq!(portable_did.private_keys.len(), 3);
+        let private_keys = portable_did.private_keys.as_deref().unwrap_or_default();
+        assert_eq!(private_keys.len(), 3);
         for (key, fragment) in [
-            (&portable_did.private_keys[0], "0"),
-            (&portable_did.private_keys[1], "sig"),
-            (&portable_did.private_keys[2], "enc"),
+            (&private_keys[0], "0"),
+            (&private_keys[1], "sig"),
+            (&private_keys[2], "enc"),
         ] {
             assert!(!key.is_public());
             assert_eq!(key.key_id, Some(format!("{uri}#{fragment}")));

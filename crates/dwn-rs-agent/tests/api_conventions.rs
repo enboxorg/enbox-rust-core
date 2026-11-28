@@ -266,7 +266,7 @@ async fn arc_dyn_backends_match_concrete_backends() {
     let local: Arc<dyn ModuleEndpoint> = Arc::new(MemoryModuleEndpoint::default());
     let remote: Arc<dyn ModuleEndpoint> = Arc::new(MemoryModuleEndpoint::default());
     let key_manager: Arc<dyn AgentKeyManager> = Arc::new(MemoryKeyManager::default());
-    for private_jwk in &dynamic.portable_did.private_keys {
+    for private_jwk in dynamic.portable_did.private_keys.iter().flatten() {
         key_manager
             .import_private_jwk(private_jwk.clone())
             .await
@@ -488,7 +488,7 @@ async fn agent_did_with_non_x25519_agreement() -> (PortableDid, MemoryKeyManager
         })
         .await
         .unwrap();
-    for private_jwk in &init.portable_did.private_keys {
+    for private_jwk in init.portable_did.private_keys.iter().flatten() {
         key_manager
             .import_private_jwk(private_jwk.clone())
             .await
