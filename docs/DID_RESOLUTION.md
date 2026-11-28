@@ -106,7 +106,7 @@ resolved again.
 
 A retained entry stays readable past its freshness window until it is idle-expired or evicted to
 satisfy the unpinned byte budget (least recently used first, ties broken by DID). `pin(did,
-fallback)` exempts an entry from both from automatic eviction; `unpin(did)` restores normal
+fallback)` exempts an entry from both idle and byte-cap automatic eviction; `unpin(did)` restores normal
 retention, and `invalidate`/`clear` remove entries regardless of pin state.
 
 A fresh entry is served immediately. Concurrent cache misses for one DID coalesce into a single

@@ -806,6 +806,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn backwards_clock_jump_neither_evicts_nor_rewinds_the_entry() {
+        let did = "did:example:alice";
+        let clock = clock_at(start());
+        let class = cache(DidResolutionCacheConfig::default(), &clock);
+        class
+            .put(did.to_string(), entry_at(did, start()))
+            .await
+            .unwrap();
+
+        clock.set(start() - Duration::days(1));
+        let read = class.get(did).await.unwrap().unwrap();
+        assert_eq!(read.last_used_at, start());
+        assert_eq!(read.stale_until, Some(start() + DEFAULT_MAX_IDLE));
+
+        class
+            .put(did.to_string(), entry_at(did, clock.now()))
+            .await
+            .unwrap();
+        let rewritten = class.get(did).await.unwrap().unwrap();
+        assert_eq!(rewritten.last_used_at, clock.now());
+        assert_eq!(rewritten.stale_until, Some(clock.now() + DEFAULT_MAX_IDLE));
+    }
+
+    #[tokio::test]
     async fn explicit_invalidation_overrides_pinning() {
         let did = "did:example:alice";
         let class = cache(DidResolutionCacheConfig::default(), &clock_at(start()));
