@@ -12,10 +12,13 @@
 //!   secret-store traits).
 //! - [`auth`] owns tenant registration/setup and the legacy
 //!   connect/delegate-grant helpers.
+//! - [`stores`] owns the DWN-backed agent stores for identities, portable
+//!   DIDs, private keys, and generic agent data. Records are governed by the
+//!   built-in store modules and every mutation passes through DWN admission.
 //! - [`SqliteSecretStore`] (feature `sqlite`) owns the SQLite secret-store
-//!   backend. Future agent/runtime work lands here: vault lifecycle, DWN-backed
-//!   stores, read-through/module caches, and sessions. Permission and
-//!   headless-auth helpers land under [`auth`].
+//!   backend. Future agent/runtime work lands here: vault lifecycle,
+//!   read-through/module caches, and sessions. Permission and headless-auth
+//!   helpers land under [`auth`].
 //!
 //! Consumed seams:
 //!

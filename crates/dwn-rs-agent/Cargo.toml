@@ -19,6 +19,7 @@ did-dht = { path = "../did-dht" }
 dwn-rs-stores = { path = "../dwn-rs-stores", optional = true }
 rusqlite = { version = "0.39", optional = true }
 base64 = "0.23.1"
+bytes = "1.8.0"
 aes = "0.9.3"
 aes-gcm = "0.10"
 pbkdf2 = "0.13"
