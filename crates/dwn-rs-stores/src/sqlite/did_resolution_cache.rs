@@ -14,7 +14,7 @@ use dwn_rs_core::auth::resolver::{
     ResolutionCacheError, ResolutionClock, ResolverFuture, SystemClock,
 };
 use dwn_rs_core::errors::StoreError;
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
 use crate::sqlite::{sqlite_store_error, SqliteStore};
 
@@ -84,6 +84,35 @@ impl SqliteDidResolutionCache {
             .await
             .map_err(cache_backend_error)
     }
+
+    /// Read a row, starting a write transaction only for an eviction or a due touch.
+    async fn read(
+        &self,
+        did: &str,
+        renew_stale: bool,
+    ) -> Result<Option<CachedResolution>, ResolutionCacheError> {
+        let now = self.clock.now();
+        let config = self.config.clone();
+        let connection = self.store.connection().await.map_err(cache_backend_error)?;
+        let outcome = connection
+            .with_reader({
+                let did = did.to_string();
+                let config = config.clone();
+                move |connection| inspect_row(connection, &did, now, &config, renew_stale)
+            })
+            .await
+            .map_err(cache_backend_error)?;
+
+        match outcome {
+            ReadOutcome::Absent => Ok(None),
+            ReadOutcome::Keep(entry) => Ok(Some(*entry)),
+            ReadOutcome::Write => {
+                let did = did.to_string();
+                self.mutate(move |tx| get_row(tx, &did, now, &config, renew_stale))
+                    .await
+            }
+        }
+    }
 }
 
 impl DidResolutionCache for SqliteDidResolutionCache {
@@ -95,12 +124,14 @@ impl DidResolutionCache for SqliteDidResolutionCache {
         &'a self,
         did: &'a str,
     ) -> ResolverFuture<'a, Result<Option<CachedResolution>, ResolutionCacheError>> {
-        Box::pin(async move {
-            let did = did.to_string();
-            let now = self.clock.now();
-            let config = self.config.clone();
-            self.mutate(move |tx| get_row(tx, &did, now, &config)).await
-        })
+        Box::pin(async move { self.read(did, false).await })
+    }
+
+    fn get_retained<'a>(
+        &'a self,
+        did: &'a str,
+    ) -> ResolverFuture<'a, Result<Option<CachedResolution>, ResolutionCacheError>> {
+        Box::pin(async move { self.read(did, true).await })
     }
 
     fn put<'a>(
@@ -143,8 +174,9 @@ impl DidResolutionCache for SqliteDidResolutionCache {
                 match load_row(tx, &did)? {
                     LoadedRow::Present(row) if !row.idle_expired(now, &config) => {
                         tx.execute(
-                            "UPDATE did_resolution_cache SET pinned = 1 WHERE did = ?1",
-                            [&did],
+                            "UPDATE did_resolution_cache SET pinned = 1, last_used_at = ?1 \
+                             WHERE did = ?2",
+                            params![millis(now), &did],
                         )
                         .map_err(sqlite_store_error)?;
                     }
@@ -254,8 +286,15 @@ enum LoadedRow {
     Present(Box<StoredRow>),
 }
 
-fn load_row(tx: &Transaction<'_>, did: &str) -> Result<LoadedRow, StoreError> {
-    let row = tx
+enum ReadOutcome {
+    Absent,
+    Keep(Box<CachedResolution>),
+    /// The row needs a delete or a touch, so the caller runs a write transaction.
+    Write,
+}
+
+fn load_row(connection: &Connection, did: &str) -> Result<LoadedRow, StoreError> {
+    let row = connection
         .query_row(
             "SELECT payload_json, cached_at, fresh_until, last_used_at, pinned \
              FROM did_resolution_cache WHERE did = ?1",
@@ -288,11 +327,37 @@ fn load_row(tx: &Transaction<'_>, did: &str) -> Result<LoadedRow, StoreError> {
     }
 }
 
+fn inspect_row(
+    connection: &Connection,
+    did: &str,
+    now: DateTime<Utc>,
+    config: &DidResolutionCacheConfig,
+    renew_stale: bool,
+) -> Result<ReadOutcome, StoreError> {
+    let row = match load_row(connection, did)? {
+        LoadedRow::Absent => return Ok(ReadOutcome::Absent),
+        LoadedRow::Corrupt => return Ok(ReadOutcome::Write),
+        LoadedRow::Present(row) => *row,
+    };
+    if row.idle_expired(now, config) {
+        return Ok(ReadOutcome::Write);
+    }
+
+    let entry = row.into_entry(config);
+    let renew = (renew_stale || entry.is_fresh_at(now)) && touched(entry.last_used_at, now, config);
+    Ok(if renew {
+        ReadOutcome::Write
+    } else {
+        ReadOutcome::Keep(Box::new(entry))
+    })
+}
+
 fn get_row(
     tx: &Transaction<'_>,
     did: &str,
     now: DateTime<Utc>,
     config: &DidResolutionCacheConfig,
+    renew_stale: bool,
 ) -> Result<Option<CachedResolution>, StoreError> {
     let row = match load_row(tx, did)? {
         LoadedRow::Absent => return Ok(None),
@@ -308,7 +373,7 @@ fn get_row(
     }
 
     let mut entry = row.into_entry(config);
-    if touched(entry.last_used_at, now, config) {
+    if (renew_stale || entry.is_fresh_at(now)) && touched(entry.last_used_at, now, config) {
         entry.last_used_at = now;
         entry.stale_until = (!entry.pinned).then(|| now + config.max_idle);
         tx.execute(
@@ -551,7 +616,6 @@ mod tests {
     }
 
     #[tokio::test]
-    // Covers: DWN-ID-001
     async fn restart_preserves_fresh_and_pinned_entries() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("cache.sqlite3");
@@ -684,6 +748,12 @@ mod tests {
         assert!(cache.get(did).await.unwrap().is_some());
         assert_eq!(
             raw_row(&store, did).await.unwrap(),
+            (payload.clone(), millis(start()))
+        );
+
+        assert!(cache.get_retained(did).await.unwrap().is_some());
+        assert_eq!(
+            raw_row(&store, did).await.unwrap(),
             (payload, millis(start() + Duration::minutes(61)))
         );
         close(store).await;
@@ -741,7 +811,6 @@ mod tests {
     }
 
     #[tokio::test]
-    // Covers: DWN-ID-001
     async fn pin_unpin_and_explicit_invalidation() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("cache.sqlite3");
@@ -783,6 +852,66 @@ mod tests {
             .unwrap();
         cache.clear().await.unwrap();
         assert!(cache.get(did).await.unwrap().is_none());
+        close(store).await;
+    }
+
+    #[tokio::test]
+    async fn pinning_an_existing_entry_renews_last_used_at() {
+        let directory = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(start()));
+        let did = "did:example:alice";
+        let config = DidResolutionCacheConfig {
+            max_idle: Duration::minutes(10),
+            ..Default::default()
+        };
+
+        let store = open_store(&directory.path().join("cache.sqlite3"));
+        let cache = open(&store, &clock, config).await;
+        cache
+            .put(did.to_string(), entry(did, "v1", start()))
+            .await
+            .unwrap();
+
+        clock.set(start() + Duration::minutes(9));
+        cache
+            .pin(did.to_string(), entry(did, "v2", clock.now()))
+            .await
+            .unwrap();
+        assert_eq!(
+            raw_row(&store, did).await.unwrap().1,
+            millis(start() + Duration::minutes(9))
+        );
+        assert_eq!(marker(&cache.get(did).await.unwrap().unwrap()), "v1");
+
+        assert!(cache.unpin(did).await.unwrap());
+        clock.set(start() + Duration::minutes(15));
+        assert!(cache.get(did).await.unwrap().is_some());
+        clock.set(start() + Duration::minutes(19));
+        assert!(cache.get(did).await.unwrap().is_none());
+        close(store).await;
+    }
+
+    #[tokio::test]
+    async fn backwards_clock_jump_neither_evicts_nor_rewinds_the_entry() {
+        let directory = tempfile::tempdir().unwrap();
+        let clock = Arc::new(ManualClock::new(start()));
+        let did = "did:example:alice";
+
+        let store = open_store(&directory.path().join("cache.sqlite3"));
+        let cache = open(&store, &clock, DidResolutionCacheConfig::default()).await;
+        cache
+            .put(did.to_string(), entry(did, "v1", start()))
+            .await
+            .unwrap();
+
+        clock.set(start() - Duration::days(1));
+        let read = cache.get(did).await.unwrap().unwrap();
+        assert_eq!(marker(&read), "v1");
+        assert_eq!(read.last_used_at, start());
+        assert_eq!(read.stale_until, Some(start() + DEFAULT_MAX_IDLE));
+
+        cache.prune().await.unwrap();
+        assert_eq!(raw_row(&store, did).await.unwrap().1, millis(start()));
         close(store).await;
     }
 
