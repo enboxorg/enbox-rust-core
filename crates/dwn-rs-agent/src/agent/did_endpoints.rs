@@ -1,11 +1,23 @@
 //! `#dwn` service inspection and rewriting for agent DID documents.
 
-use super::{AgentIdentityError, AgentIdentityResult};
+use super::{
+    is_did_resolution_unavailable, AgentDidNetwork, AgentIdentityError, AgentIdentityResult,
+    DidResolution,
+};
 
 use serde_json::{json, Value as JsonValue};
 use ssi_dids_core::document::Service;
-use ssi_dids_core::Document;
+use ssi_dids_core::{DIDBuf, Document};
 use url::Url;
+
+/// Why a DID could not be resolved into a `#dwn` endpoint view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DidResolutionFailureCause {
+    NetworkUnavailable,
+    NotFound,
+    InvalidDid,
+    Other,
+}
 
 /// What a DID document advertises for the canonical `#dwn` service.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -13,14 +25,56 @@ pub(crate) enum DwnEndpointStatus {
     Ready(Vec<String>),
     ServiceMissing(String),
     ServiceMalformed(String),
+    ResolutionFailed {
+        cause: DidResolutionFailureCause,
+        detail: String,
+    },
 }
 
 impl DwnEndpointStatus {
     pub(crate) fn message(&self) -> &str {
         match self {
             Self::Ready(_) => "",
-            Self::ServiceMissing(message) | Self::ServiceMalformed(message) => message,
+            Self::ServiceMissing(message)
+            | Self::ServiceMalformed(message)
+            | Self::ResolutionFailed {
+                detail: message, ..
+            } => message,
         }
+    }
+}
+
+/// Resolve a DID document and classify its `#dwn` endpoint advertisement.
+///
+/// A resolver or gateway outage becomes [`DwnEndpointStatus::ResolutionFailed`]
+/// with [`DidResolutionFailureCause::NetworkUnavailable`]; it is never collapsed
+/// into an authoritative miss.
+pub(crate) async fn resolve_dwn_endpoint_status(
+    network: &dyn AgentDidNetwork,
+    did_uri: &str,
+) -> DwnEndpointStatus {
+    if did_uri.parse::<DIDBuf>().is_err() {
+        return DwnEndpointStatus::ResolutionFailed {
+            cause: DidResolutionFailureCause::InvalidDid,
+            detail: format!("invalid DID '{did_uri}'"),
+        };
+    }
+    match network.resolve(did_uri).await {
+        Ok(DidResolution::Found(resolved)) => dwn_endpoint_status(&resolved.document, did_uri),
+        Ok(DidResolution::NotFound) => DwnEndpointStatus::ResolutionFailed {
+            cause: DidResolutionFailureCause::NotFound,
+            detail: format!("DID '{did_uri}' was not found"),
+        },
+        Err(error) if is_did_resolution_unavailable(&error) => {
+            DwnEndpointStatus::ResolutionFailed {
+                cause: DidResolutionFailureCause::NetworkUnavailable,
+                detail: error.detail().to_string(),
+            }
+        }
+        Err(error) => DwnEndpointStatus::ResolutionFailed {
+            cause: DidResolutionFailureCause::Other,
+            detail: error.detail().to_string(),
+        },
     }
 }
 
@@ -289,6 +343,83 @@ mod tests {
             updated.service[1].property_set.get("description"),
             Some(&json!("keep me"))
         );
+    }
+
+    // Covers: DID-DHT-006
+    // Covers: DWN-SYNC-003
+    #[tokio::test]
+    async fn resolution_outages_are_not_service_absence() {
+        struct Offline;
+        impl AgentDidNetwork for Offline {
+            fn resolve<'a>(
+                &'a self,
+                _did_uri: &'a str,
+            ) -> super::super::AgentIdentityFuture<'a, DidResolution> {
+                Box::pin(async {
+                    Err(AgentIdentityError::did_resolution_unavailable(
+                        "gateway timeout",
+                    ))
+                })
+            }
+
+            fn publish<'a>(
+                &'a self,
+                _document: &'a Document,
+                _types: &'a [u64],
+                _sequence: u64,
+                _signer: &'a dyn super::super::AgentDidSigner,
+            ) -> super::super::AgentIdentityFuture<'a, u64> {
+                Box::pin(async { Err(AgentIdentityError::did("unused")) })
+            }
+        }
+
+        let status = resolve_dwn_endpoint_status(&Offline, DID).await;
+        assert_eq!(
+            status,
+            DwnEndpointStatus::ResolutionFailed {
+                cause: DidResolutionFailureCause::NetworkUnavailable,
+                detail: "gateway timeout".to_string(),
+            }
+        );
+    }
+
+    // Covers: DID-DHT-006
+    #[tokio::test]
+    async fn authoritative_absence_is_distinguishable_from_outage() {
+        struct Absent;
+        impl AgentDidNetwork for Absent {
+            fn resolve<'a>(
+                &'a self,
+                _did_uri: &'a str,
+            ) -> super::super::AgentIdentityFuture<'a, DidResolution> {
+                Box::pin(async { Ok(DidResolution::NotFound) })
+            }
+
+            fn publish<'a>(
+                &'a self,
+                _document: &'a Document,
+                _types: &'a [u64],
+                _sequence: u64,
+                _signer: &'a dyn super::super::AgentDidSigner,
+            ) -> super::super::AgentIdentityFuture<'a, u64> {
+                Box::pin(async { Err(AgentIdentityError::did("unused")) })
+            }
+        }
+
+        assert!(matches!(
+            resolve_dwn_endpoint_status(&Absent, DID).await,
+            DwnEndpointStatus::ResolutionFailed {
+                cause: DidResolutionFailureCause::NotFound,
+                ..
+            }
+        ));
+        assert!(matches!(
+            resolve_dwn_endpoint_status(&Absent, "not-a-did").await,
+            DwnEndpointStatus::ResolutionFailed {
+                cause: DidResolutionFailureCause::InvalidDid,
+                ..
+            }
+        ));
     }
 
     // Covers: DID-DHT-006

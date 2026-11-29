@@ -24,6 +24,8 @@ pub enum AgentIdentityError {
     InvalidKeyMaterial { detail: String },
     #[error("AgentIdentityDidError: {detail}")]
     Did { detail: String },
+    #[error("AgentIdentityDidResolutionUnavailable: {detail}")]
+    NetworkUnavailable { detail: String },
     #[error("AgentIdentityKeyManagerError: {detail}")]
     KeyManager { detail: String },
     #[error("AgentIdentityVaultError: {detail}")]
@@ -82,6 +84,7 @@ impl AgentIdentityError {
             "AgentIdentityInvalidMnemonic" => Self::InvalidMnemonic { detail },
             "AgentIdentityInvalidKeyMaterial" => Self::InvalidKeyMaterial { detail },
             "AgentIdentityDidError" => Self::Did { detail },
+            "AgentIdentityDidResolutionUnavailable" => Self::NetworkUnavailable { detail },
             "AgentIdentityKeyManagerError" => Self::KeyManager { detail },
             "AgentIdentityVaultError" => Self::Vault { detail },
             "AgentIdentityLockPoisoned" => Self::LockPoisoned { detail },
@@ -114,6 +117,7 @@ impl AgentIdentityError {
             Self::InvalidMnemonic { .. } => "AgentIdentityInvalidMnemonic",
             Self::InvalidKeyMaterial { .. } => "AgentIdentityInvalidKeyMaterial",
             Self::Did { .. } => "AgentIdentityDidError",
+            Self::NetworkUnavailable { .. } => "AgentIdentityDidResolutionUnavailable",
             Self::KeyManager { .. } => "AgentIdentityKeyManagerError",
             Self::Vault { .. } => "AgentIdentityVaultError",
             Self::LockPoisoned { .. } => "AgentIdentityLockPoisoned",
@@ -146,6 +150,7 @@ impl AgentIdentityError {
             | Self::InvalidMnemonic { detail }
             | Self::InvalidKeyMaterial { detail }
             | Self::Did { detail }
+            | Self::NetworkUnavailable { detail }
             | Self::KeyManager { detail }
             | Self::Vault { detail }
             | Self::LockPoisoned { detail }
@@ -183,6 +188,12 @@ impl AgentIdentityError {
 
     pub(crate) fn did(detail: impl Into<String>) -> Self {
         Self::Did {
+            detail: detail.into(),
+        }
+    }
+
+    pub(crate) fn did_resolution_unavailable(detail: impl Into<String>) -> Self {
+        Self::NetworkUnavailable {
             detail: detail.into(),
         }
     }
@@ -309,7 +320,7 @@ mod tests {
     #[test]
     fn error_codes_are_stable() {
         type ErrorCase = (fn(String) -> AgentIdentityError, &'static str);
-        let cases: [ErrorCase; 22] = [
+        let cases: [ErrorCase; 23] = [
             (
                 AgentIdentityError::invalid_mnemonic,
                 "AgentIdentityInvalidMnemonic",
@@ -319,6 +330,10 @@ mod tests {
                 "AgentIdentityInvalidKeyMaterial",
             ),
             (AgentIdentityError::did, "AgentIdentityDidError"),
+            (
+                AgentIdentityError::did_resolution_unavailable,
+                "AgentIdentityDidResolutionUnavailable",
+            ),
             (
                 AgentIdentityError::key_manager,
                 "AgentIdentityKeyManagerError",
