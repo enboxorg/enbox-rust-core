@@ -5,11 +5,21 @@
 //! persist it submit it through normal DWN admission.
 
 mod endpoint_resolver;
+mod module_cache;
+mod module_graph;
 mod read_through;
 mod response;
 
 pub use self::endpoint_resolver::{
     AgentDwnEndpointResolver, AgentRemoteDwnTransport, RemoteDwnSender,
+};
+pub use self::module_cache::{
+    module_authorization_scope, CachedModule, ModuleAuthorizationScope, ModuleCacheKey,
+    ModuleDefinitionCache, ModuleLookupError, ModuleLookupSource,
+};
+pub use self::module_graph::{
+    AgentModuleGraphError, AgentModuleGraphLoader, ModuleFuture, ModuleGraphRequest,
+    ModulePermissionGrants, ModuleQueryRequestBuilder, ReplicatedModuleOutcome,
 };
 pub use self::read_through::{
     DwnData, DwnDataStream, DwnEndpointError, DwnFuture, DwnReadThrough, DwnReadThroughError,
