@@ -172,7 +172,7 @@ pub(crate) fn find_initial_write(
         .cloned()
 }
 
-pub(crate) fn verify_immutable_properties(
+pub fn verify_immutable_properties(
     initial_write: &Message<Descriptor>,
     new_message: &Message<Descriptor>,
 ) -> Result<(), DwnError> {
@@ -226,7 +226,7 @@ pub(crate) fn verify_immutable_properties(
     Ok(())
 }
 
-pub(crate) fn validate_data_integrity(
+pub fn validate_data_integrity(
     expected_data_cid: &str,
     expected_data_size: u64,
     actual_data_cid: &str,
@@ -247,7 +247,7 @@ pub(crate) fn validate_data_integrity(
     Ok(())
 }
 
-pub(crate) fn encoded_data_bytes(message: &Message<Descriptor>) -> Result<Option<Bytes>, String> {
+pub fn encoded_data_bytes(message: &Message<Descriptor>) -> Result<Option<Bytes>, String> {
     write_fields(message)
         .map_err(|error| error.to_string())?
         .encoded_data
@@ -271,7 +271,7 @@ pub(crate) fn set_encoded_data(
     Ok(())
 }
 
-pub(crate) fn records_write_indexes(
+pub fn records_write_indexes(
     message: &Message<Descriptor>,
     author: &str,
     is_latest_base_state: bool,
@@ -312,7 +312,7 @@ pub(crate) fn records_write_indexes(
     Ok(indexes)
 }
 
-pub(crate) fn records_delete_indexes(
+pub fn records_delete_indexes(
     message: &Message<Descriptor>,
     initial_write: &Message<Descriptor>,
     author: &str,
@@ -381,7 +381,7 @@ pub(crate) fn json_to_index_value(value: &JsonValue) -> Option<Value> {
     }
 }
 
-pub(crate) fn records_filter_to_filter_map(
+pub fn records_filter_to_filter_map(
     filter: &RecordsFilter,
     date_sort: Option<&crate::descriptors::records::DateSort>,
 ) -> BTreeMap<FilterKey, Filter<Value>> {

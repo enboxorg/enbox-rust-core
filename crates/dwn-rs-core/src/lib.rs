@@ -55,6 +55,7 @@ pub mod tasks;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing;
 pub mod value;
+pub mod verification;
 
 pub use dwn::builder::{
     build_native_dwn, build_native_dwn_with_resolver, open_native_stores, NativeDwnConfig,
