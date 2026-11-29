@@ -50,8 +50,6 @@ mod tests {
 
     use super::*;
 
-    // Covers: DWN-SYNC-003
-    // Covers: ENBOX-ERR-001
     #[test]
     fn detects_only_structured_outages() {
         assert!(is_did_resolution_unavailable(
@@ -76,7 +74,6 @@ mod tests {
         ));
     }
 
-    // Covers: ENBOX-ERR-001
     #[test]
     fn detects_structured_status_causes_only() {
         let mut status = Status::new(500, "resolver offline");
@@ -97,7 +94,6 @@ mod tests {
         assert!(!is_dwn_status_did_resolution_unavailable(&status));
     }
 
-    // Covers: DWN-SYNC-003
     #[test]
     fn defers_outages_and_propagates_permanent_failures() {
         assert_eq!(

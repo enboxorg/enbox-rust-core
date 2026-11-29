@@ -252,14 +252,13 @@ impl DwnReadThrough {
     /// A remote reply that verifies is returned; otherwise the local reply is
     /// returned with [`RemoteReadOutcome::Failed`]. A target with no advertised
     /// `#dwn` service yields [`RemoteReadOutcome::Skipped`]. Remote material is
-    /// never admitted as local state (`DWN-AUTH-006`, `DWN-SYNC-002`).
+    /// never admitted as local state.
     pub async fn process(
         &self,
         target_did: &str,
         request: &DwnRequest,
         has_usable_reply: &(dyn Fn(&DwnResponse) -> bool + Send + Sync),
     ) -> Result<ReadThroughResult, DwnReadThroughError> {
-        // Covers: DWN-AUTH-006
         let local = self
             .local
             .process(request)

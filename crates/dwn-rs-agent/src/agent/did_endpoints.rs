@@ -345,8 +345,6 @@ mod tests {
         );
     }
 
-    // Covers: DID-DHT-006
-    // Covers: DWN-SYNC-003
     #[tokio::test]
     async fn resolution_outages_are_not_service_absence() {
         struct Offline;
@@ -383,7 +381,6 @@ mod tests {
         );
     }
 
-    // Covers: DID-DHT-006
     #[tokio::test]
     async fn authoritative_absence_is_distinguishable_from_outage() {
         struct Absent;

@@ -36,7 +36,6 @@ impl AgentDwnEndpointResolver {
         Self { network }
     }
 
-    /// Covers: DID-DHT-006
     pub async fn resolve(&self, did: &str) -> Result<Vec<String>, DwnEndpointError> {
         match resolve_dwn_endpoint_status(self.network.as_ref(), did).await {
             DwnEndpointStatus::Ready(endpoints) => Ok(endpoints),

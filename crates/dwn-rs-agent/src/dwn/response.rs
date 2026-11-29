@@ -108,8 +108,6 @@ impl RemoteResponseVerifier {
         Ok(response)
     }
 
-    // Covers: DWN-AUTH-001
-    // Covers: DWN-PROTO-001
     async fn verify_modules_query(
         &self,
         request: &Message<Descriptor>,
@@ -161,8 +159,6 @@ impl RemoteResponseVerifier {
         Ok(())
     }
 
-    // Covers: DWN-REC-001
-    // Covers: DWN-REC-002
     async fn verify_collection_entries(
         &self,
         request: &Message<Descriptor>,
@@ -190,8 +186,6 @@ impl RemoteResponseVerifier {
         Ok(())
     }
 
-    // Covers: DWN-REC-001
-    // Covers: DWN-REC-002
     async fn verify_records_read(
         &self,
         request: &Message<Descriptor>,
@@ -225,7 +219,6 @@ impl RemoteResponseVerifier {
         Ok(response)
     }
 
-    // Covers: DWN-REC-002
     async fn verify_read_write(
         &self,
         request: &Message<Descriptor>,
@@ -289,8 +282,6 @@ impl RemoteResponseVerifier {
         Ok(())
     }
 
-    // Covers: DWN-REC-001
-    // Covers: DWN-REC-002
     async fn verify_read_delete(
         &self,
         request: &Message<Descriptor>,

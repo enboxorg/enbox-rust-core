@@ -101,8 +101,6 @@ async fn empty_request() -> DwnRequest {
     )
 }
 
-// Covers: DWN-REC-001
-// Covers: DWN-AUTH-006
 #[tokio::test]
 async fn local_usable_reply_skips_the_remote() {
     let (local, local_calls) = StaticLocal::new(200, modules_body(vec![]));
@@ -126,7 +124,6 @@ async fn local_usable_reply_skips_the_remote() {
     );
 }
 
-// Covers: DWN-AUTH-006
 #[tokio::test]
 async fn verified_remote_entry_is_returned() {
     let (local, _) = StaticLocal::new(200, modules_body(vec![]));
@@ -155,7 +152,6 @@ async fn verified_remote_entry_is_returned() {
         .is_some_and(|entries| entries.len() == 1));
 }
 
-// Covers: DWN-SYNC-003
 #[tokio::test]
 async fn authoritative_empty_remote_reply_is_ok() {
     let (local, _) = StaticLocal::new(200, modules_body(vec![]));
@@ -176,7 +172,6 @@ async fn authoritative_empty_remote_reply_is_ok() {
     assert_eq!(result.remote, RemoteReadOutcome::Ok);
 }
 
-// Covers: DWN-SYNC-003
 #[tokio::test]
 async fn non_200_remote_reply_is_returned_as_failed() {
     let (local, _) = StaticLocal::new(200, modules_body(vec![]));
@@ -198,7 +193,6 @@ async fn non_200_remote_reply_is_returned_as_failed() {
     assert_eq!(result.response.status.code, 503);
 }
 
-// Covers: DWN-SYNC-003
 #[tokio::test]
 async fn remote_transport_failure_returns_the_local_reply() {
     let (local, _) = StaticLocal::new(200, modules_body(vec![]));
@@ -221,7 +215,6 @@ async fn remote_transport_failure_returns_the_local_reply() {
     assert_eq!(result.failures.len(), 1);
 }
 
-// Covers: DID-DHT-006
 #[tokio::test]
 async fn missing_dwn_service_skips_the_remote() {
     let (local, _) = StaticLocal::new(200, modules_body(vec![]));
@@ -248,8 +241,6 @@ async fn missing_dwn_service_skips_the_remote() {
     );
 }
 
-// Covers: DWN-SYNC-003
-// Covers: ENBOX-ERR-001
 #[tokio::test]
 async fn did_outage_is_failed_and_not_skipped() {
     let (local, _) = StaticLocal::new(200, modules_body(vec![]));
@@ -273,7 +264,6 @@ async fn did_outage_is_failed_and_not_skipped() {
     assert_eq!(result.response.status.detail, "local");
 }
 
-// Covers: DWN-ID-001
 #[tokio::test]
 async fn failover_skips_a_forged_endpoint_and_returns_the_authentic_one() {
     let (local, _) = StaticLocal::new(200, modules_body(vec![]));
@@ -303,7 +293,6 @@ async fn failover_skips_a_forged_endpoint_and_returns_the_authentic_one() {
     assert_eq!(remote.calls.load(Ordering::SeqCst), 2);
 }
 
-// Covers: DWN-ID-001
 #[tokio::test]
 async fn all_endpoints_failing_surfaces_aggregated_errors() {
     let (local, _) = StaticLocal::new(200, modules_body(vec![]));

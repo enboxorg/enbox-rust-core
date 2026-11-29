@@ -226,7 +226,7 @@ pub fn verify_immutable_properties(
     Ok(())
 }
 
-pub fn validate_data_integrity(
+pub(crate) fn validate_data_integrity(
     expected_data_cid: &str,
     expected_data_size: u64,
     actual_data_cid: &str,
@@ -247,7 +247,7 @@ pub fn validate_data_integrity(
     Ok(())
 }
 
-pub fn encoded_data_bytes(message: &Message<Descriptor>) -> Result<Option<Bytes>, String> {
+pub(crate) fn encoded_data_bytes(message: &Message<Descriptor>) -> Result<Option<Bytes>, String> {
     write_fields(message)
         .map_err(|error| error.to_string())?
         .encoded_data
