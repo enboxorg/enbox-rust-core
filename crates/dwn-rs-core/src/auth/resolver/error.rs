@@ -16,6 +16,9 @@ pub enum ResolverError {
     #[error("internal error: {0}")]
     Internal(String),
 
+    #[error("DID resolution network unavailable: {0}")]
+    NetworkUnavailable(String),
+
     #[error("invalid document length: expected {min}..={max}, found {found}")]
     InvalidDocumentLength {
         min: usize,
@@ -50,7 +53,7 @@ impl ResolverError {
             Self::MethodNotSupported(_) => "methodNotSupported",
             Self::NotFound => "notFound",
 
-            Self::Internal(_) => "internalError",
+            Self::Internal(_) | Self::NetworkUnavailable(_) => "internalError",
             Self::InvalidDocumentLength { .. } => "invalidDidDocumentLength",
             Self::InvalidGatewayUri(_) => "invalidGatewayUri",
             Self::InvalidPublicKey => "invalidPublicKey",
@@ -59,6 +62,12 @@ impl ResolverError {
             Self::InvalidSignature => "invalidSignature",
             Self::KeyAgreementNotFound { .. } => "keyAgreementNotFound",
         }
+    }
+
+    /// Whether the failure is a transient network/availability outage rather
+    /// than an authoritative resolution result.
+    pub fn is_network_unavailable(&self) -> bool {
+        matches!(self, Self::NetworkUnavailable(_))
     }
 }
 
@@ -70,6 +79,10 @@ mod tests {
     fn dht_errors_expose_enbox_codes() {
         let errors = [
             (ResolverError::Internal("failure".into()), "internalError"),
+            (
+                ResolverError::NetworkUnavailable("gateway timeout".into()),
+                "internalError",
+            ),
             (
                 ResolverError::InvalidDocumentLength {
                     min: 72,
@@ -101,6 +114,18 @@ mod tests {
 
         for (error, expected) in errors {
             assert_eq!(error.code(), expected);
+        }
+    }
+
+    #[test]
+    fn network_unavailable_is_distinguished_from_other_internal_failures() {
+        assert!(ResolverError::NetworkUnavailable("offline".into()).is_network_unavailable());
+        for error in [
+            ResolverError::Internal("offline".into()),
+            ResolverError::NotFound,
+            ResolverError::InvalidDid,
+        ] {
+            assert!(!error.is_network_unavailable(), "{error}");
         }
     }
 

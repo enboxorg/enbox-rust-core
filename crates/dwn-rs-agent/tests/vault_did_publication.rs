@@ -380,7 +380,14 @@ async fn fresh_publish_rejections_leave_the_vault_uninitialized() {
             .initialize(PASSWORD, None, vec![])
             .await
             .unwrap_err();
-        assert_eq!(error.code(), "AgentIdentityDidError");
+        assert!(
+            matches!(
+                error.code(),
+                "AgentIdentityDidError" | "AgentIdentityDidResolutionUnavailable"
+            ),
+            "{}",
+            error.code()
+        );
         assert!(harness.snapshot().await.is_empty());
         assert!(!harness.vault.status().await.unwrap().initialized);
     }
@@ -773,7 +780,14 @@ async fn resolution_failures_are_not_treated_as_not_found() {
             )
             .await
             .unwrap_err();
-        assert_eq!(error.code(), "AgentIdentityDidError");
+        assert!(
+            matches!(
+                error.code(),
+                "AgentIdentityDidError" | "AgentIdentityDidResolutionUnavailable"
+            ),
+            "{}",
+            error.code()
+        );
         assert!(harness.transport.puts().is_empty());
         assert!(harness.snapshot().await.is_empty());
     }
@@ -1008,7 +1022,7 @@ async fn reset_resolution_failure_keeps_stored_state() {
         )
         .await
         .unwrap_err();
-    assert_eq!(error.code(), "AgentIdentityDidError");
+    assert_eq!(error.code(), "AgentIdentityDidResolutionUnavailable");
     assert_eq!(harness.snapshot().await, before);
     assert_eq!(harness.transport.puts().len(), 1);
 }

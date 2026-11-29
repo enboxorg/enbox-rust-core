@@ -34,7 +34,17 @@ pub(crate) fn clock_system_time(clock: &AgentClock) -> SystemTime {
 }
 
 fn did_error(error: DhtPublishError) -> AgentIdentityError {
-    AgentIdentityError::did(error.to_string())
+    match &error {
+        DhtPublishError::Transport(message) => {
+            AgentIdentityError::did_resolution_unavailable(message.clone())
+        }
+        DhtPublishError::GatewayUnavailable { status } => {
+            AgentIdentityError::did_resolution_unavailable(format!(
+                "DID DHT gateway unavailable: status {status}"
+            ))
+        }
+        _ => AgentIdentityError::did(error.to_string()),
+    }
 }
 
 /// A document obtained by a fresh resolution, never from a cache.
