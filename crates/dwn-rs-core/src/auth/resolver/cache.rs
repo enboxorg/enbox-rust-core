@@ -173,7 +173,14 @@ pub fn cached_resolution_size(
 pub trait DidResolutionCache: Send + Sync {
     fn config(&self) -> &DidResolutionCacheConfig;
 
+    /// Read `did`, renewing `last_used_at` only while the entry is fresh.
     fn get<'a>(
+        &'a self,
+        did: &'a str,
+    ) -> ResolverFuture<'a, Result<Option<CachedResolution>, ResolutionCacheError>>;
+
+    /// Read `did` for serving a retained entry, renewing `last_used_at` when due.
+    fn get_retained<'a>(
         &'a self,
         did: &'a str,
     ) -> ResolverFuture<'a, Result<Option<CachedResolution>, ResolutionCacheError>>;
@@ -250,6 +257,43 @@ impl MemoryDidResolutionCache {
             .map_err(|error| ResolutionCacheError::Backend(error.to_string()))
             .map(|mut entries| f(&mut entries))
     }
+
+    /// Read an entry, taking the write lock only for an eviction or a due touch.
+    fn read(
+        &self,
+        did: &str,
+        renew_stale: bool,
+    ) -> Result<Option<CachedResolution>, ResolutionCacheError> {
+        let now = self.clock.now();
+        let entries = self
+            .entries
+            .read()
+            .map_err(|error| ResolutionCacheError::Backend(error.to_string()))?;
+        let Some(existing) = entries.get(did) else {
+            return Ok(None);
+        };
+
+        let idle_expired = is_idle_expired(&existing.entry, now, self.max_idle());
+        let renew = (renew_stale || existing.entry.is_fresh_at(now))
+            && is_touch_due(&existing.entry, now, &self.config);
+        if !idle_expired && !renew {
+            return Ok(Some(existing.entry.clone()));
+        }
+        drop(entries);
+
+        self.with_entries(|entries| {
+            if entries
+                .get(did)
+                .is_none_or(|entry| is_idle_expired(&entry.entry, now, self.max_idle()))
+            {
+                entries.remove(did);
+                return None;
+            }
+            let entry = entries.get_mut(did).expect("checked above");
+            touch(&mut entry.entry, now, &self.config);
+            Some(entry.entry.clone())
+        })
+    }
 }
 
 impl DidResolutionCache for MemoryDidResolutionCache {
@@ -261,21 +305,14 @@ impl DidResolutionCache for MemoryDidResolutionCache {
         &'a self,
         did: &'a str,
     ) -> ResolverFuture<'a, Result<Option<CachedResolution>, ResolutionCacheError>> {
-        Box::pin(async move {
-            let now = self.clock.now();
-            self.with_entries(|entries| {
-                if entries
-                    .get(did)
-                    .is_none_or(|entry| is_idle_expired(&entry.entry, now, self.max_idle()))
-                {
-                    entries.remove(did);
-                    return None;
-                }
-                let entry = entries.get_mut(did).expect("checked above");
-                touch(&mut entry.entry, now, &self.config);
-                Some(entry.entry.clone())
-            })
-        })
+        Box::pin(async move { self.read(did, false) })
+    }
+
+    fn get_retained<'a>(
+        &'a self,
+        did: &'a str,
+    ) -> ResolverFuture<'a, Result<Option<CachedResolution>, ResolutionCacheError>> {
+        Box::pin(async move { self.read(did, true) })
     }
 
     fn put<'a>(
@@ -306,6 +343,7 @@ impl DidResolutionCache for MemoryDidResolutionCache {
                 Some(existing) if !is_idle_expired(&existing.entry, now, self.max_idle()) => {
                     existing.entry.pinned = true;
                     existing.entry.stale_until = None;
+                    existing.entry.last_used_at = now;
                 }
                 _ => {
                     let mut entry = fallback;
@@ -370,10 +408,18 @@ fn is_idle_expired(entry: &CachedResolution, now: DateTime<Utc>, max_idle: Durat
 }
 
 fn touch(entry: &mut CachedResolution, now: DateTime<Utc>, config: &DidResolutionCacheConfig) {
-    if now.signed_duration_since(entry.last_used_at) >= config.effective_touch_interval() {
+    if is_touch_due(entry, now, config) {
         entry.last_used_at = now;
         entry.stale_until = (!entry.pinned).then(|| now + config.max_idle);
     }
+}
+
+fn is_touch_due(
+    entry: &CachedResolution,
+    now: DateTime<Utc>,
+    config: &DidResolutionCacheConfig,
+) -> bool {
+    now.signed_duration_since(entry.last_used_at) >= config.effective_touch_interval()
 }
 
 fn prune(
@@ -580,12 +626,33 @@ mod tests {
         assert_eq!(class.get(did).await.unwrap().unwrap().last_used_at, start());
 
         clock.set(start() + DEFAULT_TOUCH_INTERVAL);
-        let touched = class.get(did).await.unwrap().unwrap();
+        assert_eq!(class.get(did).await.unwrap().unwrap().last_used_at, start());
+
+        let touched = class.get_retained(did).await.unwrap().unwrap();
         assert_eq!(touched.last_used_at, start() + DEFAULT_TOUCH_INTERVAL);
         assert_eq!(
             touched.stale_until,
             Some(start() + DEFAULT_TOUCH_INTERVAL + DEFAULT_MAX_IDLE)
         );
+    }
+
+    #[tokio::test]
+    async fn freshness_checks_do_not_renew_a_stale_entry() {
+        let did = "did:example:alice";
+        let clock = clock_at(start());
+        let class = cache(DidResolutionCacheConfig::default(), &clock);
+        class
+            .put(did.to_string(), entry_at(did, start()))
+            .await
+            .unwrap();
+
+        clock.set(start() + Duration::minutes(16));
+        let read = class.get(did).await.unwrap().unwrap();
+        assert_eq!(read.last_used_at, start());
+        assert_eq!(read.stale_until, Some(start() + DEFAULT_MAX_IDLE));
+
+        clock.set(start() + DEFAULT_MAX_IDLE);
+        assert!(class.get(did).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -709,6 +776,39 @@ mod tests {
         assert_eq!(pinned.resolution, resolution(did));
         assert_eq!(pinned.fresh_until, start() + DEFAULT_TTL);
         assert_eq!(pinned.stale_until, None);
+    }
+
+    #[tokio::test]
+    async fn pinning_an_existing_entry_renews_last_used_at() {
+        let did = "did:example:alice";
+        let clock = clock_at(start());
+        let class = cache(
+            DidResolutionCacheConfig {
+                max_idle: Duration::minutes(10),
+                ..Default::default()
+            },
+            &clock,
+        );
+        class
+            .put(did.to_string(), entry_at(did, start()))
+            .await
+            .unwrap();
+
+        clock.set(start() + Duration::minutes(9));
+        class
+            .pin(did.to_string(), entry_at(did, clock.now()))
+            .await
+            .unwrap();
+        assert_eq!(
+            class.get(did).await.unwrap().unwrap().last_used_at,
+            start() + Duration::minutes(9)
+        );
+
+        assert!(class.unpin(did).await.unwrap());
+        clock.set(start() + Duration::minutes(15));
+        assert!(class.get(did).await.unwrap().is_some());
+        clock.set(start() + Duration::minutes(19));
+        assert!(class.get(did).await.unwrap().is_none());
     }
 
     #[tokio::test]

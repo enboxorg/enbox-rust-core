@@ -112,7 +112,9 @@ retention, and `invalidate`/`clear` remove entries regardless of pin state.
 A fresh entry is served immediately. Concurrent cache misses for one DID coalesce into a single
 method resolution; followers receive that result, including a typed failure. When that refresh
 fails for a transient network reason, the resolver serves the retained stale entry if one exists
-and renews its last-used time; authoritative failures (`notFound`, invalid signature or document,
+and renews its last-used time; a freshness check or a direct read of a stale entry does not renew
+it. Pinning an already-cached entry also renews its last-used time, so a later `unpin` starts a
+fresh idle window. Authoritative failures (`notFound`, invalid signature or document,
 redirect loops, invalid gateway target) are returned without deleting the retained entry. Errors
 are never cached. `refresh_resolution` resolves through the method without reading the cache and
 without stale fallback, `cache_resolution` primes a validated document, and `pin_resolution` /
@@ -164,7 +166,7 @@ Remaining work:
 - Resolution and document metadata are still empty for `did:web`.
 - Encryption recipient selection does not yet consume resolved `keyAgreement` methods or perform
   the upstream Ed25519-to-X25519 public-key conversion.
-- Agent-aware refresh policy that writes back the DWN-backed managed DID store, and publish-time
-  prime-and-pin call sites, are not implemented.
+- Agent-aware refresh policy that writes back the managed DID store maintained by the DWN, and
+  publish-time prime-and-pin call sites, are not implemented.
 - DNS resolution enforcement and a transport-level response-size limit are not implemented.
 - Verification method object IDs must remain absolute because SSI represents them as `DIDURLBuf`.

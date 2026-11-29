@@ -186,7 +186,7 @@ impl UniversalResolver {
     }
 
     async fn cached_usable_stale(&self, did: &DID, now: DateTime<Utc>) -> Option<Resolution> {
-        let entry = self.cache.get(did.as_str()).await.ok().flatten()?;
+        let entry = self.cache.get_retained(did.as_str()).await.ok().flatten()?;
         if !entry.is_usable_stale_at(now) {
             return None;
         }
@@ -632,6 +632,13 @@ mod tests {
             Box::pin(async { Err(ResolutionCacheError::Backend("read failure".to_string())) })
         }
 
+        fn get_retained<'a>(
+            &'a self,
+            _did: &'a str,
+        ) -> ResolverFuture<'a, Result<Option<CachedResolution>, ResolutionCacheError>> {
+            Box::pin(async { Err(ResolutionCacheError::Backend("read failure".to_string())) })
+        }
+
         fn put<'a>(
             &'a self,
             _did: String,
@@ -979,7 +986,6 @@ mod tests {
     }
 
     #[tokio::test]
-    // Covers: DWN-ID-001, DWN-ID-002
     async fn serves_the_retained_entry_when_a_refresh_fails_transiently() {
         let did = "did:cached:alice";
         let clock = Arc::new(ManualClock::new(at_start()));
@@ -1011,7 +1017,6 @@ mod tests {
     }
 
     #[tokio::test]
-    // Covers: DWN-ID-001
     async fn does_not_serve_stale_after_an_authoritative_failure() {
         let did = "did:cached:alice";
         let clock = Arc::new(ManualClock::new(at_start()));
@@ -1048,7 +1053,6 @@ mod tests {
     }
 
     #[tokio::test]
-    // Covers: DWN-ID-001
     async fn successful_refresh_replaces_the_stale_entry() {
         let did = "did:cached:alice";
         let clock = Arc::new(ManualClock::new(at_start()));
@@ -1086,7 +1090,6 @@ mod tests {
     }
 
     #[tokio::test]
-    // Covers: DWN-ID-001, DWN-ID-002
     async fn concurrent_stale_refreshes_share_the_retained_entry() {
         let did = "did:cached:alice";
         let clock = Arc::new(ManualClock::new(at_start()));
@@ -1132,7 +1135,6 @@ mod tests {
     }
 
     #[tokio::test]
-    // Covers: DWN-ID-001
     async fn refresh_resolution_bypasses_the_fresh_cache_and_writes_through() {
         let did = "did:cached:alice";
         let clock = Arc::new(ManualClock::new(at_start()));
@@ -1169,7 +1171,6 @@ mod tests {
     }
 
     #[tokio::test]
-    // Covers: DWN-ID-001
     async fn refresh_resolution_never_falls_back_to_a_retained_entry() {
         let did = "did:cached:alice";
         let clock = Arc::new(ManualClock::new(at_start()));
@@ -1197,7 +1198,6 @@ mod tests {
     }
 
     #[tokio::test]
-    // Covers: DWN-ID-001
     async fn primes_and_pins_a_known_document() {
         let did = "did:cached:alice";
         let clock = Arc::new(ManualClock::new(at_start()));
