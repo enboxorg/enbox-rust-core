@@ -7,11 +7,16 @@
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use bytes::Bytes;
 use dwn_rs_core::auth::resolver::ResolverError;
 use dwn_rs_core::replies::Status;
 use serde_json::Value;
+
+use crate::agent::is_dwn_status_did_resolution_unavailable;
+
+use super::RemoteResponseVerifier;
 
 pub type DwnFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -152,4 +157,225 @@ pub trait RemoteDwnTransport: Send + Sync {
         endpoint: &'a str,
         request: &'a DwnRequest,
     ) -> DwnFuture<'a, Result<DwnResponse, DwnTransportError>>;
+}
+
+/// Why a read-through did not consult the remote DWN.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteSkipReason {
+    LocalReplyUsable,
+    NoRemoteTransport,
+    NoEndpoint,
+}
+
+/// What happened on the remote leg of a read-through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteReadOutcome {
+    /// The remote was never consulted.
+    Skipped,
+    /// The remote replied authoritatively.
+    Ok,
+    /// The remote was unreachable or replied non-authoritatively.
+    Failed,
+}
+
+/// Failure class for one endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteFailureKind {
+    Endpoint,
+    Transport,
+    Verification,
+    DidOutage,
+}
+
+/// One failed endpoint, surfaced only when every endpoint failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteEndpointFailure {
+    pub endpoint: String,
+    pub kind: RemoteFailureKind,
+    pub detail: String,
+}
+
+/// Outcome of a read-through.
+pub struct ReadThroughResult {
+    pub response: DwnResponse,
+    pub remote: RemoteReadOutcome,
+    /// Set when `remote` is [`RemoteReadOutcome::Skipped`].
+    pub skipped_because: Option<RemoteSkipReason>,
+    /// Empty unless every advertised endpoint failed.
+    pub failures: Vec<RemoteEndpointFailure>,
+}
+
+impl fmt::Debug for ReadThroughResult {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ReadThroughResult")
+            .field("response", &self.response)
+            .field("remote", &self.remote)
+            .field("skipped_because", &self.skipped_because)
+            .field("failures", &self.failures)
+            .finish()
+    }
+}
+
+/// A local executor failure or a read-through contract error.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum DwnReadThroughError {
+    #[error("local DWN request failed: {0}")]
+    Local(String),
+    #[error("invalid read-through request: {0}")]
+    Request(String),
+}
+
+/// Local-first read-through with verified remote fallback.
+pub struct DwnReadThrough {
+    local: Arc<dyn DwnReadThroughExecutor>,
+    remote: Option<Arc<dyn RemoteDwnTransport>>,
+    verifier: RemoteResponseVerifier,
+}
+
+impl DwnReadThrough {
+    pub fn new(
+        local: Arc<dyn DwnReadThroughExecutor>,
+        remote: Option<Arc<dyn RemoteDwnTransport>>,
+        verifier: RemoteResponseVerifier,
+    ) -> Self {
+        Self {
+            local,
+            remote,
+            verifier,
+        }
+    }
+
+    /// Processes `request` locally, then falls through to the target's remote
+    /// DWN when `has_usable_reply` rejects the local reply.
+    ///
+    /// A remote reply that verifies is returned; otherwise the local reply is
+    /// returned with [`RemoteReadOutcome::Failed`]. A target with no advertised
+    /// `#dwn` service yields [`RemoteReadOutcome::Skipped`]. Remote material is
+    /// never admitted as local state (`DWN-AUTH-006`, `DWN-SYNC-002`).
+    pub async fn process(
+        &self,
+        target_did: &str,
+        request: &DwnRequest,
+        has_usable_reply: &(dyn Fn(&DwnResponse) -> bool + Send + Sync),
+    ) -> Result<ReadThroughResult, DwnReadThroughError> {
+        // Covers: DWN-AUTH-006
+        let local = self
+            .local
+            .process(request)
+            .await
+            .map_err(|error| DwnReadThroughError::Local(error.to_string()))?;
+        if has_usable_reply(&local) {
+            return Ok(ReadThroughResult {
+                response: local,
+                remote: RemoteReadOutcome::Skipped,
+                skipped_because: Some(RemoteSkipReason::LocalReplyUsable),
+                failures: Vec::new(),
+            });
+        }
+
+        let Some(remote) = &self.remote else {
+            return Ok(ReadThroughResult {
+                response: local,
+                remote: RemoteReadOutcome::Skipped,
+                skipped_because: Some(RemoteSkipReason::NoRemoteTransport),
+                failures: Vec::new(),
+            });
+        };
+
+        let endpoints = match remote.resolve_endpoints(target_did).await {
+            Ok(endpoints) if !endpoints.is_empty() => endpoints,
+            Ok(_) => {
+                return Ok(ReadThroughResult {
+                    response: local,
+                    remote: RemoteReadOutcome::Skipped,
+                    skipped_because: Some(RemoteSkipReason::NoEndpoint),
+                    failures: Vec::new(),
+                })
+            }
+            Err(error) if error.is_service_missing() => {
+                return Ok(ReadThroughResult {
+                    response: local,
+                    remote: RemoteReadOutcome::Skipped,
+                    skipped_because: Some(RemoteSkipReason::NoEndpoint),
+                    failures: Vec::new(),
+                })
+            }
+            Err(error) => {
+                return Ok(ReadThroughResult {
+                    response: local,
+                    remote: RemoteReadOutcome::Failed,
+                    skipped_because: None,
+                    failures: vec![RemoteEndpointFailure {
+                        endpoint: target_did.to_string(),
+                        kind: if error.is_network_unavailable() {
+                            RemoteFailureKind::DidOutage
+                        } else {
+                            RemoteFailureKind::Endpoint
+                        },
+                        detail: error.to_string(),
+                    }],
+                })
+            }
+        };
+
+        let mut failures = Vec::new();
+        for endpoint in endpoints {
+            let response = match remote.send(&endpoint, request).await {
+                Ok(response) => response,
+                Err(error) => {
+                    failures.push(RemoteEndpointFailure {
+                        endpoint,
+                        kind: RemoteFailureKind::Transport,
+                        detail: error.to_string(),
+                    });
+                    continue;
+                }
+            };
+            match self.verifier.verify(request, target_did, response).await {
+                Ok(response) => {
+                    let authoritative = has_usable_reply(&response) || response.status.code == 200;
+                    // A non-authoritative reply that reports a DID-resolution
+                    // outage is a transient failure, not a verified absence.
+                    let failures = if !authoritative
+                        && is_dwn_status_did_resolution_unavailable(&response.status)
+                    {
+                        vec![RemoteEndpointFailure {
+                            endpoint,
+                            kind: RemoteFailureKind::DidOutage,
+                            detail: response.status.detail.clone(),
+                        }]
+                    } else {
+                        Vec::new()
+                    };
+                    return Ok(ReadThroughResult {
+                        response,
+                        remote: if authoritative {
+                            RemoteReadOutcome::Ok
+                        } else {
+                            RemoteReadOutcome::Failed
+                        },
+                        skipped_because: None,
+                        failures,
+                    });
+                }
+                Err(error) => failures.push(RemoteEndpointFailure {
+                    endpoint,
+                    kind: if error.is_network_unavailable() {
+                        RemoteFailureKind::DidOutage
+                    } else {
+                        RemoteFailureKind::Verification
+                    },
+                    detail: error.to_string(),
+                }),
+            }
+        }
+
+        Ok(ReadThroughResult {
+            response: local,
+            remote: RemoteReadOutcome::Failed,
+            skipped_because: None,
+            failures,
+        })
+    }
 }
