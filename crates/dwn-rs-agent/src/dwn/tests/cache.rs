@@ -43,8 +43,6 @@ fn delegate(signer: &str, grant: &str) -> ModuleAuthorizationScope {
 
 type Load = Result<Option<Definition>, ModuleLookupError>;
 
-// Covers: DWN-PROTO-001
-// Covers: DWN-AUTH-001
 #[test]
 fn entries_expire_and_never_bleed_across_scopes() {
     let (clock, now) = clock();
@@ -85,7 +83,6 @@ fn entries_expire_and_never_bleed_across_scopes() {
     });
 }
 
-// Covers: DWN-PROTO-001
 #[test]
 fn only_authoritative_absence_is_negative_cached() {
     let (clock, now) = clock();
@@ -132,7 +129,6 @@ fn only_authoritative_absence_is_negative_cached() {
     });
 }
 
-// Covers: DWN-SYNC-003
 #[test]
 fn transient_failures_are_not_cached() {
     let (clock, _) = clock();
@@ -163,7 +159,6 @@ fn transient_failures_are_not_cached() {
     });
 }
 
-// Covers: DWN-PROTO-001
 #[test]
 fn concurrent_misses_coalesce_on_one_load() {
     let (clock, _) = clock();
@@ -215,7 +210,6 @@ fn concurrent_misses_coalesce_on_one_load() {
     });
 }
 
-// Covers: DWN-PROTO-001
 #[test]
 fn a_cancelled_leader_does_not_strand_followers() {
     let (clock, _) = clock();
@@ -262,7 +256,6 @@ fn a_cancelled_leader_does_not_strand_followers() {
     });
 }
 
-// Covers: DWN-PROTO-004
 #[test]
 fn configure_invalidation_evicts_every_scope_for_the_module() {
     let (clock, _) = clock();
@@ -297,7 +290,6 @@ fn configure_invalidation_evicts_every_scope_for_the_module() {
     });
 }
 
-// Covers: DWN-PROTO-004
 #[test]
 fn configure_invalidation_evicts_negative_entries_for_an_immediate_reload() {
     let (clock, now) = clock();
@@ -339,7 +331,6 @@ fn configure_invalidation_evicts_negative_entries_for_an_immediate_reload() {
     });
 }
 
-// Covers: ENBOX-AGENT-011
 #[test]
 fn lifecycle_clears_evict_negative_entries() {
     let (clock, _) = clock();
@@ -370,7 +361,6 @@ fn lifecycle_clears_evict_negative_entries() {
     });
 }
 
-// Covers: ENBOX-AGENT-011
 #[test]
 fn lifecycle_clears_leave_no_session_state() {
     let (clock, _) = clock();

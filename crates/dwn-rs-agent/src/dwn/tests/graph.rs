@@ -226,7 +226,6 @@ async fn loader(
     )
 }
 
-// Covers: DWN-PROTO-005
 #[tokio::test]
 async fn loads_a_local_composed_graph_and_caches_it() {
     let (a, b, c) = chained_definitions();
@@ -246,7 +245,6 @@ async fn loads_a_local_composed_graph_and_caches_it() {
     assert_eq!(local_calls.load(Ordering::SeqCst), 3);
 }
 
-// Covers: DWN-PROTO-005
 #[tokio::test]
 async fn reads_a_remote_only_dependency_through_read_through() {
     let (a, b, c) = chained_definitions();
@@ -264,7 +262,6 @@ async fn reads_a_remote_only_dependency_through_read_through() {
     assert!(graph.definitions_by_uri.contains_key(B));
 }
 
-// Covers: DWN-PROTO-005
 #[tokio::test]
 async fn a_missing_composed_module_fails_the_load() {
     let (a, _, _) = chained_definitions();
@@ -281,7 +278,6 @@ async fn a_missing_composed_module_fails_the_load() {
     ));
 }
 
-// Covers: DWN-PROTO-005
 #[tokio::test]
 async fn a_permission_lookup_failure_is_not_swallowed() {
     let (a, _, _) = chained_definitions();
@@ -303,7 +299,33 @@ async fn a_permission_lookup_failure_is_not_swallowed() {
     ));
 }
 
-// Covers: DWN-PROTO-005
+#[tokio::test]
+async fn a_revoked_grant_is_not_swallowed_as_a_missing_grant() {
+    let (a, _, _) = chained_definitions();
+    let local = BTreeMap::from([(MODULE.to_string(), signed_modules_configure(ALICE, a).await)]);
+    let grants = Grants::new([(
+        MODULE,
+        Err(ModuleLookupError::Rejected {
+            status_code: 401,
+            detail: "grant revoked".to_string(),
+        }),
+    )]);
+    let (loader, local_calls) = loader(local, BTreeMap::new(), grants).await;
+
+    let error = loader
+        .load(&ModuleGraphRequest::new(ALICE, MODULE, ALICE))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        AgentModuleGraphError::Lookup(ModuleLookupError::Rejected {
+            status_code: 401,
+            ..
+        })
+    ));
+    assert_eq!(local_calls.load(Ordering::SeqCst), 0);
+}
+
 #[tokio::test]
 async fn a_missing_grant_falls_back_to_owner_authority() {
     let (a, _, _) = chained_definitions();
@@ -317,7 +339,6 @@ async fn a_missing_grant_falls_back_to_owner_authority() {
     loader.definition(&request, MODULE).await.unwrap();
 }
 
-// Covers: DWN-PROTO-004
 #[tokio::test]
 async fn configure_and_replication_invalidate_the_cached_module() {
     let (a, _, _) = chained_definitions();
@@ -347,7 +368,6 @@ async fn configure_and_replication_invalidate_the_cached_module() {
     assert_eq!(local_calls.load(Ordering::SeqCst), 3);
 }
 
-// Covers: DWN-SYNC-003
 #[tokio::test]
 async fn a_no_endpoint_target_is_a_typed_module_lookup_error() {
     let (a, _, _) = chained_definitions();
@@ -388,20 +408,13 @@ async fn a_no_endpoint_target_is_a_typed_module_lookup_error() {
 
     assert!(matches!(
         loader
-            .fetch_with_read_through(
-                &crate::dwn::ModuleLookupSource::Local,
-                ALICE,
-                "https://modules.example/absent",
-                ALICE,
-                None,
-            )
+            .fetch_with_read_through(ALICE, "https://modules.example/absent", ALICE, None)
             .await
             .unwrap_err(),
         ModuleLookupError::NoEndpoint { .. }
     ));
 }
 
-// Covers: DWN-SYNC-003
 #[tokio::test]
 async fn a_did_outage_preserves_the_typed_failure() {
     let local_modules = LocalModules {
@@ -442,13 +455,7 @@ async fn a_did_outage_preserves_the_typed_failure() {
     );
 
     let error = loader
-        .fetch_with_read_through(
-            &crate::dwn::ModuleLookupSource::Remote(ALICE.to_string()),
-            ALICE,
-            MODULE,
-            ALICE,
-            None,
-        )
+        .fetch_with_read_through(ALICE, MODULE, ALICE, None)
         .await
         .unwrap_err();
     assert!(matches!(error, ModuleLookupError::DidResolution(_)));
@@ -458,7 +465,6 @@ async fn a_did_outage_preserves_the_typed_failure() {
     ));
 }
 
-// Covers: DWN-SYNC-003
 #[tokio::test]
 async fn a_network_unavailable_status_is_a_did_outage_not_an_absence() {
     let request = DwnRequest::new(
@@ -497,13 +503,7 @@ async fn a_network_unavailable_status_is_a_did_outage_not_an_absence() {
         Arc::new(ModuleDefinitionCache::new(clock())),
     );
     let remote_error = loader
-        .fetch_with_read_through(
-            &crate::dwn::ModuleLookupSource::Remote(ALICE.to_string()),
-            ALICE,
-            MODULE,
-            ALICE,
-            None,
-        )
+        .fetch_with_read_through(ALICE, MODULE, ALICE, None)
         .await
         .unwrap_err();
     assert!(matches!(&remote_error, ModuleLookupError::DidResolution(_)));
@@ -526,13 +526,7 @@ async fn a_network_unavailable_status_is_a_did_outage_not_an_absence() {
         Arc::new(ModuleDefinitionCache::new(clock())),
     );
     let local_error = loader
-        .fetch_with_read_through(
-            &crate::dwn::ModuleLookupSource::Local,
-            ALICE,
-            MODULE,
-            ALICE,
-            None,
-        )
+        .fetch_with_read_through(ALICE, MODULE, ALICE, None)
         .await
         .unwrap_err();
     assert!(matches!(&local_error, ModuleLookupError::DidResolution(_)));

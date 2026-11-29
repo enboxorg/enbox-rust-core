@@ -148,7 +148,6 @@ impl AgentModuleGraphLoader {
     }
     /// Loads and resolves the root module's complete dependency closure.
     ///
-    /// Covers: DWN-PROTO-005
     pub async fn load(
         &self,
         request: &ModuleGraphRequest,
@@ -198,12 +197,10 @@ impl AgentModuleGraphLoader {
             &request.target_did,
             module_uri,
         );
-        let source = request.lookup_source.clone();
         let target_did = request.target_did.clone();
         self.cache
             .get_or_load(key, || async {
                 self.fetch_with_read_through(
-                    &source,
                     &target_did,
                     module_uri,
                     signer_did,
@@ -217,7 +214,6 @@ impl AgentModuleGraphLoader {
     /// One uncached read-through module lookup.
     pub async fn fetch_with_read_through(
         &self,
-        _source: &ModuleLookupSource,
         target_did: &str,
         module_uri: &str,
         signer_did: &str,
@@ -307,7 +303,6 @@ impl AgentModuleGraphLoader {
     /// Invalidates cached definitions after an accepted local or remote
     /// `ModulesConfigure`.
     ///
-    /// Covers: DWN-PROTO-004
     pub fn on_modules_configure(
         &self,
         status_code: i32,
@@ -322,7 +317,6 @@ impl AgentModuleGraphLoader {
 
     /// Invalidates cached definitions after a replicated `ModulesConfigure`.
     ///
-    /// Covers: DWN-PROTO-004
     pub fn on_replicated_modules_configure(
         &self,
         outcome: ReplicatedModuleOutcome,
@@ -344,7 +338,6 @@ impl AgentModuleGraphLoader {
 
     /// A locked vault leaves no session-scoped definitions.
     ///
-    /// Covers: ENBOX-AGENT-011
     pub fn on_vault_lock(&self) -> usize {
         self.cache.on_vault_lock()
     }

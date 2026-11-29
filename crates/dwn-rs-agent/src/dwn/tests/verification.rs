@@ -28,8 +28,6 @@ fn with_encoded_data(mut entry: Value, data: &[u8]) -> Value {
     entry
 }
 
-// Covers: DWN-ID-001
-// Covers: DWN-AUTH-001
 #[tokio::test]
 async fn modules_query_accepts_target_signed_published_definition() {
     let definition = native_definition(MODULE, true);
@@ -46,7 +44,6 @@ async fn modules_query_accepts_target_signed_published_definition() {
         .unwrap();
 }
 
-// Covers: DWN-AUTH-001
 #[tokio::test]
 async fn modules_query_rejects_a_definition_signed_by_another_did() {
     let entry = signed_modules_configure(MALLORY, native_definition(MODULE, true)).await;
@@ -62,7 +59,6 @@ async fn modules_query_rejects_a_definition_signed_by_another_did() {
         .is_err());
 }
 
-// Covers: DWN-PROTO-001
 #[tokio::test]
 async fn modules_query_rejects_a_mismatched_module_uri() {
     let entry =
@@ -79,7 +75,6 @@ async fn modules_query_rejects_a_mismatched_module_uri() {
         .is_err());
 }
 
-// Covers: DWN-PROTO-001
 #[tokio::test]
 async fn modules_query_rejects_multiple_entries_for_an_exact_query() {
     let entry = signed_modules_configure(ALICE, native_definition(MODULE, true)).await;
@@ -95,7 +90,6 @@ async fn modules_query_rejects_multiple_entries_for_an_exact_query() {
         .is_err());
 }
 
-// Covers: DWN-ID-001
 #[tokio::test]
 async fn modules_query_rejects_non_200_with_entries() {
     let entry = signed_modules_configure(ALICE, native_definition(MODULE, true)).await;
@@ -111,7 +105,6 @@ async fn modules_query_rejects_non_200_with_entries() {
         .is_err());
 }
 
-// Covers: DWN-AUTH-001
 #[tokio::test]
 async fn anonymous_modules_query_rejects_an_unpublished_definition() {
     let entry = signed_modules_configure(ALICE, native_definition(MODULE, false)).await;
@@ -127,7 +120,6 @@ async fn anonymous_modules_query_rejects_an_unpublished_definition() {
         .is_err());
 }
 
-// Covers: DWN-ID-001
 #[tokio::test]
 async fn modules_query_rejects_a_tampered_definition() {
     let entry = signed_modules_configure(ALICE, native_definition(MODULE, true)).await;
@@ -146,7 +138,6 @@ async fn modules_query_rejects_a_tampered_definition() {
         .is_err());
 }
 
-// Covers: DWN-REC-001
 #[tokio::test]
 async fn records_query_accepts_a_valid_write_with_inline_data() {
     let write = signed_write(ALICE, b"hello", MODULE, "note", true, None, None).await;
@@ -163,7 +154,6 @@ async fn records_query_accepts_a_valid_write_with_inline_data() {
         .unwrap();
 }
 
-// Covers: DWN-REC-001
 #[tokio::test]
 async fn records_query_rejects_inline_data_that_does_not_match_the_signed_cid() {
     let write = signed_write(ALICE, b"hello", MODULE, "note", true, None, None).await;
@@ -181,7 +171,6 @@ async fn records_query_rejects_inline_data_that_does_not_match_the_signed_cid() 
         .is_err());
 }
 
-// Covers: DWN-REC-001
 #[tokio::test]
 async fn records_query_rejects_an_out_of_filter_entry() {
     let write = signed_write(
@@ -206,7 +195,6 @@ async fn records_query_rejects_an_out_of_filter_entry() {
         .is_err());
 }
 
-// Covers: DWN-REC-001
 #[tokio::test]
 async fn anonymous_records_query_rejects_an_unpublished_write() {
     let write = signed_write(ALICE, b"hello", MODULE, "note", false, None, None).await;
@@ -232,7 +220,6 @@ async fn anonymous_records_query_rejects_an_unpublished_write() {
         .is_err());
 }
 
-// Covers: DWN-REC-002
 #[tokio::test]
 async fn records_query_accepts_an_update_with_its_initial_write() {
     let initial = signed_write(ALICE, b"one", MODULE, "note", true, None, None).await;
@@ -261,7 +248,6 @@ async fn records_query_accepts_an_update_with_its_initial_write() {
         .unwrap();
 }
 
-// Covers: DWN-REC-002
 #[tokio::test]
 async fn records_query_rejects_an_update_without_its_initial_write() {
     let initial = signed_write(ALICE, b"one", MODULE, "note", true, None, None).await;
@@ -287,7 +273,6 @@ async fn records_query_rejects_an_update_without_its_initial_write() {
         .is_err());
 }
 
-// Covers: DWN-REC-002
 #[tokio::test]
 async fn records_query_rejects_an_update_that_changes_an_immutable_property() {
     let initial = signed_write(ALICE, b"one", MODULE, "note", true, None, None).await;
@@ -325,7 +310,6 @@ async fn records_query_rejects_an_update_that_changes_an_immutable_property() {
         .is_err());
 }
 
-// Covers: DWN-REC-002
 #[tokio::test]
 async fn records_query_rejects_a_redundant_initial_write() {
     let initial = signed_write(ALICE, b"one", MODULE, "note", true, None, None).await;
@@ -343,7 +327,6 @@ async fn records_query_rejects_a_redundant_initial_write() {
         .is_err());
 }
 
-// Covers: DWN-REC-001
 #[tokio::test]
 async fn records_query_rejects_non_200_with_entries() {
     let write = signed_write(ALICE, b"hello", MODULE, "note", true, None, None).await;
@@ -368,6 +351,22 @@ impl DwnDataStream for Chunks {
     }
 }
 
+struct HostStream {
+    dropped: Arc<AtomicBool>,
+}
+
+impl Drop for HostStream {
+    fn drop(&mut self) {
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+impl DwnDataStream for HostStream {
+    fn next_chunk<'a>(&'a mut self) -> DwnFuture<'a, Result<Option<Bytes>, DwnTransportError>> {
+        Box::pin(async { Ok(Some(Bytes::from_static(b"hel"))) })
+    }
+}
+
 async fn drain(data: &mut DwnData) -> Result<Vec<u8>, DwnTransportError> {
     match data {
         DwnData::Buffered(bytes) => Ok(bytes.to_vec()),
@@ -381,7 +380,6 @@ async fn drain(data: &mut DwnData) -> Result<Vec<u8>, DwnTransportError> {
     }
 }
 
-// Covers: DWN-REC-001
 #[tokio::test]
 async fn records_read_verifies_buffered_and_streamed_data() {
     let write = signed_write(ALICE, b"hello", MODULE, "note", true, None, None).await;
@@ -411,7 +409,6 @@ async fn records_read_verifies_buffered_and_streamed_data() {
     );
 }
 
-// Covers: DWN-REC-001
 #[tokio::test]
 async fn records_read_fails_streamed_data_on_tamper_and_oversize() {
     let write = signed_write(ALICE, b"hello", MODULE, "note", true, None, None).await;
@@ -436,7 +433,37 @@ async fn records_read_fails_streamed_data_on_tamper_and_oversize() {
     assert!(drain(verified.data.as_mut().unwrap()).await.is_err());
 }
 
-// Covers: DWN-REC-002
+#[tokio::test]
+async fn dropping_a_verified_stream_before_eof_drops_the_host_stream() {
+    let write = signed_write(ALICE, b"hello", MODULE, "note", true, None, None).await;
+    let read_request = request(signed_records_read(ALICE, &write.record_id).await);
+    let dropped = Arc::new(AtomicBool::new(false));
+    let mut verified = verifier()
+        .verify(
+            &read_request,
+            ALICE,
+            response(200, read_body(&write.json, None)).with_data(DwnData::Stream(Box::new(
+                HostStream {
+                    dropped: dropped.clone(),
+                },
+            ))),
+        )
+        .await
+        .unwrap();
+
+    let Some(DwnData::Stream(mut stream)) = verified.data.take() else {
+        panic!("expected a streamed payload");
+    };
+    assert_eq!(
+        stream.next_chunk().await.unwrap(),
+        Some(Bytes::from_static(b"hel"))
+    );
+    assert!(!dropped.load(Ordering::SeqCst));
+
+    drop(stream);
+    assert!(dropped.load(Ordering::SeqCst));
+}
+
 #[tokio::test]
 async fn records_read_410_allows_missing_initial_write_but_forbids_data() {
     let initial = signed_write(ALICE, b"one", MODULE, "note", true, None, None).await;
@@ -463,7 +490,6 @@ async fn records_read_410_allows_missing_initial_write_but_forbids_data() {
         .is_err());
 }
 
-// Covers: DWN-REC-001
 #[tokio::test]
 async fn records_read_rejects_empty_success_and_ambiguous_entries() {
     let read_request = request(signed_records_read(ALICE, "missing").await);
@@ -481,8 +507,6 @@ async fn records_read_rejects_empty_success_and_ambiguous_entries() {
         .is_err());
 }
 
-// Covers: DWN-REC-001
-// Covers: DWN-REC-002
 #[tokio::test]
 async fn records_read_accepts_a_verifiable_tombstone() {
     let initial = signed_write(ALICE, b"one", MODULE, "note", true, None, None).await;
@@ -501,7 +525,6 @@ async fn records_read_accepts_a_verifiable_tombstone() {
         .unwrap();
 }
 
-// Covers: DWN-REC-001
 #[tokio::test]
 async fn records_read_rejects_unverifiable_tombstones() {
     let initial = signed_write(ALICE, b"one", MODULE, "note", true, None, None).await;
@@ -575,7 +598,6 @@ impl DwnSubscription for FakeSubscription {
     }
 }
 
-// Covers: DWN-ID-001
 #[tokio::test]
 async fn subscribe_snapshot_failure_closes_the_subscription() {
     let write = signed_write(ALICE, b"hello", MODULE, "note", true, None, None).await;
