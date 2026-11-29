@@ -81,6 +81,7 @@
 
 pub mod agent;
 pub mod auth;
+pub mod dwn;
 #[cfg(feature = "sqlite")]
 mod secrets_store;
 pub mod stores;
