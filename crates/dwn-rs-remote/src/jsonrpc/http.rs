@@ -296,30 +296,39 @@ mod tests {
 
     #[test]
     fn wire_decode_status_only_uses_the_expected_method_default() {
-        let messages = decode_reply(
-            &MessageKind::Messages(MessagesMethod::Query),
-            json!({ "status": { "code": 501, "detail": "Not Implemented" } }),
-        )
-        .expect("status-only reply decodes");
-        assert_eq!(messages.status.code, 501);
-        let Reply::MessageQuery(query) = messages.reply else {
-            panic!("expected a MessagesQuery body");
-        };
-        assert_eq!(*query, messages::Query::default());
+        for (code, detail) in [
+            (200, "OK"),
+            (202, "Accepted"),
+            (400, "Bad Request"),
+            (401, "Unauthorized"),
+            (404, "Not Found"),
+            (409, "Conflict"),
+            (410, "Gone"),
+            (501, "Not Implemented"),
+        ] {
+            let status = json!({ "status": { "code": code, "detail": detail } });
 
-        let delete = decode_reply(
-            &MessageKind::Records(RecordsMethod::Delete),
-            json!({ "status": { "code": 200, "detail": "OK" } }),
-        )
-        .expect("unit reply decodes");
-        assert_eq!(delete.reply, Reply::Empty);
+            let messages = decode_reply(
+                &MessageKind::Messages(MessagesMethod::Query),
+                status.clone(),
+            )
+            .expect("status-only reply decodes");
+            assert_eq!(messages.status.code, code);
+            let Reply::MessageQuery(query) = messages.reply else {
+                panic!("expected a MessagesQuery body");
+            };
+            assert_eq!(*query, messages::Query::default(), "{code}");
 
-        let configure = decode_reply(
-            &MessageKind::Modules(ModulesMethod::Configure),
-            json!({ "status": { "code": 202, "detail": "Accepted" } }),
-        )
-        .expect("unit reply decodes");
-        assert_eq!(configure.reply, Reply::Empty);
+            let delete = decode_reply(&MessageKind::Records(RecordsMethod::Delete), status.clone())
+                .expect("unit reply decodes");
+            assert_eq!(delete.status.code, code);
+            assert_eq!(delete.reply, Reply::Empty, "{code}");
+
+            let configure = decode_reply(&MessageKind::Modules(ModulesMethod::Configure), status)
+                .expect("unit reply decodes");
+            assert_eq!(configure.status.code, code);
+            assert_eq!(configure.reply, Reply::Empty, "{code}");
+        }
     }
 
     #[test]
@@ -401,6 +410,38 @@ mod tests {
         let response = decode_response(&MessageKind::Records(RecordsMethod::Count), &bytes)
             .expect("error envelope parses");
         assert!(matches!(response.result, ResultError::Error(_)));
+    }
+
+    #[tokio::test]
+    async fn wire_call_rejects_a_request_without_a_known_method() {
+        let mut transport =
+            HTTPTransport::new("http://127.0.0.1:1".to_string()).expect("transport");
+        let request: Request = serde_json::from_value(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "dwn.processMessage",
+            "params": {
+                "target": "did:example:alice",
+                "message": {
+                    "descriptor": { "interface": "Messages", "method": "Bogus" },
+                    "authorization": {},
+                },
+            },
+        }))
+        .expect("request parses");
+
+        let error = match transport
+            .call((
+                request,
+                None::<futures_util::stream::Empty<Result<Bytes, std::io::Error>>>,
+            ))
+            .await
+        {
+            Ok(_) => panic!("an unknown method must not be sent"),
+            Err(error) => error,
+        };
+
+        assert_eq!(error.code, JSONRpcErrorCodes::InvalidParams);
     }
 
     #[test]
