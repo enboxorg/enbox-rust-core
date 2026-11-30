@@ -40,6 +40,8 @@ struct FakeCredentials {
     failing: Arc<BTreeSet<String>>,
     deletes: Arc<AtomicUsize>,
     put_gate: Arc<Mutex<Option<PutGate>>>,
+    /// Gate before the value lands, modelling a store that dispatches late.
+    gate_before_apply: Arc<AtomicBool>,
 }
 
 impl FakeCredentials {
@@ -54,6 +56,17 @@ impl FakeCredentials {
             failing: Arc::new(BTreeSet::new()),
             deletes: Arc::new(AtomicUsize::new(0)),
             put_gate: Arc::new(Mutex::new(None)),
+            gate_before_apply: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    async fn wait_for_put_gate(&self) {
+        let gate = self.put_gate.lock().unwrap().clone();
+        if let Some(gate) = gate {
+            if gate.blocked.swap(false, Ordering::SeqCst) {
+                gate.started.notify_one();
+                gate.release.notified().await;
+            }
         }
     }
 
@@ -79,6 +92,10 @@ impl FakeCredentials {
     fn set_put_gate(&self, gate: Option<PutGate>) {
         *self.put_gate.lock().unwrap() = gate;
     }
+
+    fn gate_puts_before_apply(&self) {
+        self.gate_before_apply.store(true, Ordering::SeqCst);
+    }
 }
 
 impl CredentialStore for FakeCredentials {
@@ -89,13 +106,12 @@ impl CredentialStore for FakeCredentials {
         _expires_at: Option<String>,
     ) -> AgentIdentityFuture<'a, ()> {
         Box::pin(async move {
+            if self.gate_before_apply.load(Ordering::SeqCst) {
+                self.wait_for_put_gate().await;
+            }
             self.values.lock().unwrap().insert(key.to_string(), value);
-            let gate = self.put_gate.lock().unwrap().clone();
-            if let Some(gate) = gate {
-                if gate.blocked.swap(false, Ordering::SeqCst) {
-                    gate.started.notify_one();
-                    gate.release.notified().await;
-                }
+            if !self.gate_before_apply.load(Ordering::SeqCst) {
+                self.wait_for_put_gate().await;
             }
             Ok(())
         })
@@ -931,6 +947,102 @@ async fn stale_put_is_removed_by_teardown_instead_of_restored() {
         "AgentSessionEnded"
     );
     assert_eq!(credentials.value("owned-key"), None);
+    assert_eq!(credentials.delete_count(), 1);
+}
+
+#[tokio::test]
+async fn teardown_removes_an_in_flight_credential_write_after_it_settles() {
+    let credentials = Arc::new(FakeCredentials::default());
+    credentials.gate_puts_before_apply();
+    let owner = AgentSessionOwner::new(unlocked_vault().await);
+    let start = owner
+        .start(params(
+            "did:example:agent",
+            None,
+            SessionRuntime {
+                credentials: Some(credentials.clone()),
+                ..Default::default()
+            },
+            &["owned-key"],
+        ))
+        .await;
+    let facade = start.session.credentials().unwrap();
+    let gate = PutGate::new();
+    credentials.set_put_gate(Some(gate.clone()));
+    let mut write = Box::pin(facade.put("owned-key", b"stale".to_vec(), None));
+    tokio::select! {
+        _ = gate.started.notified() => {}
+        result = &mut write => panic!("write completed before the gate opened: {result:?}"),
+    }
+
+    gate.release.notify_one();
+    let mut teardown = Box::pin(owner.disconnect());
+    tokio::select! {
+        biased;
+        _ = &mut teardown => panic!("teardown passed the in-flight write's key"),
+        _ = tokio::task::yield_now() => {}
+    }
+
+    assert_eq!(
+        write.as_mut().await.unwrap_err().code(),
+        "AgentSessionEnded"
+    );
+    teardown.await.unwrap();
+    assert_eq!(credentials.value("owned-key"), None);
+    assert_eq!(credentials.delete_count(), 1);
+}
+
+#[tokio::test]
+async fn replacement_is_published_only_after_the_retired_write_settles() {
+    let credentials = Arc::new(FakeCredentials::default());
+    credentials.gate_puts_before_apply();
+    let owner = AgentSessionOwner::new(unlocked_vault().await);
+    let old = owner
+        .start(params(
+            "did:example:old",
+            None,
+            SessionRuntime {
+                credentials: Some(credentials.clone()),
+                ..Default::default()
+            },
+            &["old-key"],
+        ))
+        .await;
+    let facade = old.session.credentials().unwrap();
+    let gate = PutGate::new();
+    credentials.set_put_gate(Some(gate.clone()));
+    let mut write = Box::pin(facade.put("old-key", b"stale".to_vec(), None));
+    tokio::select! {
+        _ = gate.started.notified() => {}
+        result = &mut write => panic!("write completed before the gate opened: {result:?}"),
+    }
+
+    gate.release.notify_one();
+    let mut start = Box::pin(owner.start(params(
+        "did:example:new",
+        None,
+        SessionRuntime {
+            credentials: Some(credentials.clone()),
+            ..Default::default()
+        },
+        &["new-key"],
+    )));
+    tokio::select! {
+        biased;
+        _ = &mut start => panic!("replacement was published before the retired write settled"),
+        _ = tokio::task::yield_now() => {}
+    }
+    assert!(owner.current().await.is_none());
+
+    assert_eq!(
+        write.as_mut().await.unwrap_err().code(),
+        "AgentSessionEnded"
+    );
+    let replacement = start.await;
+    assert!(replacement.cleanup_error.is_none());
+    assert!(owner.current().await.is_some());
+    replacement.session.ensure_active().await.unwrap();
+    assert_eq!(credentials.value("old-key"), None);
     assert_eq!(credentials.delete_count(), 1);
 }
 

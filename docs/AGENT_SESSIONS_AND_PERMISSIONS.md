@@ -37,10 +37,25 @@ comparison is assumed, and an equal-valued replacement write is not mistaken for
 the retired one. A replacement lifetime is published only after the previous
 lifetime's cleanup settles.
 
+Two consequences follow from that ordering. A write authorized while the session
+was live can still commit after the lifetime ends on the lock or failure paths,
+because those paths preserve credentials; it is a committed effect of a live
+submission and can never revert or delete a later lifetime's write. And when a
+replacement re-declares a key name the retired lifetime owned, the value already
+in the store carries forward until the replacement writes; hosts that want a
+clean value should not reuse a retired name. Owner transitions are serialized
+across their vault and credential-store I/O, so `unlock` holds that lock through
+key derivation and a host-injected store whose operations never settle blocks
+every transition; hosts must bound both. Because a replacement is published only
+after cleanup settles, `current()` is `None` during that window; a caller that
+needs the replacement should use the `SessionStart` return instead of polling.
+
 The session exposes only its guarded credential, permissions, sync, and DWN
 facades. A host that independently kept one of the injected `Arc` capabilities
 retains that capability directly; that is the documented exception, not a
-session-blessed bypass.
+session-blessed bypass. The retained-key boundary is declaration-based in the
+same way: a later lifetime that declares a retained key uses the host's own
+authority, equivalent to the retained `Arc`.
 
 ## Permissions
 
@@ -87,7 +102,9 @@ to the knowledge repository remains:
   race/fencing behavior (no local invariant IDs are invented here); the
   session-isolation contract should record that credential mutation serializes
   with scoped teardown at the session boundary rather than comparing store
-  values;
+  values, that a write submitted while live may still land on the preserving
+  lock/failure paths, and that same-key reuse across generations carries the
+  prior value into the new lifetime;
 - an extended `conformance/permissions.md` covering the eight operations, the
   catalog cache and generation fence, and the session lifecycle guard;
 - package-map/current-baseline updates for the `dwn-rs-agent` session and
