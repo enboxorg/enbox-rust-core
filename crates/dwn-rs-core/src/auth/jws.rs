@@ -155,16 +155,26 @@ impl RecordsWriteAuthorizationPayload {
         #[derive(Serialize, Deserialize, Debug, Default, PartialEq, Clone)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
         pub(crate) struct Repr {
+            #[serde(serialize_with = "crate::ser::serialize_cid")]
             pub(crate) descriptor_cid: Cid,
             pub(crate) record_id: String,
             pub(crate) context_id: String,
-            #[serde(skip_serializing_if = "Option::is_none")]
+            #[serde(
+                skip_serializing_if = "Option::is_none",
+                serialize_with = "crate::ser::optional_cid_string::serialize"
+            )]
             pub(crate) attestation_cid: Option<Cid>,
-            #[serde(skip_serializing_if = "Option::is_none")]
+            #[serde(
+                skip_serializing_if = "Option::is_none",
+                serialize_with = "crate::ser::optional_cid_string::serialize"
+            )]
             pub(crate) encryption_cid: Option<Cid>,
             #[serde(skip_serializing_if = "Option::is_none")]
             pub(crate) permission_grant_id: Option<String>,
-            #[serde(skip_serializing_if = "Option::is_none")]
+            #[serde(
+                skip_serializing_if = "Option::is_none",
+                serialize_with = "crate::ser::optional_cid_string::serialize"
+            )]
             pub(crate) delegated_grant_id: Option<Cid>,
             #[serde(skip_serializing_if = "Option::is_none")]
             pub(crate) module_role: Option<String>,
@@ -1189,6 +1199,120 @@ mod tests {
                 "permissionGrantIds": ["grant-a", "grant-b"],
             })
         );
+    }
+
+    // Covers: DWN-REC-001
+    #[test]
+    fn records_write_authorization_payload_serializes_distinct_cids_as_strings() {
+        let descriptor_cid =
+            Cid::from_str("bafyreietui4xdkiu4xvmx4fi2jivjtndbhb4drzpxomrjvd4mdz4w2avra").unwrap();
+        // A CIDv0 value exercises the same string form without base conversion.
+        let attestation_cid =
+            Cid::from_str("QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG").unwrap();
+        let encryption_cid =
+            Cid::from_str("bafyreia3vo2bkk4b4nshzup55wgkdgwpr5bsa474iyngfcegompdko6kt4").unwrap();
+        let delegated_grant_id =
+            Cid::from_str("bafyreihvhgfyulbru7rcnpobp2iazawtziyunshg6p4fjxpbdverfuq26u").unwrap();
+
+        let payload = RecordsWriteAuthorizationPayload::new(
+            descriptor_cid,
+            "record-id".to_string(),
+            "context-id".to_string(),
+            Some(attestation_cid),
+            Some(encryption_cid),
+            Some("permission-grant-id".to_string()),
+            Some(delegated_grant_id),
+            Some("adminRole".to_string()),
+        )
+        .unwrap();
+
+        let value: serde_json::Value = serde_json::from_slice(&payload.payload_bytes()).unwrap();
+        assert_eq!(value["descriptorCid"], descriptor_cid.to_string());
+        assert_eq!(value["attestationCid"], attestation_cid.to_string());
+        assert_eq!(value["encryptionCid"], encryption_cid.to_string());
+        assert_eq!(value["delegatedGrantId"], delegated_grant_id.to_string());
+        assert_eq!(value["recordId"], "record-id");
+        assert_eq!(value["contextId"], "context-id");
+        assert_eq!(value["permissionGrantId"], "permission-grant-id");
+        assert_eq!(value["moduleRole"], "adminRole");
+        assert_eq!(value.as_object().unwrap().len(), 8);
+
+        let cid_members = [
+            "descriptorCid",
+            "attestationCid",
+            "encryptionCid",
+            "delegatedGrantId",
+        ];
+        for (index, member) in cid_members.iter().enumerate() {
+            for other in &cid_members[index + 1..] {
+                assert_ne!(value[member], value[other], "{member} reused {other}");
+            }
+        }
+    }
+
+    // Covers: DWN-REC-001
+    #[test]
+    fn records_write_authorization_payload_omits_absent_optionals() {
+        let descriptor_cid =
+            Cid::from_str("bafyreietui4xdkiu4xvmx4fi2jivjtndbhb4drzpxomrjvd4mdz4w2avra").unwrap();
+        let attestation_cid =
+            Cid::from_str("QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG").unwrap();
+        let encryption_cid =
+            Cid::from_str("bafyreia3vo2bkk4b4nshzup55wgkdgwpr5bsa474iyngfcegompdko6kt4").unwrap();
+        let delegated_grant_id =
+            Cid::from_str("bafyreihvhgfyulbru7rcnpobp2iazawtziyunshg6p4fjxpbdverfuq26u").unwrap();
+
+        for mask in 0u8..16 {
+            let attestation = (mask & 1 != 0).then_some(attestation_cid);
+            let encryption = (mask & 2 != 0).then_some(encryption_cid);
+            let delegated_grant = (mask & 4 != 0).then_some(delegated_grant_id);
+
+            let payload = RecordsWriteAuthorizationPayload::new(
+                descriptor_cid,
+                "record-id".to_string(),
+                "context-id".to_string(),
+                attestation,
+                encryption,
+                None,
+                delegated_grant,
+                None,
+            )
+            .unwrap();
+            let value: serde_json::Value =
+                serde_json::from_slice(&payload.payload_bytes()).unwrap();
+            let object = value.as_object().unwrap();
+
+            assert_eq!(value["descriptorCid"], descriptor_cid.to_string());
+            assert_eq!(value["recordId"], "record-id");
+            assert_eq!(value["contextId"], "context-id");
+            if mask & 1 != 0 {
+                assert_eq!(value["attestationCid"], attestation_cid.to_string());
+            }
+            if mask & 2 != 0 {
+                assert_eq!(value["encryptionCid"], encryption_cid.to_string());
+            }
+            if mask & 4 != 0 {
+                assert_eq!(value["delegatedGrantId"], delegated_grant_id.to_string());
+            }
+            assert_eq!(
+                object.len(),
+                3 + usize::from(mask & 1 != 0)
+                    + usize::from(mask & 2 != 0)
+                    + usize::from(mask & 4 != 0)
+            );
+            for (bit, member) in [
+                (1u8, "attestationCid"),
+                (2u8, "encryptionCid"),
+                (4u8, "delegatedGrantId"),
+            ] {
+                if mask & bit == 0 {
+                    assert!(
+                        !object.contains_key(member),
+                        "{member} must be omitted, not null, for mask {mask}"
+                    );
+                }
+            }
+        }
     }
 
     #[tokio::test]

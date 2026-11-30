@@ -13,10 +13,13 @@ use serde_json::json;
 
 use crate::auth::jws::{AuthorizationPayloadData, PermissionGrantInvocation};
 use crate::auth::resolver::{DidResolver, Resolution, ResolverError, ResolverFuture};
-use crate::auth::Jws;
+use crate::auth::{Authorization, Jws};
 use crate::cid::generate_dag_pb_cid_from_bytes;
-use crate::descriptors::MessageDescriptor;
-use crate::descriptors::{records::write_fields, ReadDescriptor, Records};
+use crate::descriptors::{
+    records::{entry_id, write_fields, WriteParameters},
+    ReadDescriptor, Records, RecordsWriteDescriptor,
+};
+use crate::descriptors::{MessageDescriptor, MessageParameters};
 use crate::dwn::Handler;
 use crate::errors::EventLogError;
 use crate::errors::{DataStoreError, DwnError, DwnErrorCode, MessageStoreError, StoreError};
@@ -174,6 +177,74 @@ async fn records_write_read_query_and_count_published_inline_data() {
         reply.reply.entry.as_ref().unwrap().encoded_data.as_deref(),
         Some(URL_SAFE_NO_PAD.encode(&data).as_str())
     );
+}
+
+// Covers: DWN-REC-001
+#[tokio::test]
+async fn typed_write_parameter_authorization_payload_is_admissible() {
+    const TIMESTAMP: &str = "2025-01-01T00:00:00.000000Z";
+
+    let mut message_store = TestMessageStore::default();
+    let mut data_store = TestDataStore::default();
+    message_store.open().await.unwrap();
+    data_store.open().await.unwrap();
+    put_notes_module_without_actions(TENANT, &message_store).await;
+
+    let data = Bytes::from_static(b"typed parameter payload");
+    let parameters = WriteParameters {
+        module: Some("http://example.com/notes".to_string()),
+        module_path: Some("note".to_string()),
+        data_cid: Some(generate_dag_pb_cid_from_bytes(&data).to_string()),
+        data_size: Some(data.len() as u64),
+        data_format: "text/plain".to_string(),
+        date_created: Some(parse_time(TIMESTAMP)),
+        message_timestamp: Some(parse_time(TIMESTAMP)),
+        ..Default::default()
+    };
+    let (descriptor, fields) = parameters.build().await.unwrap();
+    let mut fields = fields.expect("write parameters must build fields");
+
+    // The typed parameters carry neither field, so supply the identifiers the
+    // descriptor implies for a root record.
+    let record_id = entry_id(TENANT, &descriptor).unwrap();
+    fields.record_id = Some(record_id.clone());
+    fields.context_id = Some(record_id.clone());
+
+    let payload = parameters
+        .authorization_payload(
+            descriptor.cid(),
+            &fields,
+            None,
+            PermissionGrantInvocation::None,
+            None,
+        )
+        .expect("typed write parameters must produce an authorization payload");
+    let signature = Jws::create(&payload, &[test_signer()]).await.unwrap();
+    let encoded: serde_json::Value = serde_json::from_slice(
+        &URL_SAFE_NO_PAD
+            .decode(signature.payload.as_deref().unwrap())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(encoded["descriptorCid"], descriptor.cid().to_string());
+    assert_eq!(encoded["recordId"], record_id);
+    assert_eq!(encoded["contextId"], record_id);
+
+    fields.authorization = Authorization {
+        signature,
+        ..Default::default()
+    };
+    let message: Message<RecordsWriteDescriptor> = Message { descriptor, fields };
+    let raw = serde_json::to_value(&message).unwrap();
+
+    admit_message(&raw).expect("typed write must clear normal ingress");
+    let handler = RecordsWriteHandler::<_, _>::new(
+        message_store,
+        data_store,
+        Some(Arc::new(test_resolver())),
+    );
+    let reply = handler.run(TENANT, &raw, Some(data)).await;
+    assert_eq!(reply.status.code, 202, "{}", reply.status.detail);
 }
 
 #[tokio::test]
@@ -4309,6 +4380,35 @@ async fn records_write_encrypted_path_with_matching_entry_is_accepted() {
     let write = enc_module_write(ENC_NOTES_MODULE, "note", ENC_WRITE_TIME, Some(envelope)).await;
     let reply = handler.run("did:example:alice", &write, write_data()).await;
     assert_eq!(reply.status.code, 202, "{}", reply.status.detail);
+}
+
+// Covers: DWN-REC-001
+#[tokio::test]
+async fn records_write_mutated_encryption_envelope_is_rejected() {
+    let (message_store, data_store) = open_stores().await;
+    put_module_definition(
+        TENANT,
+        &message_store,
+        enc_notes_definition(true, true),
+        ENC_T1,
+    )
+    .await;
+    let handler = enc_test_handler(message_store, data_store).await;
+
+    let envelope = envelope_with_entries(vec![module_path_entry(&path_key_id())]);
+    let write = enc_module_write(ENC_NOTES_MODULE, "note", ENC_WRITE_TIME, Some(envelope)).await;
+
+    // The unmodified write is covered by the matching-entry test; changing the
+    // committed envelope after signing must still fail the encryption commitment.
+    let mut tampered = write;
+    tampered["encryption"]["initializationVector"] = json!("AAECAwQFBgcICQoLDA0ODw");
+    let reply = handler.run(TENANT, &tampered, write_data()).await;
+    assert_eq!(reply.status.code, 400, "{}", reply.status.detail);
+    assert!(
+        reply.status.detail.contains("mismatch"),
+        "{}",
+        reply.status.detail
+    );
 }
 
 // Covers: DWN-PROTO-001
