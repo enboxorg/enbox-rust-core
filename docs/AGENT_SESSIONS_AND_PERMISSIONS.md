@@ -30,8 +30,12 @@ reach a retained revocation-retry credential by name.
 Cleanup is deliberately scoped. Lock preserves encrypted persisted credentials
 for authenticated restoration. Disconnect, replacement, and shutdown remove only
 the session's declared keys, excluding keys the replacement now owns and keys a
-revocation-retry owner retains. A credential write that settles after retirement
-restores the value it replaced instead of deleting a newer or pre-existing value.
+revocation-retry owner retains. Credential mutation and scoped teardown share one
+per-lifetime lock, so a write that settles after retirement is dropped and a write
+that already landed is removed by teardown; no compare-and-swap or value
+comparison is assumed, and an equal-valued replacement write is not mistaken for
+the retired one. A replacement lifetime is published only after the previous
+lifetime's cleanup settles.
 
 The session exposes only its guarded credential, permissions, sync, and DWN
 facades. A host that independently kept one of the injected `Arc` capabilities
@@ -68,7 +72,10 @@ admission decides whether an operation is authorized.
 
 Sync control targets a complete connected/delegate/generation binding. A
 binding retired by session teardown records a delayed startup as stopped, so it
-cannot begin intake or disturb its replacement.
+cannot begin intake or disturb its replacement. `MemorySessionSyncControl`
+retains one retired binding per ended generation for the lifetime of the
+control; a long-lived production control should prune generations older than its
+serving window rather than reuse an unbounded in-memory instance.
 
 ## Knowledge follow-ups
 
@@ -77,7 +84,10 @@ to the knowledge repository remains:
 
 - a dedicated generic session/permissions knowledge page and allocated
   invariants for session generation isolation, grant ranking, and catalog
-  race/fencing behavior (no local invariant IDs are invented here);
+  race/fencing behavior (no local invariant IDs are invented here); the
+  session-isolation contract should record that credential mutation serializes
+  with scoped teardown at the session boundary rather than comparing store
+  values;
 - an extended `conformance/permissions.md` covering the eight operations, the
   catalog cache and generation fence, and the session lifecycle guard;
 - package-map/current-baseline updates for the `dwn-rs-agent` session and

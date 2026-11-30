@@ -241,6 +241,9 @@ pub struct AgentSession {
     runtime: SessionRuntime,
     lifecycle: SessionLifecycle,
     generation: u64,
+    /// Serializes credential mutation with teardown's scoped removal. Clones
+    /// share it, so a write cannot land after teardown has passed its key.
+    credential_operations: Arc<Mutex<()>>,
 }
 
 impl AgentSession {
@@ -263,6 +266,7 @@ impl AgentSession {
             runtime: params.runtime,
             lifecycle,
             generation,
+            credential_operations: Arc::new(Mutex::new(())),
         }
     }
 
@@ -311,13 +315,6 @@ impl AgentSession {
             Err(SessionError::CredentialOutOfScope {
                 key: key.to_string(),
             })
-        }
-    }
-
-    async fn vault_is_locked(&self) -> bool {
-        match &self.runtime.vault {
-            Some(vault) => vault.is_locked().await,
-            None => false,
         }
     }
 
@@ -440,6 +437,10 @@ impl AgentSession {
 
         if reason.removes_credentials() {
             if let Some(store) = &self.runtime.credentials {
+                // A guarded write that started before retirement may still be
+                // settling. Hold the same lock the facade uses so removal runs
+                // after it, and the replacement never inherits its write.
+                let _credentials = self.credential_operations.lock().await;
                 for key in &self.credential_keys {
                     if self.retained_credential_keys.contains(key)
                         || protected_credentials.contains(key)
@@ -515,21 +516,21 @@ impl AgentSessionOwner {
     }
 
     /// Replace the current lifetime. The old lifetime is fenced first; its
-    /// cleanup never targets the replacement's credentials.
+    /// cleanup never targets the replacement's credentials, and the replacement
+    /// is published only after that cleanup settles.
     pub async fn start(&self, mut params: AgentSessionParams) -> SessionStart {
         let _operation = self.operations.lock().await;
         params.runtime.vault = Some(self.vault.clone());
         let generation = self.next_generation.fetch_add(1, Ordering::SeqCst);
+        let session = AgentSession::with_lifecycle(params, SessionLifecycle::new(), generation);
 
-        let (session, previous) = {
+        let previous = {
             let mut state = self.state.lock().await;
             let previous = state.take();
             if let Some(previous) = &previous {
                 previous.lifecycle.end();
             }
-            let session = AgentSession::with_lifecycle(params, SessionLifecycle::new(), generation);
-            *state = Some(session.clone());
-            (session, previous)
+            previous
         };
 
         let protected: BTreeSet<String> = session.credential_keys.iter().cloned().collect();
@@ -540,6 +541,8 @@ impl AgentSessionOwner {
                 .err(),
             None => None,
         };
+
+        *self.state.lock().await = Some(session.clone());
 
         SessionStart {
             session,
@@ -712,6 +715,7 @@ pub struct SessionCredentials<'a> {
 impl SessionCredentials<'_> {
     pub async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, SessionError> {
         self.session.ensure_owned_credential(key)?;
+        let _operation = self.session.credential_operations.lock().await;
         self.session.run_cancellable(self.store.get(key)).await
     }
 
@@ -722,39 +726,17 @@ impl SessionCredentials<'_> {
         expires_at: Option<String>,
     ) -> Result<(), SessionError> {
         self.session.ensure_owned_credential(key)?;
-        self.session.ensure_active().await?;
-        // Capture the prior value so a write that settles after retirement can
-        // restore it instead of erasing credential state this call replaced.
-        let previous = self.store.get(key).await.ok();
-        let written = value.clone();
-        let result = self
-            .session
+        // Hold the teardown lock across the write so scoped removal always runs
+        // after an in-flight write, never before it.
+        let _operation = self.session.credential_operations.lock().await;
+        self.session
             .run_cancellable(self.store.put(key, value, expires_at))
-            .await;
-        if matches!(result, Err(SessionError::Ended { .. }))
-            && !self.session.vault_is_locked().await
-        {
-            if let Ok(Some(current)) = self.store.get(key).await {
-                if current == written {
-                    match &previous {
-                        Some(Some(previous)) => {
-                            let _ = self.store.put(key, previous.clone(), None).await;
-                        }
-                        Some(None) => {
-                            let _ = self.store.delete(key).await;
-                        }
-                        // The prior value could not be read; leave the store
-                        // untouched rather than risk deleting something newer.
-                        None => {}
-                    }
-                }
-            }
-        }
-        result
+            .await
     }
 
     pub async fn delete(&self, key: &str) -> Result<bool, SessionError> {
         self.session.ensure_owned_credential(key)?;
+        let _operation = self.session.credential_operations.lock().await;
         self.session.run_cancellable(self.store.delete(key)).await
     }
 }

@@ -759,7 +759,7 @@ async fn retained_credentials_are_out_of_scope_and_survive_replacement() {
 }
 
 #[tokio::test]
-async fn stale_put_does_not_delete_a_replacement_value() {
+async fn stale_put_cannot_overwrite_a_replacement_credential() {
     let vault = unlocked_vault().await;
     let credentials = Arc::new(FakeCredentials::with(&[("shared-key", b"original")]));
     let owner = AgentSessionOwner::new(vault);
@@ -776,11 +776,17 @@ async fn stale_put_does_not_delete_a_replacement_value() {
         .await;
     let gate = PutGate::new();
     credentials.set_put_gate(Some(gate.clone()));
-    let old_credentials = old.session.credentials().unwrap();
-    let mut stale = Box::pin(old_credentials.put("shared-key", b"stale".to_vec(), None));
+    let stale_session = old.session.clone();
+    let mut stale = tokio::spawn(async move {
+        stale_session
+            .credentials()
+            .unwrap()
+            .put("shared-key", b"stale".to_vec(), None)
+            .await
+    });
     tokio::select! {
-        _ = &mut stale => panic!("put completed before the gate opened"),
         _ = gate.started.notified() => {}
+        result = &mut stale => panic!("put completed before the gate opened: {result:?}"),
     }
 
     let replacement = owner
@@ -794,6 +800,7 @@ async fn stale_put_does_not_delete_a_replacement_value() {
             &["shared-key"],
         ))
         .await;
+    assert!(replacement.cleanup_error.is_none());
     replacement
         .session
         .credentials()
@@ -801,21 +808,98 @@ async fn stale_put_does_not_delete_a_replacement_value() {
         .put("shared-key", b"replacement".to_vec(), None)
         .await
         .unwrap();
-    gate.release.notify_one();
 
-    assert_eq!(stale.await.unwrap_err().code(), "AgentSessionEnded");
+    assert_eq!(
+        stale.await.unwrap().unwrap_err().code(),
+        "AgentSessionEnded"
+    );
     assert_eq!(
         credentials.value("shared-key"),
         Some(b"replacement".to_vec())
     );
+    assert_eq!(credentials.delete_count(), 0);
+}
+
+async fn assert_equal_valued_replacement_survives(existing: Option<&'static [u8]>) {
+    let credentials = Arc::new(match existing {
+        Some(value) => FakeCredentials::with(&[("shared-key", value)]),
+        None => FakeCredentials::default(),
+    });
+    let owner = AgentSessionOwner::new(unlocked_vault().await);
+    let old = owner
+        .start(params(
+            "did:example:old",
+            None,
+            SessionRuntime {
+                credentials: Some(credentials.clone()),
+                ..Default::default()
+            },
+            &["shared-key"],
+        ))
+        .await;
+    let gate = PutGate::new();
+    credentials.set_put_gate(Some(gate.clone()));
+    let stale_session = old.session.clone();
+    let mut stale = tokio::spawn(async move {
+        stale_session
+            .credentials()
+            .unwrap()
+            .put("shared-key", b"replacement".to_vec(), None)
+            .await
+    });
+    tokio::select! {
+        _ = gate.started.notified() => {}
+        result = &mut stale => panic!("put completed before the gate opened: {result:?}"),
+    }
+
+    let replacement = owner
+        .start(params(
+            "did:example:new",
+            None,
+            SessionRuntime {
+                credentials: Some(credentials.clone()),
+                ..Default::default()
+            },
+            &["shared-key"],
+        ))
+        .await;
+    assert!(replacement.cleanup_error.is_none());
+    replacement
+        .session
+        .credentials()
+        .unwrap()
+        .put("shared-key", b"replacement".to_vec(), None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        stale.await.unwrap().unwrap_err().code(),
+        "AgentSessionEnded"
+    );
+    assert_eq!(
+        credentials.value("shared-key"),
+        Some(b"replacement".to_vec()),
+        "a retired write must not restore or delete an equal-valued replacement"
+    );
+    assert_eq!(credentials.delete_count(), 0);
 }
 
 #[tokio::test]
-async fn stale_put_restores_a_preexisting_value() {
+async fn stale_put_cannot_delete_an_equal_valued_replacement_credential() {
+    assert_equal_valued_replacement_survives(None).await;
+}
+
+#[tokio::test]
+async fn stale_put_cannot_restore_over_an_equal_valued_replacement_credential() {
+    assert_equal_valued_replacement_survives(Some(b"original")).await;
+}
+
+#[tokio::test]
+async fn stale_put_is_removed_by_teardown_instead_of_restored() {
     let credentials = Arc::new(FakeCredentials::with(&[("owned-key", b"previous")]));
-    let lifecycle = SessionLifecycle::new();
-    let session = AgentSession::with_lifecycle(
-        params(
+    let owner = AgentSessionOwner::new(unlocked_vault().await);
+    let start = owner
+        .start(params(
             "did:example:agent",
             None,
             SessionRuntime {
@@ -823,23 +907,31 @@ async fn stale_put_restores_a_preexisting_value() {
                 ..Default::default()
             },
             &["owned-key"],
-        ),
-        lifecycle.clone(),
-        1,
-    );
+        ))
+        .await;
     let gate = PutGate::new();
     credentials.set_put_gate(Some(gate.clone()));
-    let session_credentials = session.credentials().unwrap();
-    let mut stale = Box::pin(session_credentials.put("owned-key", b"stale".to_vec(), None));
+    let stale_session = start.session.clone();
+    let mut stale = tokio::spawn(async move {
+        stale_session
+            .credentials()
+            .unwrap()
+            .put("owned-key", b"stale".to_vec(), None)
+            .await
+    });
     tokio::select! {
-        _ = &mut stale => panic!("put completed before the gate opened"),
         _ = gate.started.notified() => {}
+        result = &mut stale => panic!("put completed before the gate opened: {result:?}"),
     }
-    lifecycle.end();
-    gate.release.notify_one();
 
-    assert_eq!(stale.await.unwrap_err().code(), "AgentSessionEnded");
-    assert_eq!(credentials.value("owned-key"), Some(b"previous".to_vec()));
+    owner.disconnect().await.unwrap();
+
+    assert_eq!(
+        stale.await.unwrap().unwrap_err().code(),
+        "AgentSessionEnded"
+    );
+    assert_eq!(credentials.value("owned-key"), None);
+    assert_eq!(credentials.delete_count(), 1);
 }
 
 #[tokio::test]
