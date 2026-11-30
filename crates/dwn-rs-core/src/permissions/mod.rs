@@ -934,7 +934,7 @@ fn validate_descriptor_cid(
     Ok(())
 }
 
-fn signer_did_from_jws(jws: &Jws) -> Result<String, AuthorizationRequestError> {
+pub(crate) fn signer_did_from_jws(jws: &Jws) -> Result<String, AuthorizationRequestError> {
     let signatures = jws
         .signatures
         .as_deref()

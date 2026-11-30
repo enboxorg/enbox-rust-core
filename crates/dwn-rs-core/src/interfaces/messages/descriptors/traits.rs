@@ -55,6 +55,18 @@ pub trait MessageParameters {
         })
     }
 
+    /// Fills fields that depend on the semantic Author, called once the
+    /// descriptor exists and before the authorization payload is signed.
+    #[allow(async_fn_in_trait)]
+    async fn prepare<S: crate::auth::JwsSigner>(
+        &self,
+        _descriptor: &Self::Descriptor,
+        _fields: &mut Self::Fields,
+        _signer: &S,
+    ) -> Result<(), ValidationError> {
+        Ok(())
+    }
+
     fn delegated_grant(&self) -> Option<Message<RecordsWriteDescriptor>> {
         None
     }

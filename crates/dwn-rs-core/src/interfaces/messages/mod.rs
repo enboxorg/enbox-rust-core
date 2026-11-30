@@ -113,6 +113,9 @@ where
         let mut fields = fields.unwrap_or_default();
 
         let auth = if let Some(signer) = signer {
+            parameters
+                .prepare(&descriptor, &mut fields, &signer)
+                .await?;
             Self::create_authorization(
                 &parameters,
                 &descriptor,
