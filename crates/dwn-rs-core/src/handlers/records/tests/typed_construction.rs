@@ -504,9 +504,56 @@ async fn direct_grant_invocation_keeps_the_direct_author() {
     assert_eq!(reply.status.code, 202, "{}", reply.status.detail);
 }
 
+// Covers: DWN-REC-002
+#[tokio::test]
+async fn multi_level_parent_context_appends_to_the_full_ancestor_chain() {
+    let data = Bytes::from_static(b"grandchild");
+    let parent_context = "did:example:alice/ancestor/child";
+    let message = create(WriteParameters {
+        parent_context_id: Some(parent_context.to_string()),
+        ..with_cid_data(parameters(THREADS, "thread/message", T0), &data)
+    })
+    .await
+    .unwrap();
+
+    let record_id = entry_id(TENANT, &message.descriptor).unwrap();
+    assert_eq!(
+        message.fields.context_id.as_deref(),
+        Some(format!("{parent_context}/{record_id}").as_str())
+    );
+    assert_eq!(message.descriptor.parent_id.as_deref(), Some("child"));
+    assert_eq!(
+        signed_payload(&message)["contextId"],
+        json!(message.fields.context_id)
+    );
+}
+
+// Covers: DWN-REC-002
+#[test]
+fn entry_identity_matches_a_typescript_signed_record() {
+    let fixture: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/dwn/records/tag-query-filters.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let seed = &fixture["seedSets"]["tagged-published-records"][0];
+    let record_id = seed["message"]["recordId"].as_str().unwrap();
+    let descriptor: WriteDescriptor =
+        serde_json::from_value(seed["message"]["descriptor"].clone()).unwrap();
+
+    // A TypeScript-signed record anchors the identity derivation to an
+    // external vector instead of only to the helper being exercised.
+    assert_eq!(entry_id(TENANT, &descriptor).unwrap(), record_id);
+    assert_eq!(seed["indexes"]["contextId"].as_str().unwrap(), record_id);
+}
+
 // Covers: DWN-AUTH-007
 #[tokio::test]
 async fn encryption_and_module_role_commitments_survive_construction() {
+    let (handler, _, _) = fixture().await;
     let data = Bytes::from_static(&[7u8; 32]);
     let public_key = serde_json::from_value(json!({
         "kty": "OKP",
@@ -544,6 +591,24 @@ async fn encryption_and_module_role_commitments_survive_construction() {
         json!(generate_cid_from_serialized(encryption.clone())
             .unwrap()
             .to_string())
+    );
+
+    // Changing a committed identifier after signing breaks the signature
+    // payload agreement at ordinary admission.
+    let mut mutated = message;
+    mutated.fields.record_id = Some("mutated-record-id".to_string());
+    let reply = handler
+        .run(TENANT, &serde_json::to_value(&mutated).unwrap(), None)
+        .await;
+    assert_eq!(reply.status.code, 400, "{}", reply.status.detail);
+    assert!(
+        reply
+            .status
+            .detail
+            .to_ascii_lowercase()
+            .contains("signature"),
+        "post-signing identity mutation must fail signature verification, got {}",
+        reply.status.detail
     );
 }
 
