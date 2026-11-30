@@ -642,30 +642,55 @@ mod tests {
         }
 
         #[test]
-        fn nonempty_messages_query_entry_is_bound_to_the_expected_body() {
+        fn nonempty_messages_query_entries_are_bound_to_the_expected_body() {
             // Covers: ENBOX-SYNC-001
             let kind = MessageKind::Messages(MessagesMethod::Query);
-            let body = json!({
-                "entries": [{
-                    "seq": "1",
-                    "messageCid": CID,
-                    "isLatestBaseState": true,
-                }],
+
+            // Both entries carry a canonical CID string, matching the cidsOnly and
+            // full reply shapes the MessagesQuery handler builds.
+            let cids_only = json!({
+                "seq": "1",
+                "messageCid": CID,
+                "isLatestBaseState": true,
+            });
+            let full_cid = "bafyreid4sryquow54mk2izkkibglbnxsld67kpopa4xqd6dnfm5yn4c64m";
+            let full = json!({
+                "seq": "2",
+                "messageCid": full_cid,
+                "isLatestBaseState": true,
+                "message": {
+                    "descriptor": {
+                        "interface": "Records",
+                        "method": "Write",
+                        "module": "http://example.com/notes",
+                        "modulePath": "note",
+                        "dataCid": "bafkreifzjut3te2nhyekklss27nh3k72ysco7y32koao5eei66wof36n5e",
+                        "dataSize": 5,
+                        "dateCreated": "2025-01-01T00:00:00.000000Z",
+                        "messageTimestamp": "2025-01-01T00:00:00.000000Z",
+                        "dataFormat": "text/plain",
+                    },
+                    "recordId": "record-1",
+                    "contextId": "record-1",
+                },
+                "encodedData": "aGVsbG8gcXVlcnk",
             });
 
-            match Reply::decode_for_method(&kind, body) {
-                Ok(Reply::MessageQuery(query)) => {
-                    let entries = query.entries.expect("entries");
-                    assert_eq!(entries.len(), 1);
-                    assert_eq!(entries[0].seq, "1");
-                    assert_eq!(entries[0].cid.to_string(), CID);
-                    assert!(entries[0].is_latest_base_state);
-                }
-                Ok(other) => panic!("expected a MessagesQuery body, got {other:?}"),
-                Err(err) => assert!(
-                    err.to_string().contains("CID"),
-                    "a string CID member parse error must be surfaced: {err}"
-                ),
+            for (shape, entry, cid, has_payload) in [
+                ("cidsOnly", cids_only, CID, false),
+                ("full", full, full_cid, true),
+            ] {
+                let reply = Reply::decode_for_method(&kind, json!({ "entries": [entry] }))
+                    .unwrap_or_else(|err| panic!("{shape} entry should decode: {err}"));
+                let Reply::MessageQuery(query) = reply else {
+                    panic!("expected a MessagesQuery body for the {shape} entry");
+                };
+                let entries = query.entries.expect("entries");
+                assert_eq!(entries.len(), 1, "{shape}");
+                assert_eq!(entries[0].cid.to_string(), cid, "{shape}");
+                assert!(entries[0].is_latest_base_state, "{shape}");
+                assert_eq!(entries[0].message.is_some(), has_payload, "{shape}");
+                assert_eq!(entries[0].encoded_data.is_some(), has_payload, "{shape}");
             }
         }
 
