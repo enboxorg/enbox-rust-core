@@ -337,6 +337,7 @@ mod tests {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine as _;
     use bytes::Bytes;
+    use cid::Cid;
     use serde_json::json;
     use ssi_jwk::Algorithm;
 
@@ -1599,5 +1600,142 @@ mod tests {
             .await;
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("store exploded"));
+    }
+
+    // =======================================================================
+    // Wire form
+    // =======================================================================
+
+    fn reply_body(reply: &replies::messages::Query) -> serde_json::Value {
+        serde_json::to_value(crate::Reply::from(reply.clone())).unwrap()
+    }
+
+    fn entry_message_cid(json: &serde_json::Value, index: usize) -> &str {
+        json["entries"][index]["messageCid"]
+            .as_str()
+            .expect("messageCid must be a JSON string")
+    }
+
+    #[tokio::test]
+    async fn message_cid_is_a_string_on_every_egress() {
+        let msg = records_write_message();
+        let expected = msg.cid().unwrap();
+        let handler = handler_with_reader(MockReader::with_read(Ok(page(
+            vec![entry(1, msg)],
+            Some(token(1, None)),
+            true,
+        ))));
+
+        let response = run_query(&handler, vec![], None, None).await;
+        assert_eq!(response.status.code, 200, "{}", response.status.detail);
+
+        // Reply-body egress serializes the reply alone.
+        let body = reply_body(&response.reply);
+        assert_eq!(entry_message_cid(&body, 0), expected.to_string());
+        assert!(body["entries"][0]["message"].is_object());
+
+        // Whole-response egress serializes status plus the flattened reply.
+        let full = Response::new(
+            response.status.clone(),
+            crate::Reply::from(response.reply.clone()),
+        );
+        let text = serde_json::to_string(&full).unwrap();
+        let wire: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(entry_message_cid(&wire, 0), expected.to_string());
+        assert_eq!(wire["status"]["code"].as_i64(), Some(200));
+
+        let parsed: QueryEntry = serde_json::from_value(body["entries"][0].clone()).unwrap();
+        assert_eq!(parsed, response.reply.entries.unwrap()[0]);
+    }
+
+    #[tokio::test]
+    async fn cids_only_wire_entry_keeps_string_message_cid_and_omits_payload() {
+        let msg = records_write_message();
+        let expected = msg.cid().unwrap();
+        let mut e = entry(3, msg);
+        e.encoded_data = Some("ZGF0YQ".to_string());
+        e.indexes.insert(
+            "module".to_string(),
+            Value::String("http://example.com/notes".to_string()),
+        );
+
+        let handler = handler_with_reader(MockReader::with_read(Ok(page(
+            vec![e],
+            Some(token(3, None)),
+            true,
+        ))));
+        let response = run_query(&handler, vec![], None, Some(true)).await;
+        assert_eq!(response.status.code, 200, "{}", response.status.detail);
+
+        let body = reply_body(&response.reply);
+        let entry_json = &body["entries"][0];
+        assert_eq!(entry_message_cid(&body, 0), expected.to_string());
+        assert_eq!(entry_json["seq"].as_str(), Some("3"));
+        assert_eq!(
+            entry_json["module"].as_str(),
+            Some("http://example.com/notes")
+        );
+        assert!(entry_json.get("message").is_none());
+        assert!(entry_json.get("encodedData").is_none());
+        assert!(entry_json.get("initialWrite").is_none());
+    }
+
+    #[tokio::test]
+    async fn empty_feed_wire_shape_is_unchanged() {
+        let handler = handler_with_reader(MockReader::with_read(Ok(page(
+            vec![],
+            Some(token(9, None)),
+            false,
+        ))));
+        let response = run_query(&handler, vec![], None, None).await;
+        assert_eq!(response.status.code, 200, "{}", response.status.detail);
+
+        let body = reply_body(&response.reply);
+        assert_eq!(body["entries"], json!([]));
+        assert_eq!(body["cursor"]["position"].as_str(), Some("9"));
+        assert_eq!(body["drained"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn query_entry_parses_cid_strings_and_rejects_arrays_and_malformed_values() {
+        let cids = [
+            "bafyreid4sryquow54mk2izkkibglbnxsld67kpopa4xqd6dnfm5yn4c64m"
+                .parse::<Cid>()
+                .unwrap(),
+            "QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG"
+                .parse::<Cid>()
+                .unwrap(),
+        ];
+
+        for cid in cids {
+            let wire = json!({
+                "seq": "1",
+                "messageCid": cid.to_string(),
+                "isLatestBaseState": true,
+            });
+            let parsed: QueryEntry = serde_json::from_value(wire).unwrap();
+            assert_eq!(parsed.cid, cid);
+            assert_eq!(parsed.cid.version(), cid.version());
+            assert_eq!(
+                serde_json::to_value(&parsed).unwrap()["messageCid"].as_str(),
+                Some(cid.to_string().as_str())
+            );
+        }
+
+        let array = serde_json::to_value(cids[0]).unwrap();
+        assert!(array.is_array());
+        let array_entry = json!({
+            "seq": "1",
+            "messageCid": array,
+            "isLatestBaseState": true,
+        });
+        assert!(serde_json::from_value::<QueryEntry>(array_entry).is_err());
+
+        let malformed = json!({
+            "seq": "1",
+            "messageCid": "not-a-cid",
+            "isLatestBaseState": true,
+        });
+        assert!(serde_json::from_value::<QueryEntry>(malformed).is_err());
     }
 }

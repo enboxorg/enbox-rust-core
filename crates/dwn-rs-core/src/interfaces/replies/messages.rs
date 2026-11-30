@@ -1,6 +1,6 @@
 use cid::Cid;
 use serde::{Deserialize, Serialize};
-use serde_with::skip_serializing_none;
+use serde_with::{serde_as, skip_serializing_none, DisplayFromStr};
 
 use crate::{
     replies::HasProgressGapInfo, stores::ProgressGapInfo, Descriptor, Message, ProgressToken, Reply,
@@ -29,11 +29,13 @@ impl From<Read> for Reply {
 }
 
 #[skip_serializing_none]
+#[serde_as]
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct QueryEntry {
     pub seq: String,
     #[serde(rename = "messageCid")]
+    #[serde_as(as = "DisplayFromStr")]
     pub cid: Cid,
     pub is_latest_base_state: bool,
     pub module: Option<String>,
