@@ -168,7 +168,28 @@ pub struct PermissionGrant {
     pub delegated: Option<bool>,
     pub scope: PermissionScope,
     pub conditions: Option<PermissionConditions>,
+    pub description: Option<String>,
+    pub request_id: Option<String>,
     pub connect_session: Option<ConnectSessionMetadata>,
+}
+
+/// Parsed permission request Record data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionRequest {
+    pub id: String,
+    pub requester: String,
+    pub delegated: bool,
+    pub scope: PermissionScope,
+    pub description: Option<String>,
+    pub conditions: Option<PermissionConditions>,
+}
+
+/// Parsed permission revocation Record data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PermissionRevocation {
+    pub id: String,
+    pub grant_id: String,
+    pub description: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -184,13 +205,13 @@ pub enum PermissionConditionPublication {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-struct PermissionRequestData {
-    delegated: bool,
-    scope: PermissionScope,
+pub struct PermissionRequestData {
+    pub delegated: bool,
+    pub scope: PermissionScope,
     #[serde(skip_serializing_if = "Option::is_none")]
-    description: Option<String>,
+    pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    conditions: Option<PermissionConditions>,
+    pub conditions: Option<PermissionConditions>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
@@ -231,20 +252,23 @@ pub struct ConnectSessionMetadata {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
-struct PermissionGrantData {
-    #[serde(rename = "dateExpires")]
-    date_expires: chrono::DateTime<chrono::Utc>,
-    scope: PermissionScope,
+pub struct PermissionGrantData {
+    #[serde(
+        rename = "dateExpires",
+        serialize_with = "crate::ser::serialize_datetime"
+    )]
+    pub date_expires: chrono::DateTime<chrono::Utc>,
+    pub scope: PermissionScope,
     #[serde(skip_serializing_if = "Option::is_none")]
-    description: Option<String>,
+    pub description: Option<String>,
     #[serde(rename = "requestId", skip_serializing_if = "Option::is_none")]
-    request_id: Option<String>,
+    pub request_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    delegated: Option<bool>,
+    pub delegated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    conditions: Option<PermissionConditions>,
+    pub conditions: Option<PermissionConditions>,
     #[serde(rename = "connectSession", skip_serializing_if = "Option::is_none")]
-    connect_session: Option<ConnectSessionMetadata>,
+    pub connect_session: Option<ConnectSessionMetadata>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -336,9 +360,9 @@ async fn resolve_messages_scope_target<MS: MessageStore + Sync>(
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-struct PermissionRevocationData {
+pub struct PermissionRevocationData {
     #[serde(skip_serializing_if = "Option::is_none")]
-    description: Option<String>,
+    pub description: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1772,7 +1796,69 @@ fn parse_permission_grant(
         delegated: data.delegated,
         scope: data.scope,
         conditions: data.conditions,
+        description: data.description,
+        request_id: data.request_id,
         connect_session: data.connect_session,
+    })
+}
+
+/// Parses a signed permission grant Record, using `grantor` as its author.
+pub fn parse_permission_grant_record(
+    message: &Message<Descriptor>,
+    grantor: &str,
+) -> Result<PermissionGrant, GrantError> {
+    parse_permission_grant(message, grantor)
+}
+
+/// Parses a signed permission request Record.
+pub fn parse_permission_request_record(
+    message: &Message<Descriptor>,
+) -> Result<PermissionRequest, GrantError> {
+    let descriptor = records_write_descriptor(message)?;
+    if descriptor.module.as_str() != PERMISSIONS_MODULE_URI
+        || descriptor.module_path != PERMISSIONS_REQUEST_PATH
+    {
+        return Err(GrantMessageTypeError::InvalidMessageType.into());
+    }
+    let data: PermissionRequestData =
+        serde_json::from_slice(&permission_record_data_bytes(message)?)
+            .map_err(AuthorizationValidationError::ParseFailed)?;
+    let id = record_id(message).ok_or(GrantError::RecordIdRequired)?;
+    let requester = message_signer(message).ok_or(GrantError::UnableToExtractGrantor)?;
+
+    Ok(PermissionRequest {
+        id,
+        requester,
+        delegated: data.delegated,
+        scope: data.scope,
+        description: data.description,
+        conditions: data.conditions,
+    })
+}
+
+/// Parses a signed permission revocation Record.
+pub fn parse_permission_revocation_record(
+    message: &Message<Descriptor>,
+) -> Result<PermissionRevocation, GrantError> {
+    let descriptor = records_write_descriptor(message)?;
+    if descriptor.module.as_str() != PERMISSIONS_MODULE_URI
+        || descriptor.module_path != PERMISSIONS_REVOCATION_PATH
+    {
+        return Err(GrantMessageTypeError::InvalidMessageType.into());
+    }
+    let data: PermissionRevocationData =
+        serde_json::from_slice(&permission_record_data_bytes(message)?)
+            .map_err(AuthorizationValidationError::ParseFailed)?;
+    let id = record_id(message).ok_or(GrantError::RecordIdRequired)?;
+    let grant_id = descriptor
+        .parent_id
+        .clone()
+        .ok_or(GrantError::RevocationParentIdRequired)?;
+
+    Ok(PermissionRevocation {
+        id,
+        grant_id,
+        description: data.description,
     })
 }
 
@@ -1968,6 +2054,8 @@ mod tests {
                 selector: None,
             }),
             conditions: None,
+            description: None,
+            request_id: None,
             connect_session: None,
         };
         let message = Message {
@@ -2013,6 +2101,8 @@ mod tests {
                 selector,
             }),
             conditions: None,
+            description: None,
+            request_id: None,
             connect_session: None,
         }
     }

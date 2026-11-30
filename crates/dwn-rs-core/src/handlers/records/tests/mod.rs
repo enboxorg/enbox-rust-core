@@ -4002,6 +4002,8 @@ async fn subscribe_delivery_expired_delegated_grant_is_terminal() {
             selector: None,
         }),
         conditions: None,
+        description: None,
+        request_id: None,
         connect_session: None,
     };
     let filter = RecordsFilter {

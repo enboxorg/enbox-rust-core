@@ -119,8 +119,8 @@ pub struct ModuleKeyAgreement {
     pub public_key_jwk: JWK,
 }
 
-#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 #[skip_serializing_none]
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
 pub struct Size {
     pub min: Option<u64>,
     pub max: Option<u64>,

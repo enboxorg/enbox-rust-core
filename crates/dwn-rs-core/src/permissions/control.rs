@@ -168,6 +168,8 @@ mod tests {
                 selector: None,
             }),
             conditions: None,
+            description: None,
+            request_id: None,
             connect_session: None,
         }
     }

@@ -10,7 +10,7 @@ mod module_graph;
 mod read_through;
 mod response;
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 #[cfg(test)]
 mod tests;
 

@@ -508,14 +508,14 @@ impl rusqlite::ToSql for SqliteValue {
 }
 
 fn json_col(col: &'static str, key: &FilterKey) -> String {
-    format!(
-        "json_extract({col}, '$.{}')",
-        key.to_string().replace('\'', "''")
-    )
+    format!("json_extract({col}, '{}')", json_path(key))
 }
 
+/// SQLite treats `.` inside an unquoted path segment as a separator, so index
+/// keys such as `tag.module` must be quoted to address the literal key.
 fn json_path(key: &FilterKey) -> String {
-    format!("$.{}", key.to_string().replace('\'', "''"))
+    let name = key.to_string().replace('\\', "\\\\").replace('"', "\\\"");
+    format!("$.\"{name}\"")
 }
 
 fn prefix_upper_bound(p: &str) -> Option<String> {
@@ -534,4 +534,21 @@ fn prefix_upper_bound(p: &str) -> Option<String> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+
+    #[test]
+    fn quotes_index_keys_that_contain_path_separators() {
+        assert_eq!(
+            json_path(&FilterKey::Index("tag.module".to_string())),
+            "$.\"tag.module\""
+        );
+        assert_eq!(
+            json_path(&FilterKey::Index("recordId".to_string())),
+            "$.\"recordId\""
+        );
+    }
 }
