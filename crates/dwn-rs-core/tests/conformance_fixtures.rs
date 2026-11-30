@@ -743,6 +743,61 @@ async fn fixture_process_replies_are_measurable_by_handler() {
 }
 
 #[test]
+fn fixture_stub_replies_decode_for_their_known_method() {
+    let expected = [
+        ("process-messages-read-valid", "MessagesRead"),
+        ("process-messages-subscribe-valid", "MessagesSubscribe"),
+        ("process-messages-sync-valid", "MessagesSync"),
+        ("process-protocols-configure-valid", "ModulesConfigure"),
+        ("process-records-delete-valid", "RecordsDelete"),
+        ("process-records-write-valid", "RecordsWrite"),
+    ];
+    let mut found = BTreeSet::new();
+
+    for suite in load_fixture_suites() {
+        for case in &suite.fixture_set.cases {
+            let Some((_, handler)) = expected.iter().find(|(id, _)| *id == case.id) else {
+                continue;
+            };
+            let process = message_process_fixture(case);
+            assert!(process.stub_reply, "{} must be a stub reply", case.id);
+
+            let kind = MessageKind::from_message(message(case))
+                .unwrap_or_else(|err| panic!("{} stub message must route: {err:?}", case.id));
+            assert_eq!(kind.as_str(), *handler, "{} handler", case.id);
+
+            let reply = process_reply(case, &kind);
+            assert_eq!(
+                reply.status.code as u64,
+                process.reply["status"]["code"]
+                    .as_u64()
+                    .unwrap_or_else(|| panic!("{} fixture status code", case.id)),
+                "{} status",
+                case.id
+            );
+            match *handler {
+                "MessagesRead" => assert!(matches!(reply.reply, Reply::MessageRead(_))),
+                "MessagesSubscribe" => {
+                    assert!(matches!(reply.reply, Reply::MessageSubscription(_)))
+                }
+                "MessagesSync" => assert!(matches!(reply.reply, Reply::MessageSync(_))),
+                "ModulesConfigure" | "RecordsDelete" => assert_eq!(reply.reply, Reply::Empty),
+                "RecordsWrite" => assert!(matches!(reply.reply, Reply::RecordsWrite(_))),
+                other => panic!("{} unexpected stub handler {other}", case.id),
+            }
+
+            found.insert(case.id.clone());
+        }
+    }
+
+    assert_eq!(
+        found.len(),
+        expected.len(),
+        "every stub reply fixture must be decoded: {found:?}"
+    );
+}
+
+#[test]
 fn fixture_protocol_authorization_corpus_matches_expected_validation() {
     for suite in load_fixture_suites() {
         if !suite.has_assertion(PROTOCOL_AUTHORIZATION_CORPUS_ASSERTION) {
@@ -924,7 +979,8 @@ async fn assert_message_process_reply(case: &FixtureCase) {
         if let Some(handler) = &process.handler {
             assert_eq!(kind.as_str(), *handler, "{} process handler key", case.id);
         }
-        register_reply_stub(node.dwn_mut(), kind, process_reply(case));
+        let reply = process_reply(case, &kind);
+        register_reply_stub(node.dwn_mut(), kind, reply);
     }
 
     let reply = node
@@ -1082,9 +1138,24 @@ fn assert_json_subset(expected: &Value, actual: &Value, case_id: &str) {
     }
 }
 
-fn process_reply(case: &FixtureCase) -> Response<Reply> {
-    serde_json::from_value(message_process_fixture(case).reply.clone())
-        .unwrap_or_else(|err| panic!("{} process reply must deserialize: {}", case.id, err))
+fn process_reply(case: &FixtureCase, kind: &MessageKind) -> Response<Reply> {
+    let envelope: Response<Value> =
+        serde_json::from_value(message_process_fixture(case).reply.clone()).unwrap_or_else(|err| {
+            panic!(
+                "{} process reply envelope must deserialize: {}",
+                case.id, err
+            )
+        });
+    let reply = Reply::decode_for_method(kind, envelope.reply).unwrap_or_else(|err| {
+        panic!(
+            "{} process reply must decode for {}: {}",
+            case.id,
+            kind.as_str(),
+            err
+        )
+    });
+
+    Response::new(envelope.status, reply)
 }
 
 fn assert_protocol_authorization_fixture(
