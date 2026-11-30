@@ -1623,6 +1623,7 @@ mod tests {
             .expect("messageCid must be a JSON string")
     }
 
+    // Covers: ENBOX-SYNC-001
     #[tokio::test]
     async fn message_cid_is_a_string_on_every_egress() {
         let msg = records_write_message();
@@ -1681,6 +1682,7 @@ mod tests {
         }
     }
 
+    // Covers: DWN-SYNC-004
     #[tokio::test]
     async fn empty_feed_wire_shape_is_unchanged() {
         let handler = handler_with_reader(MockReader::with_read(Ok(page(
