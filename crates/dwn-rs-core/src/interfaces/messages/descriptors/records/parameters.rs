@@ -1,8 +1,8 @@
 use crate::auth::jws::{
     PermissionGrantInvocation, RecordsWriteAuthorizationPayload, SigningPayload,
 };
-use crate::auth::Authorization;
-use crate::cid::generate_cid_from_serialized;
+use crate::auth::{Authorization, JwsSigner};
+use crate::cid::{generate_cid_from_serialized, generate_dag_pb_cid_from_bytes};
 use crate::descriptors::{MessageParameters, MessageValidator, ValidationError};
 use crate::encryption::{DerivationScheme, EncryptionEnvelope, EncryptionInput};
 use crate::fields::WriteFields;
@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use serde_with::skip_serializing_none;
 
 use super::{
-    CountDescriptor, DeleteDescriptor, QueryDescriptor, ReadDescriptor, SubscribeDescriptor,
-    WriteDescriptor,
+    entry_id, CountDescriptor, DeleteDescriptor, QueryDescriptor, ReadDescriptor,
+    SubscribeDescriptor, WriteDescriptor,
 };
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone, Default)]
@@ -253,19 +253,15 @@ impl MessageValidator for WriteParameters {
             });
         }
 
-        if self.data.is_none() && self.data_cid.is_none()
-            || self.data.is_some() && self.data_cid.is_some()
-        {
+        if self.data.is_none() == self.data_cid.is_none() {
             return Err(ValidationError {
-                message: "data and dataCid must be either both set or both unset".to_string(),
+                message: "exactly one of data or dataCid is required".to_string(),
             });
         }
 
-        if self.data.is_some() && self.data_size.is_none()
-            || self.data.is_none() && self.data_size.is_some()
-        {
+        if self.data.is_some() == self.data_size.is_some() {
             return Err(ValidationError {
-                message: "data and dataSize must be either both set or both unset".to_string(),
+                message: "dataSize is required with dataCid and prohibited with data".to_string(),
             });
         }
 
@@ -354,21 +350,56 @@ impl MessageParameters for WriteParameters {
         })
     }
 
-    async fn build(&self) -> Result<(Self::Descriptor, Option<Self::Fields>), ValidationError> {
-        let data_cid = match &self.data_cid {
-            Some(cid) => cid.clone(),
-            None => crate::cid::generate_cid(self.data.as_deref().unwrap_or(&[]))
-                .map_err(|e| ValidationError {
-                    message: e.to_string(),
-                })?
-                .to_string(),
+    async fn prepare<S: JwsSigner>(
+        &self,
+        descriptor: &WriteDescriptor,
+        fields: &mut WriteFields,
+        signer: &S,
+    ) -> Result<(), ValidationError> {
+        let author = match &self.delegated_grant {
+            Some(grant) => {
+                crate::permissions::signer_did_from_jws(&grant.fields.authorization.signature)
+                    .map_err(|error| ValidationError {
+                        message: format!("Unable to resolve the delegated author: {error}"),
+                    })?
+            }
+            None => signer_did(signer).await?,
         };
-        let data_size = self.data_size.unwrap_or_else(|| {
-            self.data
-                .as_ref()
-                .map(|data| data.len() as u64)
-                .unwrap_or_default()
-        });
+
+        let record_id = match &fields.record_id {
+            Some(record_id) => record_id.clone(),
+            None => entry_id(&author, descriptor).map_err(|message| ValidationError { message })?,
+        };
+        fields.context_id = Some(
+            match self
+                .parent_context_id
+                .as_deref()
+                .filter(|id| !id.is_empty())
+            {
+                Some(parent_context_id) => format!("{parent_context_id}/{record_id}"),
+                None => record_id.clone(),
+            },
+        );
+        fields.record_id = Some(record_id);
+
+        Ok(())
+    }
+
+    async fn build(&self) -> Result<(Self::Descriptor, Option<Self::Fields>), ValidationError> {
+        self.validate()?;
+
+        let (data_cid, data_size) = match (&self.data, &self.data_cid) {
+            (Some(data), None) => (
+                generate_dag_pb_cid_from_bytes(data).to_string(),
+                data.len() as u64,
+            ),
+            (None, Some(data_cid)) => (data_cid.clone(), self.data_size.unwrap_or_default()),
+            _ => {
+                return Err(ValidationError {
+                    message: "exactly one of data or dataCid is required".to_string(),
+                })
+            }
+        };
 
         let now = chrono::Utc::now();
 
@@ -556,4 +587,23 @@ impl MessageParameters for DeleteParameters {
     fn module_rule(&self) -> Option<String> {
         self.module_role.clone()
     }
+}
+
+/// The DID a signer signs as, from its key identifier.
+async fn signer_did<S: JwsSigner>(signer: &S) -> Result<String, ValidationError> {
+    let key_id = signer
+        .fetch_info()
+        .await
+        .map_err(|error| ValidationError {
+            message: error.to_string(),
+        })?
+        .kid;
+    key_id
+        .as_deref()
+        .and_then(|key_id| key_id.split('#').next())
+        .filter(|did| !did.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| ValidationError {
+            message: "the signer key ID is required to derive the record identity".to_string(),
+        })
 }
