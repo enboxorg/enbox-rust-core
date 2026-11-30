@@ -1,7 +1,7 @@
 use std::{any::Any, fmt::Debug};
 
 use bytes::Bytes;
-use dwn_rs_core::{Reply, Response as DWNResponse};
+use dwn_rs_core::{MessageKind, Reply, Response as DWNResponse};
 use futures_core::{stream::BoxStream, Stream, TryStream};
 use serde::{Deserialize, Serialize};
 use tower::Service;
@@ -43,6 +43,20 @@ pub struct Request {
     params: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     subscription: Option<SubscriptionRequest>,
+}
+
+impl Request {
+    /// The DWN interface/method this request targets, when it is a DWN message call.
+    ///
+    /// The reply decoder needs the originating method to choose a reply body; the
+    /// wire reply itself carries no kind discriminator.
+    pub fn message_kind(&self) -> Option<MessageKind> {
+        if self.method != super::dwn::PROCESS_MESSAGE {
+            return None;
+        }
+        let message = self.params.as_ref()?.get("message")?;
+        MessageKind::from_message(message).ok()
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
@@ -94,6 +108,27 @@ impl<T> Response<T> {
                 result: ResultData { reply },
             }),
         }
+    }
+
+    /// Map the successful reply, leaving a JSON-RPC error untouched.
+    pub fn try_map_result<U, E>(
+        self,
+        map: impl FnOnce(T) -> Result<U, E>,
+    ) -> Result<Response<U>, E> {
+        let result = match self.result {
+            ResultError::Result(RPCResult { result }) => ResultError::Result(RPCResult {
+                result: ResultData {
+                    reply: map(result.reply)?,
+                },
+            }),
+            ResultError::Error(error) => ResultError::Error(error),
+        };
+
+        Ok(Response {
+            jsonrpc: self.jsonrpc,
+            id: self.id,
+            result,
+        })
     }
 }
 
@@ -297,6 +332,72 @@ mod test {
                 "Deserialization mismatch for {}",
                 serialized
             );
+        }
+    }
+
+    fn request(method: &str, params: Option<serde_json::Value>) -> Request {
+        Request {
+            jsonrpc: Version::V2,
+            id: Some(ID::Number(1)),
+            method: method.to_string(),
+            params,
+            subscription: None,
+        }
+    }
+
+    #[test]
+    fn request_message_kind_comes_from_the_inner_descriptor() {
+        let request = request(
+            "dwn.processMessage",
+            Some(json!({
+                "target": "did:example:alice",
+                "message": {
+                    "descriptor": { "interface": "Messages", "method": "Query" },
+                    "authorization": {},
+                },
+            })),
+        );
+
+        assert_eq!(
+            request.message_kind().map(|kind| kind.as_str()),
+            Some("MessagesQuery")
+        );
+    }
+
+    #[test]
+    fn request_message_kind_is_none_without_a_known_method() {
+        let descriptor = json!({
+            "descriptor": { "interface": "Messages", "method": "Query" },
+            "authorization": {},
+        });
+
+        let cases = [
+            request(
+                "other.method",
+                Some(json!({ "message": descriptor.clone() })),
+            ),
+            request("dwn.processMessage", None),
+            request(
+                "dwn.processMessage",
+                Some(json!({ "target": "did:example:alice" })),
+            ),
+            request(
+                "dwn.processMessage",
+                Some(json!({ "message": { "authorization": {} } })),
+            ),
+            request(
+                "dwn.processMessage",
+                Some(json!({
+                    "message": {
+                        "descriptor": { "interface": "Messages", "method": "Bogus" },
+                        "authorization": {},
+                    },
+                })),
+            ),
+        ];
+
+        for request in cases {
+            assert_eq!(request.message_kind(), None, "{request:?}");
         }
     }
 }
