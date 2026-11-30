@@ -5,7 +5,7 @@
 //! cannot park or resume its replacement. Parking stops repeated intake and
 //! retries while preserving durable progress for explicit reapproval.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -61,6 +61,7 @@ struct Registered {
 #[derive(Clone, Default)]
 pub struct MemorySessionSyncControl {
     registrations: Arc<Mutex<BTreeMap<SessionSyncBinding, Registered>>>,
+    retired: Arc<Mutex<BTreeSet<SessionSyncBinding>>>,
 }
 
 impl MemorySessionSyncControl {
@@ -69,13 +70,31 @@ impl MemorySessionSyncControl {
     }
 
     /// Register the binding sync should serve.
+    ///
+    /// A binding whose lifetime already stopped is registered stopped so a
+    /// delayed startup that settles after teardown cannot begin intake.
     pub fn register(&self, binding: SessionSyncBinding) -> Result<(), SessionError> {
+        let retired = self
+            .retired
+            .lock()
+            .map_err(|_| SessionError::LockPoisoned {
+                detail: "sync retired lock poisoned".to_string(),
+            })?
+            .contains(&binding);
         let mut registrations = self.lock()?;
+        let state = if retired {
+            MemorySessionSyncState {
+                stopped: true,
+                ..Default::default()
+            }
+        } else {
+            MemorySessionSyncState::default()
+        };
         registrations.insert(
             binding.clone(),
             Registered {
                 delegate_did: binding.delegate_did,
-                state: MemorySessionSyncState::default(),
+                state,
             },
         );
         Ok(())
@@ -141,8 +160,14 @@ impl MemorySessionSyncControl {
 impl SessionSyncControl for MemorySessionSyncControl {
     fn stop<'a>(&'a self, binding: SessionSyncBinding) -> SessionSyncFuture<'a, ()> {
         Box::pin(async move {
-            // Stopping an unregistered lifetime is a safe no-op: there is no
-            // intake this control owns for it.
+            // Record the retired lifetime even when nothing was registered yet,
+            // so a delayed startup for it cannot begin intake later.
+            self.retired
+                .lock()
+                .map_err(|_| SessionError::LockPoisoned {
+                    detail: "sync retired lock poisoned".to_string(),
+                })?
+                .insert(binding.clone());
             let mut registrations = self.lock()?;
             if let Some(registered) = registrations.get_mut(&binding) {
                 if registered.delegate_did == binding.delegate_did {

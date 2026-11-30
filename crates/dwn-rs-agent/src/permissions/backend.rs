@@ -143,7 +143,10 @@ impl NativePermissionBackend {
             });
         };
         let Some(message) = entry.records_write else {
-            return Ok(None);
+            return Err(PermissionsError::InvalidRecord {
+                operation: "read permission revocation",
+                detail: "successful read contained no record".to_string(),
+            });
         };
         query_entry(&message, entry.encoded_data.as_deref()).map(Some)
     }
@@ -297,7 +300,10 @@ impl PermissionRecordBackend for NativePermissionBackend {
                         });
                     };
                     let Some(message) = entry.records_write else {
-                        return Ok(None);
+                        return Err(PermissionsError::InvalidRecord {
+                            operation: "read permission revocation",
+                            detail: "successful read contained no record".to_string(),
+                        });
                     };
                     query_entry(&message, entry.encoded_data.as_deref()).map(Some)
                 }

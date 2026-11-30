@@ -54,6 +54,8 @@ pub enum SessionError {
     },
     #[error("AgentSessionStaleBinding: {detail}")]
     StaleBinding { detail: String },
+    #[error("AgentSessionCredentialOutOfScope: credential '{key}' is not owned by this session")]
+    CredentialOutOfScope { key: String },
     #[error("AgentSessionDwnFailed: {detail}")]
     Dwn { detail: String },
     #[error(transparent)]
@@ -73,6 +75,7 @@ impl SessionError {
             Self::Cleanup { .. } => "AgentSessionCleanupFailed",
             Self::Sync { .. } => "AgentSessionSyncFailed",
             Self::StaleBinding { .. } => "AgentSessionStaleBinding",
+            Self::CredentialOutOfScope { .. } => "AgentSessionCredentialOutOfScope",
             Self::Dwn { .. } => "AgentSessionDwnFailed",
             Self::Permissions(error) => error.code(),
             Self::LockPoisoned { .. } => "AgentSessionLockPoisoned",
@@ -288,15 +291,33 @@ impl AgentSession {
         self.generation
     }
 
-    pub fn runtime(&self) -> &SessionRuntime {
-        &self.runtime
-    }
-
     pub fn sync_binding(&self) -> SessionSyncBinding {
         SessionSyncBinding {
             connected_did: self.did.clone(),
             delegate_did: self.delegate_did.clone(),
             generation: self.generation,
+        }
+    }
+
+    fn owns_credential_key(&self, key: &str) -> bool {
+        self.credential_keys.iter().any(|owned| owned == key)
+            && !self.retained_credential_keys.contains(key)
+    }
+
+    fn ensure_owned_credential(&self, key: &str) -> Result<(), SessionError> {
+        if self.owns_credential_key(key) {
+            Ok(())
+        } else {
+            Err(SessionError::CredentialOutOfScope {
+                key: key.to_string(),
+            })
+        }
+    }
+
+    async fn vault_is_locked(&self) -> bool {
+        match &self.runtime.vault {
+            Some(vault) => vault.is_locked().await,
+            None => false,
         }
     }
 
@@ -529,6 +550,10 @@ impl AgentSessionOwner {
     /// End the current lifetime without changing the vault.
     pub async fn end(&self, reason: SessionEndReason) -> Result<(), SessionError> {
         let _operation = self.operations.lock().await;
+        self.end_locked(reason).await
+    }
+
+    async fn end_locked(&self, reason: SessionEndReason) -> Result<(), SessionError> {
         let session = self.take_and_fence().await;
         match session {
             Some(session) => session.retire(reason, &BTreeSet::new()).await,
@@ -557,8 +582,9 @@ impl AgentSessionOwner {
     /// unlocking never reactivates an old handle; the host must start a new
     /// session after authenticating.
     pub async fn unlock(&self, password: &str) -> Result<(), SessionError> {
+        let _operation = self.operations.lock().await;
         let unlock_result = self.vault.unlock(password).await;
-        let end_result = self.end(SessionEndReason::Failure).await;
+        let end_result = self.end_locked(SessionEndReason::Failure).await;
         match unlock_result {
             Ok(()) => end_result,
             Err(error) => {
@@ -604,10 +630,6 @@ pub struct SessionPermissions<'a> {
 }
 
 impl SessionPermissions<'_> {
-    pub fn api(&self) -> &Arc<PermissionsApi> {
-        self.api
-    }
-
     pub async fn create_request(
         &self,
         params: crate::permissions::CreateRequestParams,
@@ -689,6 +711,7 @@ pub struct SessionCredentials<'a> {
 
 impl SessionCredentials<'_> {
     pub async fn get(&self, key: &str) -> Result<Option<Vec<u8>>, SessionError> {
+        self.session.ensure_owned_credential(key)?;
         self.session.run_cancellable(self.store.get(key)).await
     }
 
@@ -698,22 +721,40 @@ impl SessionCredentials<'_> {
         value: Vec<u8>,
         expires_at: Option<String>,
     ) -> Result<(), SessionError> {
+        self.session.ensure_owned_credential(key)?;
+        self.session.ensure_active().await?;
+        // Capture the prior value so a write that settles after retirement can
+        // restore it instead of erasing credential state this call replaced.
+        let previous = self.store.get(key).await.ok();
+        let written = value.clone();
         let result = self
             .session
             .run_cancellable(self.store.put(key, value, expires_at))
             .await;
-        if matches!(
-            result,
-            Err(SessionError::Ended { .. }) | Err(SessionError::VaultLocked { .. })
-        ) {
-            // A credential that settled after retirement is not usable by this
-            // session; remove the exact key this call wrote.
-            let _ = self.store.delete(key).await;
+        if matches!(result, Err(SessionError::Ended { .. }))
+            && !self.session.vault_is_locked().await
+        {
+            if let Ok(Some(current)) = self.store.get(key).await {
+                if current == written {
+                    match &previous {
+                        Some(Some(previous)) => {
+                            let _ = self.store.put(key, previous.clone(), None).await;
+                        }
+                        Some(None) => {
+                            let _ = self.store.delete(key).await;
+                        }
+                        // The prior value could not be read; leave the store
+                        // untouched rather than risk deleting something newer.
+                        None => {}
+                    }
+                }
+            }
         }
         result
     }
 
     pub async fn delete(&self, key: &str) -> Result<bool, SessionError> {
+        self.session.ensure_owned_credential(key)?;
         self.session.run_cancellable(self.store.delete(key)).await
     }
 }

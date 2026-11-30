@@ -177,7 +177,8 @@ pub struct PermissionWriteOutcome {
     pub status: DwnStatus,
 }
 
-pub type PermissionFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, PermissionsError>> + 'a>>;
+pub type PermissionFuture<'a, T> =
+    Pin<Box<dyn Future<Output = Result<T, PermissionsError>> + Send + 'a>>;
 
 /// The permission-record transport and admission boundary.
 ///

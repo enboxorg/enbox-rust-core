@@ -70,8 +70,13 @@ impl RemoteResponseVerifier {
             .map_err(|error| RemoteResponseError::reject(error.to_string()))?;
         match kind {
             MessageKind::Modules(ModulesMethod::Query) => {
-                self.verify_modules_query(&message, target_did, &response)
-                    .await?
+                self.verify_modules_query(
+                    &message,
+                    target_did,
+                    response.status.code,
+                    &response.body,
+                )
+                .await?
             }
             MessageKind::Records(RecordsMethod::Query) => {
                 let reply: records::Query = parse_body(&response.body, "RecordsQuery")?;
@@ -112,14 +117,14 @@ impl RemoteResponseVerifier {
         &self,
         request: &Message<Descriptor>,
         target_did: &str,
-        response: &DwnResponse,
+        status_code: i32,
+        body: &Value,
     ) -> Result<(), RemoteResponseError> {
-        let reply: modules::Query = parse_body(&response.body, "ModulesQuery")?;
+        let reply: modules::Query = parse_body(body, "ModulesQuery")?;
         let entries = reply.entries.unwrap_or_default();
-        if response.status.code != 200 && !entries.is_empty() {
+        if status_code != 200 && !entries.is_empty() {
             return Err(RemoteResponseError::reject(format!(
-                "ModulesQuery response used status {} with entries",
-                response.status.code
+                "ModulesQuery response used status {status_code} with entries"
             )));
         }
 
@@ -207,8 +212,14 @@ impl RemoteResponseVerifier {
                     .await?
             }
             (None, Some(delete)) => {
-                self.verify_read_delete(request, &response, &entry, delete)
-                    .await?
+                self.verify_read_delete(
+                    request,
+                    response.status.code,
+                    response.data.is_some(),
+                    &entry,
+                    delete,
+                )
+                .await?
             }
             _ => {
                 return Err(RemoteResponseError::reject(
@@ -285,17 +296,17 @@ impl RemoteResponseVerifier {
     async fn verify_read_delete(
         &self,
         request: &Message<Descriptor>,
-        response: &DwnResponse,
+        status_code: i32,
+        has_data: bool,
         entry: &records::ReadEntry,
         delete: &Message<Descriptor>,
     ) -> Result<(), RemoteResponseError> {
-        if response.status.code != 404 {
+        if status_code != 404 {
             return Err(RemoteResponseError::reject(format!(
-                "RecordsRead response used status {} with a RecordsDelete entry",
-                response.status.code
+                "RecordsRead response used status {status_code} with a RecordsDelete entry"
             )));
         }
-        if entry.encoded_data.is_some() || response.data.is_some() {
+        if entry.encoded_data.is_some() || has_data {
             return Err(RemoteResponseError::reject(
                 "RecordsRead response containing a RecordsDelete also contained record data",
             ));
