@@ -1,0 +1,124 @@
+{
+  "cases": [
+    {
+      "descriptorCid": "bafyreigeswszr2ig62yomzq3bmwq7p5zezses24rqqjtnkao4mluxza4lu",
+      "id": "rust-request",
+      "message": {
+        "authorization": {
+          "signature": {
+            "payload": "eyJjb250ZXh0SWQiOiJiYWZ5cmVpaHZoZ2Z5dWxicnU3cmNucG9icDJpYXphd3R6aXl1bnNoZzZwNGZqeHBiZHZlcmZ1cTI2dSIsImRlc2NyaXB0b3JDaWQiOiJiYWZ5cmVpZ2Vzd3N6cjJpZzYyeW9tenEzYm13cTdwNXplenNlczI0cnFxanRua2FvNG1sdXh6YTRsdSIsInJlY29yZElkIjoiYmFmeXJlaWh2aGdmeXVsYnJ1N3JjbnBvYnAyaWF6YXd0eml5dW5zaGc2cDRmanhwYmR2ZXJmdXEyNnUifQ",
+            "signatures": [
+              {
+                "protected": "eyJraWQiOiJkaWQ6ZXhhbXBsZTpvd25lciNrZXkxIiwiYWxnIjoiRWREU0EifQ",
+                "signature": "X7mIoVopSuFUa8NjNwSxIF46EoN__kkDR1XzcfHRTNwJqRfsJa70j_4Oh5QI3yVOpmtbwU9URkMOSZf4i0oUAg"
+              }
+            ]
+          }
+        },
+        "contextId": "bafyreihvhgfyulbru7rcnpobp2iazawtziyunshg6p4fjxpbdverfuq26u",
+        "descriptor": {
+          "dataCid": "bafkreibdbwcqvxkwynrn7rel3lkqfawhi2ij6s3bwqk3yp3bwnxmv3prim",
+          "dataFormat": "application/json",
+          "dataSize": 131,
+          "dateCreated": "2025-01-01T00:10:00.000000Z",
+          "interface": "Records",
+          "messageTimestamp": "2025-01-01T00:10:00.000000Z",
+          "method": "Write",
+          "module": "https://identity.foundation/dwn/permissions",
+          "modulePath": "request",
+          "tags": {
+            "module": "https://example.com/notes"
+          }
+        },
+        "encodedData": "eyJkZWxlZ2F0ZWQiOmZhbHNlLCJzY29wZSI6eyJpbnRlcmZhY2UiOiJSZWNvcmRzIiwibWV0aG9kIjoiUmVhZCIsIm1vZHVsZSI6Imh0dHBzOi8vZXhhbXBsZS5jb20vbm90ZXMifSwiZGVzY3JpcHRpb24iOiJyZWFkIG5vdGVzIn0",
+        "recordId": "bafyreihvhgfyulbru7rcnpobp2iazawtziyunshg6p4fjxpbdverfuq26u"
+      },
+      "messageCid": "bafyreibhixp5nh6fbwvtfsskwdbtrrsc367rvkflltv42hz4swrvdodaja",
+      "permissionKind": "request",
+      "recordId": "bafyreihvhgfyulbru7rcnpobp2iazawtziyunshg6p4fjxpbdverfuq26u"
+    },
+    {
+      "descriptorCid": "bafyreibsrynqypzkagot5rbdcnw4szqch3xdj5aghjax4dh3lbqrhu5bgm",
+      "id": "rust-grant",
+      "message": {
+        "authorization": {
+          "signature": {
+            "payload": "eyJjb250ZXh0SWQiOiJiYWZ5cmVpZjJwZ243czdvNHRzemFndHQ2dXhwdjJ5bWxuMzU0c29wcGtvbDRmdW95b3hnY2w2NTQyZSIsImRlc2NyaXB0b3JDaWQiOiJiYWZ5cmVpYnNyeW5xeXB6a2Fnb3Q1cmJkY253NHN6cWNoM3hkajVhZ2hqYXg0ZGgzbGJxcmh1NWJnbSIsInJlY29yZElkIjoiYmFmeXJlaWYycGduN3M3bzR0c3phZ3R0NnV4cHYyeW1sbjM1NHNvcHBrb2w0ZnVveW94Z2NsNjU0MmUifQ",
+            "signatures": [
+              {
+                "protected": "eyJraWQiOiJkaWQ6ZXhhbXBsZTpvd25lciNrZXkxIiwiYWxnIjoiRWREU0EifQ",
+                "signature": "NNj1Un5ezfUDNsYFIeg5qIRBmHLiHg_wi0xD38JY2p9KKyT9aqh3jl1oyi98AUvZD-ku-VgSYpyAAZ0c5hUzBA"
+              }
+            ]
+          }
+        },
+        "contextId": "bafyreif2pgn7s7o4tszagtt6uxpv2ymln354soppkol4fuoyoxgcl6542e",
+        "descriptor": {
+          "dataCid": "bafkreibflqxqy5mhjxse7gx2nntkg3syzaud734vz5fzonyqd4prxvkqz4",
+          "dataFormat": "application/json",
+          "dataSize": 248,
+          "dateCreated": "2025-01-01T00:10:00.000000Z",
+          "interface": "Records",
+          "messageTimestamp": "2025-01-01T00:10:00.000000Z",
+          "method": "Write",
+          "module": "https://identity.foundation/dwn/permissions",
+          "modulePath": "grant",
+          "recipient": "did:example:delegate",
+          "tags": {
+            "module": "https://example.com/notes"
+          }
+        },
+        "encodedData": "eyJkYXRlRXhwaXJlcyI6IjIwMjUtMDItMDFUMDA6MDA6MDAuMDAwMDAwWiIsInNjb3BlIjp7ImludGVyZmFjZSI6IlJlY29yZHMiLCJtZXRob2QiOiJSZWFkIiwibW9kdWxlIjoiaHR0cHM6Ly9leGFtcGxlLmNvbS9ub3RlcyJ9LCJkZXNjcmlwdGlvbiI6InJlYWQgbm90ZXMiLCJyZXF1ZXN0SWQiOiJiYWZ5cmVpaHZoZ2Z5dWxicnU3cmNucG9icDJpYXphd3R6aXl1bnNoZzZwNGZqeHBiZHZlcmZ1cTI2dSIsImRlbGVnYXRlZCI6dHJ1ZX0",
+        "recordId": "bafyreif2pgn7s7o4tszagtt6uxpv2ymln354soppkol4fuoyoxgcl6542e"
+      },
+      "messageCid": "bafyreifnvyu7px4ghasoseb3wgos3mtmpl7drt5uszuyiyz7dck4vgxtce",
+      "permissionKind": "grant",
+      "recordId": "bafyreif2pgn7s7o4tszagtt6uxpv2ymln354soppkol4fuoyoxgcl6542e"
+    },
+    {
+      "descriptorCid": "bafyreibuuxqmnygvqs3mwg7wcb22afzgjf6xfx2gj7cxts5kf63uzbgf2u",
+      "id": "rust-revocation",
+      "message": {
+        "authorization": {
+          "signature": {
+            "payload": "eyJjb250ZXh0SWQiOiJiYWZ5cmVpZjJwZ243czdvNHRzemFndHQ2dXhwdjJ5bWxuMzU0c29wcGtvbDRmdW95b3hnY2w2NTQyZS9iYWZ5cmVpYmhkMnlyY3N1em1ob2k2cHp0YWx5aXNjcnZkdWt5bWphNHRrdGszeHJudnZla3FmMndlYSIsImRlc2NyaXB0b3JDaWQiOiJiYWZ5cmVpYnV1eHFtbnlndnFzM213Zzd3Y2IyMmFmemdqZjZ4ZngyZ2o3Y3h0czVrZjYzdXpiZ2YydSIsInJlY29yZElkIjoiYmFmeXJlaWJoZDJ5cmNzdXptaG9pNnB6dGFseWlzY3J2ZHVreW1qYTR0a3RrM3hybnZ2ZWtxZjJ3ZWEifQ",
+            "signatures": [
+              {
+                "protected": "eyJraWQiOiJkaWQ6ZXhhbXBsZTpvd25lciNrZXkxIiwiYWxnIjoiRWREU0EifQ",
+                "signature": "ftJftz3aJ8esxUVOZ1_0fZIPKWbOs533wtGLLIoAr4_d025nhLDgXr46o-xAzP0X1iLmvrJNdTObowjvuR0dAQ"
+              }
+            ]
+          }
+        },
+        "contextId": "bafyreif2pgn7s7o4tszagtt6uxpv2ymln354soppkol4fuoyoxgcl6542e/bafyreibhd2yrcsuzmhoi6pztalyiscrvdukymja4tktk3xrnvvekqf2wea",
+        "descriptor": {
+          "dataCid": "bafkreie2nwf3vfmdpr7fag7fzsx5oprtj5wetpuxarrglcu37upsqpfcqi",
+          "dataFormat": "application/json",
+          "dataSize": 25,
+          "dateCreated": "2025-01-01T00:10:00.000000Z",
+          "interface": "Records",
+          "messageTimestamp": "2025-01-01T00:10:00.000000Z",
+          "method": "Write",
+          "module": "https://identity.foundation/dwn/permissions",
+          "modulePath": "grant/revocation",
+          "parentId": "bafyreif2pgn7s7o4tszagtt6uxpv2ymln354soppkol4fuoyoxgcl6542e",
+          "tags": {
+            "module": "https://example.com/notes"
+          }
+        },
+        "encodedData": "eyJkZXNjcmlwdGlvbiI6InJldm9rZWQifQ",
+        "recordId": "bafyreibhd2yrcsuzmhoi6pztalyiscrvdukymja4tktk3xrnvvekqf2wea"
+      },
+      "messageCid": "bafyreigpr7yok2nx7tivafwoum3o4tyzw3v424w2y2k2fij6vo7t2hlu3e",
+      "permissionKind": "revocation",
+      "recordId": "bafyreibhd2yrcsuzmhoi6pztalyiscrvdukymja4tktk3xrnvvekqf2wea"
+    }
+  ],
+  "oracle": "rust",
+  "schemaVersion": 1,
+  "source": {
+    "generator": "BLESS_PERMISSIONS_FIXTURES=1",
+    "repository": "enboxorg/enbox-rust-core",
+    "tool": "crates/dwn-rs-agent/tests/permissions_dwn.rs"
+  }
+}

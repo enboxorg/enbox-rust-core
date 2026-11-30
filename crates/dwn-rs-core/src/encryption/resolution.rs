@@ -336,6 +336,8 @@ mod tests {
                 ))),
             }),
             conditions: None,
+            description: None,
+            request_id: None,
             connect_session: None,
         }
     }

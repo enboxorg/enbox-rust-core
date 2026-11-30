@@ -15,10 +15,12 @@
 //! - [`stores`] owns the DWN-backed agent stores for identities, portable
 //!   DIDs, private keys, and generic agent data. Records are governed by the
 //!   built-in store modules and every mutation passes through DWN admission.
+//! - [`session`] owns generic session data, lifetime cancellation, scoped
+//!   credential cleanup, and injectable sync lifecycle control.
+//! - [`permissions`] owns signed permission request/grant/revocation Records,
+//!   grant selection, and the pair-scoped catalog cache.
 //! - [`SqliteSecretStore`] (feature `sqlite`) owns the SQLite secret-store
-//!   backend. Future agent/runtime work lands here: vault lifecycle,
-//!   read-through/module caches, and sessions. Permission and headless-auth
-//!   helpers land under [`auth`].
+//!   backend. Permission and headless-auth helpers land under [`auth`].
 //!
 //! Consumed seams:
 //!
@@ -60,8 +62,9 @@
 //! - Per-operation cancellation is future drop: dropping the future returned
 //!   by a backend or helper cancels that operation.
 //! - Session and lifecycle cancellation uses
-//!   `tokio_util::sync::CancellationToken`, introduced by the child that
-//!   first implements sessions.
+//!   `tokio_util::sync::CancellationToken` through [`session::SessionLifecycle`].
+//!   Guarded entry points on [`session::AgentSession`] reject an ended lifetime
+//!   and a locked shared vault before credential access, signing, or dispatch.
 //! - Time-dependent behaviour takes an injectable clock. The seam arrives
 //!   with the first TTL/expiry-bearing child instead of being retrofitted
 //!   onto the calls that stamp timestamps today.
@@ -82,8 +85,10 @@
 pub mod agent;
 pub mod auth;
 pub mod dwn;
+pub mod permissions;
 #[cfg(feature = "sqlite")]
 mod secrets_store;
+pub mod session;
 pub mod stores;
 #[cfg(feature = "sqlite")]
 pub use self::secrets_store::SqliteSecretStore;
