@@ -222,10 +222,14 @@ async fn explicit_record_id_is_preserved_and_only_the_computed_one_is_initial() 
     );
     let raw = serde_json::to_value(&arbitrary).unwrap();
     let reply = handler.run(TENANT, &raw, Some(data)).await;
+    assert_eq!(reply.status.code, 400, "{}", reply.status.detail);
     assert!(
-        reply.status.code >= 400,
-        "arbitrary absent initial id must fail admission, got {} {}",
-        reply.status.code,
+        reply
+            .status
+            .detail
+            .to_ascii_lowercase()
+            .contains("initial write"),
+        "arbitrary absent id must fail on the missing initial write, got {}",
         reply.status.detail
     );
 }
@@ -546,12 +550,24 @@ async fn encryption_and_module_role_commitments_survive_construction() {
 // Covers: DWN-REC-002
 #[tokio::test]
 async fn missing_dependencies_construct_but_fail_ordinary_admission() {
-    let (handler, _, _) = fixture().await;
+    // A module whose structure declares a nested path, so both failures reach
+    // the dependency checks rather than module lookup.
+    let mut message_store = TestMessageStore::default();
+    let mut data_store = TestDataStore::default();
+    message_store.open().await.unwrap();
+    data_store.open().await.unwrap();
+    put_limited_threads_module(TENANT, &message_store).await;
+    let handler = RecordsWriteHandler::<_, _>::new(
+        message_store.clone(),
+        data_store,
+        Some(Arc::new(test_resolver())),
+    );
+
     let data = Bytes::from_static(b"dependency");
 
     let update = create(WriteParameters {
         record_id: Some("no-such-initial-write".to_string()),
-        ..with_cid_data(parameters(NOTES, "note", T0), &data)
+        ..with_cid_data(parameters(THREADS, "thread", T0), &data)
     })
     .await
     .unwrap();
@@ -562,10 +578,14 @@ async fn missing_dependencies_construct_but_fail_ordinary_admission() {
             Some(data.clone()),
         )
         .await;
+    assert_eq!(reply.status.code, 400, "{}", reply.status.detail);
     assert!(
-        reply.status.code >= 400,
-        "missing initial write must fail admission, got {} {}",
-        reply.status.code,
+        reply
+            .status
+            .detail
+            .to_ascii_lowercase()
+            .contains("initial write"),
+        "missing initial write must fail on that dependency, got {}",
         reply.status.detail
     );
 
@@ -587,10 +607,14 @@ async fn missing_dependencies_construct_but_fail_ordinary_admission() {
             Some(data),
         )
         .await;
+    assert_eq!(reply.status.code, 400, "{}", reply.status.detail);
     assert!(
-        reply.status.code >= 400,
-        "parentless nested path must fail admission, got {} {}",
-        reply.status.code,
+        reply
+            .status
+            .detail
+            .to_ascii_lowercase()
+            .contains("physical parent"),
+        "parentless nested path must fail on the missing physical parent, got {}",
         reply.status.detail
     );
 }
