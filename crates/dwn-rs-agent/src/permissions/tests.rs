@@ -8,8 +8,9 @@ use dwn_rs_core::cid::generate_dag_pb_cid_from_bytes;
 use dwn_rs_core::permissions::scopes::ModuleScopeTarget;
 use dwn_rs_core::permissions::{
     message_signer, ConnectSessionMetadata, ModulePath, PermissionGrant, PermissionGrantData,
-    PermissionScope, RecordsMethod, RecordsScope, RecordsSelector, PERMISSIONS_GRANT_PATH,
-    PERMISSIONS_MODULE_URI, PERMISSIONS_REQUEST_PATH, PERMISSIONS_REVOCATION_PATH,
+    PermissionRevocationData, PermissionScope, RecordsMethod, RecordsScope, RecordsSelector,
+    PERMISSIONS_GRANT_PATH, PERMISSIONS_MODULE_URI, PERMISSIONS_REQUEST_PATH,
+    PERMISSIONS_REVOCATION_PATH,
 };
 use dwn_rs_core::MessageKind;
 use serde_json::{json, Value};
@@ -353,6 +354,7 @@ fn delegated_flag_is_exclusive_only_when_requested() {
 }
 
 #[test]
+// Covers: DWN-AUTH-004
 fn active_window_is_start_inclusive_and_expiry_exclusive() {
     let start = at("2025-01-01T00:00:00Z");
     let expiry = at("2025-01-01T01:00:00Z");
@@ -1540,6 +1542,69 @@ fn remote_backend(remote: Arc<FakeRemote>) -> NativePermissionBackend {
     )
 }
 
+async fn signed_revocation_entry(author: &str, grant_id: &str) -> Value {
+    use dwn_rs_core::auth::Authorization;
+    use dwn_rs_core::descriptors::records::{entry_id, WriteDescriptor};
+    use dwn_rs_core::descriptors::MessageDescriptor;
+    use dwn_rs_core::fields::WriteFields;
+    use dwn_rs_core::{Descriptor, Fields, Message};
+
+    let data = serde_json::to_vec(&PermissionRevocationData {
+        description: Some("revoked".to_string()),
+    })
+    .unwrap();
+    let descriptor = WriteDescriptor {
+        module: PERMISSIONS_MODULE_URI.to_string(),
+        module_path: PERMISSIONS_REVOCATION_PATH.to_string(),
+        recipient: None,
+        schema: None,
+        tags: None,
+        parent_id: Some(grant_id.to_string()),
+        data_cid: generate_dag_pb_cid_from_bytes(&data).to_string(),
+        data_size: data.len() as u64,
+        date_created: at("2025-01-01T00:00:00Z"),
+        message_timestamp: at("2025-01-01T00:00:00Z"),
+        published: None,
+        date_published: None,
+        data_format: "application/json".to_string(),
+        permission_grant_id: None,
+        squash: None,
+    };
+    let record_id = entry_id(author, &descriptor).unwrap();
+    let context_id = format!("{grant_id}/{record_id}");
+    let payload = serde_json::to_vec(&json!({
+        "descriptorCid": descriptor.cid().to_string(),
+        "recordId": record_id,
+        "contextId": context_id,
+    }))
+    .unwrap();
+    let signer = crate::dwn::test_support::signer_for(author);
+    let signature = Jws::create(&BytesPayload(payload), std::slice::from_ref(&signer))
+        .await
+        .unwrap();
+    let fields = WriteFields {
+        authorization: Authorization {
+            signature,
+            ..Default::default()
+        },
+        record_id: Some(record_id),
+        context_id: Some(context_id),
+        encryption: None,
+        attestation: None,
+        encoded_data: None,
+    };
+    let message = Message::new(
+        Descriptor::Records(Box::new(dwn_rs_core::descriptors::Records::Write(
+            Box::new(descriptor),
+        ))),
+        Fields::Write(fields),
+    )
+    .unwrap();
+    let mut value = serde_json::to_value(&message).unwrap();
+    value["encodedData"] = json!(base64url_bytes(&data));
+    value
+}
+
 #[tokio::test]
 async fn verified_remote_query_never_reads_local_state() {
     let remote = Arc::new(FakeRemote {
@@ -1628,4 +1693,285 @@ async fn remote_statuses_are_distinguished_from_empty_and_failures() {
         })
         .await
         .unwrap());
+}
+
+#[tokio::test]
+async fn catalog_generation_fence_drops_in_flight_fetch_after_clear() {
+    let backend = Arc::new(FakeBackend::default());
+    backend.set_grants(vec![static_grant(
+        "g1",
+        OWNER,
+        DELEGATE,
+        records_read(None),
+    )]);
+    let api = Arc::new(test_api(backend.clone()));
+    let hook = QueryHook::new();
+    backend.set_hook(Some(hook.clone()));
+    let mut in_flight = Box::pin(api.get_permission_for_request(lookup(DELEGATE)));
+    tokio::select! {
+        _ = &mut in_flight => panic!("lookup completed before the shared read was released"),
+        _ = hook.started.notified() => {}
+    }
+
+    api.clear();
+    backend.set_grants(vec![static_grant(
+        "g2",
+        OWNER,
+        DELEGATE,
+        records_read(None),
+    )]);
+    hook.release.notify_one();
+
+    // The pre-clear snapshot may still resolve the lookup that joined it, but
+    // it cannot repopulate the cleared generation.
+    assert_eq!(in_flight.await.unwrap().grant.id, "g1");
+    assert_eq!(
+        api.get_permission_for_request(lookup(DELEGATE))
+            .await
+            .unwrap()
+            .grant
+            .id,
+        "g2"
+    );
+    assert_eq!(backend.queries.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn catalog_generation_fence_drops_in_flight_fetch_after_stored_mutation() {
+    let backend = Arc::new(FakeBackend::default());
+    backend.set_grants(vec![static_grant(
+        "g1",
+        OWNER,
+        DELEGATE,
+        records_read(None),
+    )]);
+    let api = Arc::new(test_api(backend.clone()));
+    let hook = QueryHook::new();
+    backend.set_hook(Some(hook.clone()));
+    let mut in_flight = Box::pin(api.get_permission_for_request(lookup(DELEGATE)));
+    tokio::select! {
+        _ = &mut in_flight => panic!("lookup completed before the shared read was released"),
+        _ = hook.started.notified() => {}
+    }
+
+    api.create_grant(CreateGrantParams {
+        store: true,
+        request_id: None,
+        author: OWNER.to_string(),
+        description: None,
+        date_expires: at("2025-02-01T00:00:00Z"),
+        granted_to: GRANTEE.to_string(),
+        scope: records_read(None),
+        delegated: true,
+        connect_session: None,
+    })
+    .await
+    .unwrap();
+    backend.set_grants(vec![static_grant(
+        "g2",
+        OWNER,
+        DELEGATE,
+        records_read(None),
+    )]);
+    hook.release.notify_one();
+
+    assert_eq!(in_flight.await.unwrap().grant.id, "g1");
+    assert_eq!(
+        api.get_permission_for_request(lookup(DELEGATE))
+            .await
+            .unwrap()
+            .grant
+            .id,
+        "g2"
+    );
+    assert_eq!(backend.queries.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn catalog_generation_fence_drops_in_flight_fetch_after_session_end() {
+    use crate::session::{
+        AgentSession, AgentSessionIdentity, AgentSessionParams, SessionEndReason, SessionRuntime,
+    };
+
+    let backend = Arc::new(FakeBackend::default());
+    backend.set_grants(vec![static_grant(
+        "g1",
+        OWNER,
+        DELEGATE,
+        records_read(None),
+    )]);
+    let api = Arc::new(test_api(backend.clone()));
+    let hook = QueryHook::new();
+    backend.set_hook(Some(hook.clone()));
+    let session = AgentSession::with_lifecycle(
+        AgentSessionParams {
+            did: OWNER.to_string(),
+            delegate_did: Some(DELEGATE.to_string()),
+            identity: AgentSessionIdentity {
+                did_uri: OWNER.to_string(),
+                name: "Test".to_string(),
+                connected_did: Some(OWNER.to_string()),
+            },
+            recovery_phrase: None,
+            credential_keys: Vec::new(),
+            retained_credential_keys: Vec::new(),
+            runtime: SessionRuntime {
+                permissions: Some(api.clone()),
+                ..Default::default()
+            },
+        },
+        crate::session::SessionLifecycle::new(),
+        1,
+    );
+
+    let mut in_flight = Box::pin(api.get_permission_for_request(lookup(DELEGATE)));
+    tokio::select! {
+        _ = &mut in_flight => panic!("lookup completed before the shared read was released"),
+        _ = hook.started.notified() => {}
+    }
+
+    session
+        .retire(SessionEndReason::Shutdown, &BTreeSet::new())
+        .await
+        .unwrap();
+    backend.set_grants(vec![static_grant(
+        "g2",
+        OWNER,
+        DELEGATE,
+        records_read(None),
+    )]);
+    hook.release.notify_one();
+
+    assert_eq!(in_flight.await.unwrap().grant.id, "g1");
+    assert_eq!(
+        api.get_permission_for_request(lookup(DELEGATE))
+            .await
+            .unwrap()
+            .grant
+            .id,
+        "g2"
+    );
+    assert_eq!(backend.queries.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn remote_authenticated_200_revocation_is_true_and_cached() {
+    let remote = Arc::new(FakeRemote {
+        state: Mutex::new(RemoteState::default()),
+        requests: Mutex::new(Vec::new()),
+    });
+    let entry = signed_revocation_entry(OWNER, "g1").await;
+    let encoded_data = entry["encodedData"].clone();
+    let mut message = entry;
+    message.as_object_mut().unwrap().remove("encodedData");
+    *remote.state.lock().unwrap() = RemoteState {
+        status: 200,
+        body: json!({
+            "entry": {
+                "recordsWrite": message,
+                "encodedData": encoded_data,
+            }
+        }),
+        fail: false,
+    };
+    let api = test_api(Arc::new(remote_backend(remote.clone())));
+    let params = IsGrantRevokedParams {
+        author: OWNER.to_string(),
+        target: OWNER.to_string(),
+        grant_record_id: "g1".to_string(),
+        remote: true,
+    };
+    assert!(api.is_grant_revoked(params.clone()).await.unwrap());
+    assert!(api.is_grant_revoked(params).await.unwrap());
+    assert_eq!(remote.requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn remote_200_without_a_record_is_an_error() {
+    let remote = Arc::new(FakeRemote {
+        state: Mutex::new(RemoteState::default()),
+        requests: Mutex::new(Vec::new()),
+    });
+    *remote.state.lock().unwrap() = RemoteState {
+        status: 200,
+        body: json!({ "entry": {} }),
+        fail: false,
+    };
+    let api = test_api(Arc::new(remote_backend(remote)));
+    assert!(api
+        .is_grant_revoked(IsGrantRevokedParams {
+            author: OWNER.to_string(),
+            target: OWNER.to_string(),
+            grant_record_id: "g1".to_string(),
+            remote: true,
+        })
+        .await
+        .is_err());
+}
+
+struct ReadReplyProcessor;
+
+impl crate::stores::StoreDwnProcessor for ReadReplyProcessor {
+    fn process<'a>(
+        &'a self,
+        _tenant: &'a str,
+        _message: Value,
+        _data: Option<Vec<u8>>,
+    ) -> crate::stores::StoreFuture<
+        'a,
+        Result<dwn_rs_core::Response<dwn_rs_core::Reply>, crate::stores::StoreError>,
+    > {
+        Box::pin(async move {
+            let reply = dwn_rs_core::replies::records::Read {
+                entry: Some(dwn_rs_core::replies::records::ReadEntry::default()),
+            };
+            Ok(dwn_rs_core::Response::new(
+                dwn_rs_core::replies::Status::new(200, "OK"),
+                dwn_rs_core::Reply::RecordsRead(Box::new(reply)),
+            ))
+        })
+    }
+}
+
+#[tokio::test]
+async fn local_200_without_a_record_is_an_error() {
+    let backend = NativePermissionBackend::new(Arc::new(ReadReplyProcessor), Arc::new(TestSigner));
+    let api = PermissionsApi::new(Arc::new(backend));
+    let error = api
+        .is_grant_revoked(IsGrantRevokedParams {
+            author: OWNER.to_string(),
+            target: OWNER.to_string(),
+            grant_record_id: "g1".to_string(),
+            remote: false,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "PermissionsInvalidRecord");
+}
+
+#[tokio::test]
+async fn permission_operations_are_send_and_spawnable() {
+    let api = Arc::new(test_api(Arc::new(FakeBackend::default())));
+    let fetch = {
+        let api = api.clone();
+        tokio::spawn(async move {
+            api.fetch_requests(FetchRequestsParams {
+                author: OWNER.to_string(),
+                target: OWNER.to_string(),
+                module: None,
+                remote: false,
+            })
+            .await
+        })
+    };
+    assert!(fetch.await.unwrap().unwrap().is_empty());
+
+    let lookup = {
+        let api = api.clone();
+        tokio::spawn(async move { api.get_permission_for_request(lookup(DELEGATE)).await })
+    };
+    assert_eq!(
+        lookup.await.unwrap().unwrap_err().code(),
+        "PermissionGrantNotFound"
+    );
 }

@@ -23,12 +23,20 @@ stays with the vault:
 `AgentSessionParams` carries the connected DID, optional delegate DID, identity
 metadata, an optional recovery phrase (first local connect only), and the exact
 credential keys this lifetime may remove. `retained_credential_keys` are never
-removed by a session teardown.
+removed by a session teardown, and the guarded credential facade only reads or
+writes keys this lifetime declares and does not retain, so a replacement cannot
+reach a retained revocation-retry credential by name.
 
 Cleanup is deliberately scoped. Lock preserves encrypted persisted credentials
 for authenticated restoration. Disconnect, replacement, and shutdown remove only
 the session's declared keys, excluding keys the replacement now owns and keys a
-revocation-retry owner retains.
+revocation-retry owner retains. A credential write that settles after retirement
+restores the value it replaced instead of deleting a newer or pre-existing value.
+
+The session exposes only its guarded credential, permissions, sync, and DWN
+facades. A host that independently kept one of the injected `Arc` capabilities
+retains that capability directly; that is the documented exception, not a
+session-blessed bypass.
 
 ## Permissions
 
@@ -41,8 +49,8 @@ revocation-retry owner retains.
   the normal admission `202`;
 - local reads use normal DWN processing; explicit remote reads use the verified
   remote boundary and never become local admitted state;
-- an authenticated revocation `404` is false, `200` is true, and any other
-  status or failure is an error.
+- an authenticated revocation `404` is false, `200` with a record is true, and
+  any other status, missing entry, missing record, or failure is an error.
 
 Grant selection requires exact grantor/grantee, the active
 `dateGranted <= now < dateExpires` window, the optional delegated flag, and a
@@ -57,3 +65,22 @@ then performs its own. Stored grant/revocation mutations, `clear`, and session
 teardown advance a generation so old in-flight reads cannot repopulate the new
 cache. A selected grant is still only a candidate capability: normal DWN
 admission decides whether an operation is authorized.
+
+Sync control targets a complete connected/delegate/generation binding. A
+binding retired by session teardown records a delayed startup as stopped, so it
+cannot begin intake or disturb its replacement.
+
+## Knowledge follow-ups
+
+This page documents the implemented surface; the semantic allocation still owed
+to the knowledge repository remains:
+
+- a dedicated generic session/permissions knowledge page and allocated
+  invariants for session generation isolation, grant ranking, and catalog
+  race/fencing behavior (no local invariant IDs are invented here);
+- an extended `conformance/permissions.md` covering the eight operations, the
+  catalog cache and generation fence, and the session lifecycle guard;
+- package-map/current-baseline updates for the `dwn-rs-agent` session and
+  permissions surface;
+- a core follow-up for `RecordsWriteAuthorizationPayload` CID serialization,
+  which this API bypasses with the TypeScript-shaped signed payload.

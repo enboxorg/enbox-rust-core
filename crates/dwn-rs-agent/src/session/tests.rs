@@ -1,11 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+use tokio::sync::Notify;
 
 use super::*;
 use crate::agent::test_support::offline_vault;
 use crate::agent::{
     AgentIdentityError, AgentIdentityFuture, DeterministicDidJwkProvider, MemorySecretStore,
+    SecretStore, SecretWrite,
 };
 use crate::dwn::ModuleDefinitionCache;
 use crate::permissions::{
@@ -14,11 +17,29 @@ use crate::permissions::{
     PermissionsError,
 };
 
+#[derive(Clone)]
+struct PutGate {
+    blocked: Arc<AtomicBool>,
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl PutGate {
+    fn new() -> Self {
+        Self {
+            blocked: Arc::new(AtomicBool::new(true)),
+            started: Arc::new(Notify::new()),
+            release: Arc::new(Notify::new()),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct FakeCredentials {
     values: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
     failing: Arc<BTreeSet<String>>,
     deletes: Arc<AtomicUsize>,
+    put_gate: Arc<Mutex<Option<PutGate>>>,
 }
 
 impl FakeCredentials {
@@ -32,6 +53,7 @@ impl FakeCredentials {
             )),
             failing: Arc::new(BTreeSet::new()),
             deletes: Arc::new(AtomicUsize::new(0)),
+            put_gate: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -46,8 +68,16 @@ impl FakeCredentials {
         self.values.lock().unwrap().contains_key(key)
     }
 
+    fn value(&self, key: &str) -> Option<Vec<u8>> {
+        self.values.lock().unwrap().get(key).cloned()
+    }
+
     fn delete_count(&self) -> usize {
         self.deletes.load(Ordering::SeqCst)
+    }
+
+    fn set_put_gate(&self, gate: Option<PutGate>) {
+        *self.put_gate.lock().unwrap() = gate;
     }
 }
 
@@ -60,6 +90,13 @@ impl CredentialStore for FakeCredentials {
     ) -> AgentIdentityFuture<'a, ()> {
         Box::pin(async move {
             self.values.lock().unwrap().insert(key.to_string(), value);
+            let gate = self.put_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                if gate.blocked.swap(false, Ordering::SeqCst) {
+                    gate.started.notify_one();
+                    gate.release.notified().await;
+                }
+            }
             Ok(())
         })
     }
@@ -82,10 +119,65 @@ impl CredentialStore for FakeCredentials {
     }
 }
 
+#[derive(Clone)]
+struct GatedSecretStore {
+    inner: Arc<MemorySecretStore>,
+    gate: Arc<Mutex<Option<PutGate>>>,
+}
+
+impl GatedSecretStore {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(MemorySecretStore::default()),
+            gate: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn arm(&self) -> PutGate {
+        let gate = PutGate::new();
+        *self.gate.lock().unwrap() = Some(gate.clone());
+        gate
+    }
+}
+
+impl SecretStore for GatedSecretStore {
+    fn get<'a>(&'a self, key: &'a str) -> AgentIdentityFuture<'a, Option<Vec<u8>>> {
+        Box::pin(async move {
+            let gate = self.gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                if gate.blocked.swap(false, Ordering::SeqCst) {
+                    gate.started.notify_one();
+                    gate.release.notified().await;
+                }
+            }
+            self.inner.get(key).await
+        })
+    }
+
+    fn put<'a>(&'a self, key: &'a str, value: Vec<u8>) -> AgentIdentityFuture<'a, ()> {
+        self.inner.put(key, value)
+    }
+
+    fn delete<'a>(&'a self, key: &'a str) -> AgentIdentityFuture<'a, bool> {
+        self.inner.delete(key)
+    }
+
+    fn apply<'a>(&'a self, writes: Vec<SecretWrite>) -> AgentIdentityFuture<'a, ()> {
+        self.inner.apply(writes)
+    }
+}
+
 #[derive(Default)]
 struct CountingBackend {
     queries: AtomicUsize,
     writes: AtomicUsize,
+    gate: Mutex<Option<PutGate>>,
+}
+
+impl CountingBackend {
+    fn set_gate(&self, gate: Option<PutGate>) {
+        *self.gate.lock().unwrap() = gate;
+    }
 }
 
 impl PermissionRecordBackend for CountingBackend {
@@ -95,6 +187,13 @@ impl PermissionRecordBackend for CountingBackend {
     ) -> PermissionFuture<'a, Vec<DataEncodedRecord>> {
         Box::pin(async move {
             self.queries.fetch_add(1, Ordering::SeqCst);
+            let gate = self.gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                if gate.blocked.swap(false, Ordering::SeqCst) {
+                    gate.started.notify_one();
+                    gate.release.notified().await;
+                }
+            }
             Ok(Vec::new())
         })
     }
@@ -587,4 +686,292 @@ async fn session_end_clears_permission_and_module_caches() {
         })
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn retained_credentials_are_out_of_scope_and_survive_replacement() {
+    let vault = unlocked_vault().await;
+    let credentials = Arc::new(FakeCredentials::with(&[
+        ("owned-key", b"owned"),
+        ("retained-key", b"retained"),
+        ("replacement-key", b"replacement"),
+    ]));
+    let owner = AgentSessionOwner::new(vault);
+    let mut old_params = params(
+        "did:example:old",
+        None,
+        SessionRuntime {
+            credentials: Some(credentials.clone()),
+            ..Default::default()
+        },
+        &["owned-key", "retained-key"],
+    );
+    old_params.retained_credential_keys = vec!["retained-key".to_string()];
+    let old = owner.start(old_params).await;
+    let old_credentials = old.session.credentials().unwrap();
+    assert_eq!(
+        old_credentials.get("owned-key").await.unwrap(),
+        Some(b"owned".to_vec())
+    );
+    assert_eq!(
+        old_credentials
+            .get("retained-key")
+            .await
+            .unwrap_err()
+            .code(),
+        "AgentSessionCredentialOutOfScope"
+    );
+    assert_eq!(
+        old_credentials
+            .put("retained-key", b"overwrite".to_vec(), None)
+            .await
+            .unwrap_err()
+            .code(),
+        "AgentSessionCredentialOutOfScope"
+    );
+    assert!(old_credentials.delete("retained-key").await.is_err());
+
+    let replacement = owner
+        .start(params(
+            "did:example:new",
+            None,
+            SessionRuntime {
+                credentials: Some(credentials.clone()),
+                ..Default::default()
+            },
+            &["replacement-key"],
+        ))
+        .await;
+    assert_eq!(
+        replacement
+            .session
+            .credentials()
+            .unwrap()
+            .get("retained-key")
+            .await
+            .unwrap_err()
+            .code(),
+        "AgentSessionCredentialOutOfScope"
+    );
+    assert!(!credentials.contains("owned-key"));
+    assert!(credentials.contains("retained-key"));
+    assert!(credentials.contains("replacement-key"));
+}
+
+#[tokio::test]
+async fn stale_put_does_not_delete_a_replacement_value() {
+    let vault = unlocked_vault().await;
+    let credentials = Arc::new(FakeCredentials::with(&[("shared-key", b"original")]));
+    let owner = AgentSessionOwner::new(vault);
+    let old = owner
+        .start(params(
+            "did:example:old",
+            None,
+            SessionRuntime {
+                credentials: Some(credentials.clone()),
+                ..Default::default()
+            },
+            &["shared-key"],
+        ))
+        .await;
+    let gate = PutGate::new();
+    credentials.set_put_gate(Some(gate.clone()));
+    let old_credentials = old.session.credentials().unwrap();
+    let mut stale = Box::pin(old_credentials.put("shared-key", b"stale".to_vec(), None));
+    tokio::select! {
+        _ = &mut stale => panic!("put completed before the gate opened"),
+        _ = gate.started.notified() => {}
+    }
+
+    let replacement = owner
+        .start(params(
+            "did:example:new",
+            None,
+            SessionRuntime {
+                credentials: Some(credentials.clone()),
+                ..Default::default()
+            },
+            &["shared-key"],
+        ))
+        .await;
+    replacement
+        .session
+        .credentials()
+        .unwrap()
+        .put("shared-key", b"replacement".to_vec(), None)
+        .await
+        .unwrap();
+    gate.release.notify_one();
+
+    assert_eq!(stale.await.unwrap_err().code(), "AgentSessionEnded");
+    assert_eq!(
+        credentials.value("shared-key"),
+        Some(b"replacement".to_vec())
+    );
+}
+
+#[tokio::test]
+async fn stale_put_restores_a_preexisting_value() {
+    let credentials = Arc::new(FakeCredentials::with(&[("owned-key", b"previous")]));
+    let lifecycle = SessionLifecycle::new();
+    let session = AgentSession::with_lifecycle(
+        params(
+            "did:example:agent",
+            None,
+            SessionRuntime {
+                credentials: Some(credentials.clone()),
+                ..Default::default()
+            },
+            &["owned-key"],
+        ),
+        lifecycle.clone(),
+        1,
+    );
+    let gate = PutGate::new();
+    credentials.set_put_gate(Some(gate.clone()));
+    let session_credentials = session.credentials().unwrap();
+    let mut stale = Box::pin(session_credentials.put("owned-key", b"stale".to_vec(), None));
+    tokio::select! {
+        _ = &mut stale => panic!("put completed before the gate opened"),
+        _ = gate.started.notified() => {}
+    }
+    lifecycle.end();
+    gate.release.notify_one();
+
+    assert_eq!(stale.await.unwrap_err().code(), "AgentSessionEnded");
+    assert_eq!(credentials.value("owned-key"), Some(b"previous".to_vec()));
+}
+
+#[tokio::test]
+async fn in_flight_permission_read_is_discarded_after_replacement() {
+    let vault = unlocked_vault().await;
+    let backend = Arc::new(CountingBackend::default());
+    let gate = PutGate::new();
+    backend.set_gate(Some(gate.clone()));
+    let owner = AgentSessionOwner::new(vault);
+    let old = owner
+        .start(params(
+            "did:example:old",
+            None,
+            SessionRuntime {
+                permissions: Some(Arc::new(PermissionsApi::new(backend.clone()))),
+                ..Default::default()
+            },
+            &[],
+        ))
+        .await;
+    let old_permissions = old.session.permissions().unwrap();
+    let mut in_flight = Box::pin(old_permissions.fetch_grants(
+        crate::permissions::FetchGrantsParams {
+            author: "did:example:old".to_string(),
+            target: "did:example:old".to_string(),
+            ..Default::default()
+        },
+    ));
+    tokio::select! {
+        _ = &mut in_flight => panic!("read completed before the gate opened"),
+        _ = gate.started.notified() => {}
+    }
+
+    let replacement = owner
+        .start(params(
+            "did:example:new",
+            None,
+            SessionRuntime {
+                permissions: Some(Arc::new(PermissionsApi::new(backend.clone()))),
+                ..Default::default()
+            },
+            &[],
+        ))
+        .await;
+    replacement.session.ensure_active().await.unwrap();
+    gate.release.notify_one();
+
+    assert_eq!(in_flight.await.unwrap_err().code(), "AgentSessionEnded");
+    assert_eq!(backend.queries.load(Ordering::SeqCst), 1);
+    replacement.session.ensure_active().await.unwrap();
+}
+
+#[tokio::test]
+async fn late_sync_registration_for_an_ended_lifetime_starts_stopped() {
+    let vault = unlocked_vault().await;
+    let control = Arc::new(MemorySessionSyncControl::new());
+    let owner = AgentSessionOwner::new(vault);
+    let old = owner
+        .start(params(
+            "did:example:agent",
+            Some("did:example:delegate-a"),
+            SessionRuntime {
+                sync: Some(control.clone()),
+                ..Default::default()
+            },
+            &[],
+        ))
+        .await;
+    let old_binding = old.session.sync_binding();
+
+    let replacement = owner
+        .start(params(
+            "did:example:agent",
+            Some("did:example:delegate-b"),
+            SessionRuntime {
+                sync: Some(control.clone()),
+                ..Default::default()
+            },
+            &[],
+        ))
+        .await;
+    let new_binding = replacement.session.sync_binding();
+    control.register(new_binding.clone()).unwrap();
+    control.register(old_binding.clone()).unwrap();
+
+    assert!(control.state(&old_binding).unwrap().unwrap().stopped);
+    assert!(!control.state(&new_binding).unwrap().unwrap().stopped);
+    assert!(!control.is_parked(&new_binding).unwrap());
+}
+
+#[tokio::test]
+async fn unlock_serializes_with_start() {
+    let store = GatedSecretStore::new();
+    let vault = offline_vault(
+        Arc::new(store.clone()) as Arc<dyn SecretStore>,
+        Arc::new(DeterministicDidJwkProvider::default()),
+        1,
+    );
+    vault
+        .initialize("password", None, Vec::new())
+        .await
+        .unwrap();
+    vault.lock().await.unwrap();
+    let gate = store.arm();
+
+    let owner = Arc::new(AgentSessionOwner::new(Arc::new(vault)));
+    let unlock_owner = owner.clone();
+    let mut unlock = tokio::spawn(async move { unlock_owner.unlock("password").await });
+    tokio::select! {
+        _ = gate.started.notified() => {}
+        result = &mut unlock => panic!("unlock settled before the gate: {result:?}"),
+    }
+
+    let start_owner = owner.clone();
+    let mut start = tokio::spawn(async move {
+        start_owner
+            .start(params(
+                "did:example:agent",
+                None,
+                SessionRuntime::default(),
+                &[],
+            ))
+            .await
+    });
+    tokio::select! {
+        _ = &mut start => panic!("start completed while unlock was still serialized"),
+        _ = tokio::task::yield_now() => {}
+    }
+
+    gate.release.notify_one();
+    unlock.await.unwrap().unwrap();
+    let started = start.await.unwrap();
+    started.session.ensure_active().await.unwrap();
+    assert!(owner.current().await.is_some());
 }

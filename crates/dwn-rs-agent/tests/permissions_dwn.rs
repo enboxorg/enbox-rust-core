@@ -162,6 +162,7 @@ async fn install_permissions_module(
 }
 
 #[tokio::test]
+// Covers: DWN-AUTH-002, DWN-AUTH-006, ENBOX-REC-002
 async fn signed_permission_crud_is_admitted_and_discoverable() {
     let (api, _, _) = setup().await;
 
@@ -276,6 +277,7 @@ async fn signed_permission_crud_is_admitted_and_discoverable() {
 }
 
 #[tokio::test]
+// Covers: DWN-AUTH-001, DWN-AUTH-006
 async fn foreign_authored_grant_is_discoverable_in_the_delegate_tenant() {
     let (api, processor, signer) = setup().await;
     let backend = NativePermissionBackend::new(processor, signer);
@@ -547,6 +549,7 @@ async fn rust_permission_records_match_the_typescript_fixture() {
 }
 
 #[tokio::test]
+// Covers: DWN-AUTH-003, DWN-AUTH-007
 async fn delegated_revocation_preserves_the_signing_grantee_and_invocation() {
     let (api, _, _) = setup().await;
     let original = api
