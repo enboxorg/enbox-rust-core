@@ -1606,8 +1606,15 @@ mod tests {
     // Wire form
     // =======================================================================
 
-    fn reply_body(reply: &replies::messages::Query) -> serde_json::Value {
-        serde_json::to_value(crate::Reply::from(reply.clone())).unwrap()
+    /// Serializes a reply the way both public egresses do: the reply body alone
+    /// through `to_value`, and the whole response through `to_string`.
+    fn egress_json(reply: &replies::messages::Query) -> (serde_json::Value, serde_json::Value) {
+        let reply = crate::Reply::from(reply.clone());
+        let body = serde_json::to_value(&reply).unwrap();
+        let response = Response::new(Response::<crate::Reply>::ok().status, reply);
+        let wire: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&response).unwrap()).unwrap();
+        (body, wire)
     }
 
     fn entry_message_cid(json: &serde_json::Value, index: usize) -> &str {
@@ -1629,19 +1636,11 @@ mod tests {
         let response = run_query(&handler, vec![], None, None).await;
         assert_eq!(response.status.code, 200, "{}", response.status.detail);
 
-        // Reply-body egress serializes the reply alone.
-        let body = reply_body(&response.reply);
-        assert_eq!(entry_message_cid(&body, 0), expected.to_string());
-        assert!(body["entries"][0]["message"].is_object());
-
-        // Whole-response egress serializes status plus the flattened reply.
-        let full = Response::new(
-            response.status.clone(),
-            crate::Reply::from(response.reply.clone()),
-        );
-        let text = serde_json::to_string(&full).unwrap();
-        let wire: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(entry_message_cid(&wire, 0), expected.to_string());
+        let (body, wire) = egress_json(&response.reply);
+        for json in [&body, &wire] {
+            assert_eq!(entry_message_cid(json, 0), expected.to_string());
+            assert!(json["entries"][0]["message"].is_object());
+        }
         assert_eq!(wire["status"]["code"].as_i64(), Some(200));
 
         let parsed: QueryEntry = serde_json::from_value(body["entries"][0].clone()).unwrap();
@@ -1667,17 +1666,19 @@ mod tests {
         let response = run_query(&handler, vec![], None, Some(true)).await;
         assert_eq!(response.status.code, 200, "{}", response.status.detail);
 
-        let body = reply_body(&response.reply);
-        let entry_json = &body["entries"][0];
-        assert_eq!(entry_message_cid(&body, 0), expected.to_string());
-        assert_eq!(entry_json["seq"].as_str(), Some("3"));
-        assert_eq!(
-            entry_json["module"].as_str(),
-            Some("http://example.com/notes")
-        );
-        assert!(entry_json.get("message").is_none());
-        assert!(entry_json.get("encodedData").is_none());
-        assert!(entry_json.get("initialWrite").is_none());
+        let (body, wire) = egress_json(&response.reply);
+        for json in [&body, &wire] {
+            assert_eq!(entry_message_cid(json, 0), expected.to_string());
+            let entry_json = &json["entries"][0];
+            assert_eq!(entry_json["seq"].as_str(), Some("3"));
+            assert_eq!(
+                entry_json["module"].as_str(),
+                Some("http://example.com/notes")
+            );
+            assert!(entry_json.get("message").is_none());
+            assert!(entry_json.get("encodedData").is_none());
+            assert!(entry_json.get("initialWrite").is_none());
+        }
     }
 
     #[tokio::test]
@@ -1690,10 +1691,12 @@ mod tests {
         let response = run_query(&handler, vec![], None, None).await;
         assert_eq!(response.status.code, 200, "{}", response.status.detail);
 
-        let body = reply_body(&response.reply);
-        assert_eq!(body["entries"], json!([]));
-        assert_eq!(body["cursor"]["position"].as_str(), Some("9"));
-        assert_eq!(body["drained"].as_bool(), Some(false));
+        let (body, wire) = egress_json(&response.reply);
+        for json in [&body, &wire] {
+            assert_eq!(json["entries"], json!([]));
+            assert_eq!(json["cursor"]["position"].as_str(), Some("9"));
+            assert_eq!(json["drained"].as_bool(), Some(false));
+        }
     }
 
     #[test]
