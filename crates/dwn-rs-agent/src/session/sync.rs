@@ -74,13 +74,15 @@ impl MemorySessionSyncControl {
     /// A binding whose lifetime already stopped is registered stopped so a
     /// delayed startup that settles after teardown cannot begin intake.
     pub fn register(&self, binding: SessionSyncBinding) -> Result<(), SessionError> {
-        let retired = self
+        // Hold the retired set across the registration insert so a concurrent
+        // stop cannot mark this binding retired after the state was chosen.
+        let retired_bindings = self
             .retired
             .lock()
             .map_err(|_| SessionError::LockPoisoned {
                 detail: "sync retired lock poisoned".to_string(),
-            })?
-            .contains(&binding);
+            })?;
+        let retired = retired_bindings.contains(&binding);
         let mut registrations = self.lock()?;
         let state = if retired {
             MemorySessionSyncState {
