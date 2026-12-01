@@ -20,14 +20,16 @@ use crate::descriptors::{
     records::entry_id, DeleteDescriptor, Modules as ModulesDescriptor, ModulesConfigureDescriptor,
     RecordsWriteDescriptor, SubscribeDescriptor,
 };
-use crate::dwn::{Dwn, MessageKind, MethodHandler, MethodHandlerRequest, TenantGate};
+use crate::dwn::{Dwn, Handler, MessageKind, MethodHandler, MethodHandlerRequest, TenantGate};
 use crate::encryption::EncryptionEnvelope;
 use crate::fields::WriteFields;
 use crate::filters::Records as RecordsFilter;
+use crate::handlers::messages::query::MessagesQueryHandler;
 use crate::handlers::records::common::message_cid;
 use crate::interfaces::messages::modules::{ActionWho, RecordLimit, Type};
 use crate::modules::{Action, Can, Definition, RuleSet, Who};
-use crate::stores::MessageStore;
+use crate::stores::replication_feed_reader::{Fingerprint, ReplicationBounds};
+use crate::stores::{EventLogReadOptions, EventLogReadResult, MessageStore, ReplicationFeedReader};
 use crate::{Descriptor, Fields, MapValue, Message, Pagination, ProgressToken, Value};
 use crate::{Reply, Response};
 
@@ -642,4 +644,54 @@ pub fn reject_record_limit(
         ));
     }
     Ok(())
+}
+
+/// Feed reader used to construct a `MessagesQuery` handler without a durable
+/// feed. The handler selects its unavailable-feed branch before reading, so no
+/// operation reaches this type.
+#[derive(Clone, Default)]
+pub struct NoReplicationFeed;
+
+impl ReplicationFeedReader for NoReplicationFeed {
+    async fn log_read(
+        &self,
+        _tenant: &str,
+        _options: EventLogReadOptions,
+    ) -> Result<EventLogReadResult, crate::errors::EventLogError> {
+        unreachable!("reader-less MessagesQuery handler never reads the feed")
+    }
+
+    async fn log_bounds(
+        &self,
+        _tenant: &str,
+    ) -> Result<Option<ReplicationBounds>, crate::errors::EventLogError> {
+        unreachable!("reader-less MessagesQuery handler never reads bounds")
+    }
+
+    async fn fingerprint(
+        &self,
+        _tenant: &str,
+        _scopes: &[String],
+    ) -> Result<Fingerprint, crate::errors::EventLogError> {
+        unreachable!("reader-less MessagesQuery handler never reads fingerprints")
+    }
+
+    async fn epoch(&self) -> Result<String, crate::errors::EventLogError> {
+        unreachable!("reader-less MessagesQuery handler never reads the epoch")
+    }
+}
+
+/// Run a `MessagesQuery` request through the production handler with no
+/// replication feed reader wired.
+pub async fn messages_query_without_reader<MS>(
+    tenant: &str,
+    message: &serde_json::Value,
+    message_store: MS,
+    resolver: Option<std::sync::Arc<dyn crate::auth::resolver::DidResolver>>,
+) -> Response<crate::replies::messages::Query>
+where
+    MS: MessageStore + Clone + Send + Sync + 'static,
+{
+    let handler = MessagesQueryHandler::new(message_store, None::<NoReplicationFeed>, resolver);
+    handler.run(tenant, message, None).await
 }

@@ -18,11 +18,14 @@ use dwn_rs_core::descriptors::{
 use dwn_rs_core::dwn::validation as message_validation;
 use dwn_rs_core::dwn::{current_handler_kinds, Dwn, MessageKind};
 use dwn_rs_core::interfaces::messages::modules as module_types;
+use dwn_rs_core::stores::replication_feed_reader::build_token;
 use dwn_rs_core::stores::state_index::MemoryStateIndex;
-use dwn_rs_core::stores::StateIndex;
-use dwn_rs_core::testing::register_reply_stub;
-use dwn_rs_core::{Reply, Response};
-use dwn_rs_stores::SqliteNativeDwn;
+use dwn_rs_core::stores::{MessageStore as _, ReplicationFeedReader as _, StateIndex};
+use dwn_rs_core::testing::{
+    messages_query_without_reader, register_reply_stub, signature_for_descriptor,
+};
+use dwn_rs_core::{Descriptor, MapValue, Message, Reply, Response};
+use dwn_rs_stores::{SqliteNativeDwn, SqliteStore};
 use futures_util::stream;
 use serde::Deserialize;
 use serde_json::Value;
@@ -51,6 +54,19 @@ const MESSAGES_QUERY_REPLIES_ASSERTION: &str = "messages-query.replies";
 const MESSAGE_PROCESS_ASSERTION: &str = "message.process";
 const PROTOCOL_AUTHORIZATION_CORPUS_ASSERTION: &str = "protocol.authorization-corpus";
 const DESCRIPTOR_ROUNDTRIP_ASSERTION: &str = "descriptor.roundtrip";
+
+const EXPECTED_DEFERRED_MESSAGES_QUERY_CASES: &[&str] = &[
+    "messages-query-same-cid-transition-keeps-position",
+    "messages-query-scoped-metadata-feed",
+    "messages-query-feed-unavailable",
+];
+const EXPECTED_EXECUTED_MESSAGES_QUERY_CASES: &[(&str, &str)] = &[
+    ("messages-query-empty-feed", "query"),
+    ("messages-query-full-entry-detaches-inline-data", "query"),
+    ("messages-query-cids-only-pagination", "query"),
+    ("messages-query-filtered-high-water-without-entry", "query"),
+    ("messages-query-progress-gap", "query"),
+];
 
 mod conformance_helpers;
 use conformance_helpers::read_fixture;
@@ -84,6 +100,8 @@ struct FixtureSet {
     keys: Option<BTreeMap<String, FixtureJwsKey>>,
     definitions: Option<BTreeMap<String, Value>>,
     seed_sets: Option<BTreeMap<String, Vec<MessagesSyncSeedEntry>>>,
+    query_seed_sets: Option<BTreeMap<String, Vec<QuerySeedEntry>>>,
+    permission_grants: Option<BTreeMap<String, PermissionGrantFixture>>,
     cases: Vec<FixtureCase>,
 }
 
@@ -225,6 +243,96 @@ struct MessagesSyncFixture {
     seed_set: String,
     request: Value,
     reply: Value,
+}
+
+/// One retained feed row declared by a MessagesQuery fixture. `message` is the
+/// complete signed message; `position` is the declared feed position.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QuerySeedEntry {
+    id: String,
+    position: String,
+    message_cid: String,
+    indexes: BTreeMap<String, Value>,
+    is_latest_base_state: bool,
+    message: Value,
+    #[serde(default)]
+    data: Option<FixtureData>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MessagesQueryFixture {
+    tenant: String,
+    #[serde(default)]
+    author: Option<String>,
+    #[serde(default)]
+    seed_set: Option<String>,
+    #[serde(default)]
+    lane: Option<String>,
+    #[serde(default)]
+    store_capabilities: Option<Vec<Value>>,
+    #[serde(default)]
+    request: Option<Value>,
+    reply: Value,
+    #[serde(default)]
+    resume: Option<Value>,
+    #[serde(default)]
+    transition: Option<Value>,
+    #[serde(default)]
+    grant: Option<String>,
+    #[serde(default)]
+    controls: Option<Vec<QueryGrantControlFixture>>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PermissionGrantFixture {
+    message: Value,
+    data: FixtureData,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct QueryGrantControlFixture {
+    id: String,
+    #[serde(default)]
+    grant: Option<String>,
+    permission_grant_ids: Vec<String>,
+    expected_status_code: u64,
+    #[serde(default)]
+    message_cid: Option<String>,
+    #[serde(default)]
+    encoded_data: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueryLane {
+    Query,
+    StoreTransition,
+    Grant,
+    ReaderLess,
+}
+
+impl QueryLane {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Query => "query",
+            Self::StoreTransition => "storeTransition",
+            Self::Grant => "grant",
+            Self::ReaderLess => "readerLess",
+        }
+    }
+
+    fn parse(case_id: &str, lane: Option<&str>) -> Self {
+        match lane.unwrap_or("query") {
+            "query" => Self::Query,
+            "storeTransition" => Self::StoreTransition,
+            "grant" => Self::Grant,
+            "readerLess" => Self::ReaderLess,
+            other => panic!("{case_id} declares unknown MessagesQuery lane {other}"),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -661,43 +769,61 @@ async fn fixture_messages_sync_replies_match_typescript() {
     }
 }
 
+// Covers: DWN-SYNC-004
 #[tokio::test]
 async fn fixture_messages_query_replies_match_typescript() {
+    let mut executed = BTreeMap::new();
+    let mut deferred = BTreeSet::new();
+
     for suite in load_fixture_suites() {
         if !suite.has_assertion(MESSAGES_QUERY_REPLIES_ASSERTION) {
             continue;
         }
 
         for case in &suite.fixture_set.cases {
-            assert_messages_query_fixture_shape(case);
-
             if case.rust_status != RustStatus::Supported {
+                deferred.insert(case.id.clone());
                 continue;
             }
 
             let query = messages_query_fixture(case);
-            let seed_set = query
-                .get("seedSet")
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            assert!(
-                seed_set.is_empty(),
-                "{} requires durable-feed fixture seeding before it can be executable",
-                case.id
-            );
+            let lane = assert_messages_query_fixture_shape(case, &query);
 
-            let node = SqliteNativeDwn::open_in_memory(conformance_process_resolver())
-                .await
-                .unwrap_or_else(|err| panic!("{} failed to open SqliteNativeDwn: {err}", case.id));
-            let request = messages_query_request(case, query);
-            let actual = node
-                .dwn()
-                .process_message(messages_query_tenant(case, query), request)
-                .await;
-            let actual = serde_json::to_value(actual).expect("DwnReply must serialize");
-            assert_json_subset(messages_query_reply(case, query), &actual, &case.id);
+            match lane {
+                QueryLane::Query => {
+                    assert_messages_query_case(&suite.fixture_set, case, &query).await
+                }
+                QueryLane::StoreTransition => {
+                    assert_messages_query_transition_case(&suite.fixture_set, case, &query).await
+                }
+                QueryLane::Grant => {
+                    assert_messages_query_grant_case(&suite.fixture_set, case, &query).await
+                }
+                QueryLane::ReaderLess => {
+                    assert_messages_query_reader_less_case(&suite.fixture_set, case, &query).await
+                }
+            }
+
+            executed.insert(case.id.clone(), lane.as_str().to_string());
         }
     }
+
+    // Every unsupported case remains listed explicitly; a promoted case that
+    // silently stops executing fails here instead of passing on an empty feed.
+    assert_eq!(
+        deferred,
+        EXPECTED_DEFERRED_MESSAGES_QUERY_CASES
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<BTreeSet<_>>(),
+        "MessagesQuery known_gap cases changed without a repair"
+    );
+
+    let expected = EXPECTED_EXECUTED_MESSAGES_QUERY_CASES
+        .iter()
+        .map(|(id, lane)| (id.to_string(), lane.to_string()))
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(executed, expected, "MessagesQuery scenario lanes");
 }
 
 #[tokio::test]
@@ -1031,91 +1157,1422 @@ fn message_process_fixture(case: &FixtureCase) -> &MessageProcessFixture {
         .unwrap_or_else(|| panic!("{} must include process fixture", case.id))
 }
 
-fn assert_messages_query_fixture_shape(case: &FixtureCase) {
-    let query = messages_query_fixture(case);
+fn messages_query_fixture(case: &FixtureCase) -> MessagesQueryFixture {
+    let value = case
+        .query
+        .clone()
+        .unwrap_or_else(|| panic!("{} must include a MessagesQuery fixture", case.id));
+    serde_json::from_value(value).unwrap_or_else(|err| {
+        panic!(
+            "{} MessagesQuery fixture must deserialize: {}",
+            case.id, err
+        )
+    })
+}
+
+fn assert_messages_query_fixture_shape(
+    case: &FixtureCase,
+    query: &MessagesQueryFixture,
+) -> QueryLane {
+    let lane = QueryLane::parse(&case.id, query.lane.as_deref());
+
     assert!(
-        query.get("tenant").and_then(Value::as_str).is_some(),
-        "{} MessagesQuery fixture must include a tenant",
+        !query.tenant.is_empty(),
+        "{} MessagesQuery fixture tenant must not be empty",
         case.id
     );
-
-    if query.get("transition").and_then(Value::as_object).is_some() {
-        assert!(
-            query.get("reply").and_then(Value::as_object).is_some(),
-            "{} MessagesQuery transition fixture must include an object reply",
-            case.id
-        );
-        return;
-    }
-
     assert!(
-        query.get("request").and_then(Value::as_object).is_some(),
-        "{} MessagesQuery fixture must include an object request",
+        query
+            .author
+            .as_deref()
+            .is_some_and(|author| !author.is_empty()),
+        "{} MessagesQuery fixture must declare its author",
         case.id
     );
     assert!(
-        query.get("reply").and_then(Value::as_object).is_some(),
+        query.reply.is_object(),
         "{} MessagesQuery fixture must include an object reply",
         case.id
     );
-    assert!(
-        messages_query_reply(case, query)
-            .get("status")
-            .and_then(Value::as_object)
-            .and_then(|status| status.get("code"))
-            .and_then(Value::as_i64)
-            .is_some(),
-        "{} MessagesQuery reply must include a numeric status.code",
-        case.id
-    );
-}
 
-fn messages_query_fixture(case: &FixtureCase) -> &Value {
-    case.query
-        .as_ref()
-        .unwrap_or_else(|| panic!("{} must include a MessagesQuery fixture", case.id))
-}
-
-fn messages_query_tenant<'a>(case: &FixtureCase, query: &'a Value) -> &'a str {
-    query
-        .get("tenant")
-        .and_then(Value::as_str)
-        .unwrap_or_else(|| panic!("{} MessagesQuery fixture tenant must be a string", case.id))
-}
-
-fn messages_query_reply<'a>(case: &FixtureCase, query: &'a Value) -> &'a Value {
-    query
-        .get("reply")
-        .unwrap_or_else(|| panic!("{} MessagesQuery fixture must include reply", case.id))
-}
-
-fn messages_query_request(case: &FixtureCase, query: &Value) -> Value {
-    let request = query
-        .get("request")
-        .and_then(Value::as_object)
-        .unwrap_or_else(|| {
-            panic!(
-                "{} MessagesQuery fixture request must be an object",
+    match lane {
+        QueryLane::Query => {
+            assert!(
+                query.request.as_ref().and_then(Value::as_object).is_some(),
+                "{} MessagesQuery fixture must include an object request",
                 case.id
-            )
-        });
+            );
+            assert!(
+                query.transition.is_none(),
+                "{} query lane must not declare transition observations",
+                case.id
+            );
+        }
+        QueryLane::StoreTransition => {
+            assert!(
+                query
+                    .transition
+                    .as_ref()
+                    .and_then(Value::as_object)
+                    .is_some(),
+                "{} store-transition lane must declare transition observations",
+                case.id
+            );
+            assert!(
+                query.request.is_none(),
+                "{} store-transition observations are not a query request",
+                case.id
+            );
+        }
+        QueryLane::Grant => {
+            assert!(
+                query.request.as_ref().and_then(Value::as_object).is_some(),
+                "{} grant lane must include an object request",
+                case.id
+            );
+            assert!(
+                query
+                    .grant
+                    .as_deref()
+                    .is_some_and(|grant| !grant.is_empty()),
+                "{} grant lane must reference a declared permission grant",
+                case.id
+            );
+            assert!(
+                query
+                    .controls
+                    .as_ref()
+                    .is_some_and(|controls| !controls.is_empty()),
+                "{} grant lane must declare its controls",
+                case.id
+            );
+        }
+        QueryLane::ReaderLess => {
+            assert!(
+                query.request.as_ref().and_then(Value::as_object).is_some(),
+                "{} reader-less lane must include an object request",
+                case.id
+            );
+            assert_eq!(
+                query.store_capabilities.as_deref(),
+                Some(&[][..]),
+                "{} reader-less lane declares an empty store capability set",
+                case.id
+            );
+        }
+    }
+
+    lane
+}
+
+fn messages_query_author(query: &MessagesQueryFixture) -> &str {
+    query.author.as_deref().unwrap_or(&query.tenant)
+}
+
+fn query_seed_rows<'a>(
+    fixture_set: &'a FixtureSet,
+    case_id: &str,
+    seed_set: &str,
+) -> &'a [QuerySeedEntry] {
+    fixture_set
+        .query_seed_sets
+        .as_ref()
+        .and_then(|seed_sets| seed_sets.get(seed_set))
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| {
+            panic!("{case_id} must reference an existing MessagesQuery seed set {seed_set}")
+        })
+}
+
+fn query_signer(fixture_set: &FixtureSet, case_id: &str, did: &str) -> PrivateJwkSigner {
+    let keys = fixture_set
+        .keys
+        .as_ref()
+        .unwrap_or_else(|| panic!("{case_id} MessagesQuery fixture must declare keys"));
+    let key_id = format!("{did}#");
+    let key = keys
+        .values()
+        .find(|key| key.kid.starts_with(&key_id))
+        .unwrap_or_else(|| panic!("{case_id} MessagesQuery fixture has no key for {did}"));
+    let private_jwk = key
+        .private_jwk
+        .clone()
+        .unwrap_or_else(|| panic!("{case_id} signer {} must include a privateJwk", key.kid));
+
+    PrivateJwkSigner::new(key.kid.clone(), key.algorithm, private_jwk)
+}
+
+fn query_resolver(fixture_set: &FixtureSet, case_id: &str) -> StaticPublicKeyResolver {
+    let keys = fixture_set
+        .keys
+        .as_ref()
+        .unwrap_or_else(|| panic!("{case_id} MessagesQuery fixture must declare keys"));
+    StaticPublicKeyResolver::new(
+        keys.values()
+            .map(|key| (key.kid.clone(), key.public_jwk.clone()))
+            .collect(),
+    )
+}
+
+async fn open_query_node(fixture_set: &FixtureSet, case_id: &str) -> SqliteNativeDwn {
+    SqliteNativeDwn::open_in_memory(query_resolver(fixture_set, case_id))
+        .await
+        .unwrap_or_else(|err| panic!("{case_id} failed to open SqliteNativeDwn: {err}"))
+}
+
+async fn seed_query_node(
+    node: &SqliteNativeDwn,
+    fixture_set: &FixtureSet,
+    case_id: &str,
+    query: &MessagesQueryFixture,
+) {
+    let Some(seed_set) = query.seed_set.as_deref() else {
+        return;
+    };
+
+    for row in query_seed_rows(fixture_set, case_id, seed_set) {
+        let message: Message<Descriptor> = serde_json::from_value(row.message.clone())
+            .unwrap_or_else(|err| {
+                panic!(
+                    "{case_id} seed {} message must deserialize: {}",
+                    row.id, err
+                )
+            });
+        assert_eq!(
+            message.cid().expect("seed message CID").to_string(),
+            row.message_cid,
+            "{case_id} seed {} declared messageCid",
+            row.id
+        );
+
+        let reply = match row.data.as_ref() {
+            Some(data) => {
+                node.process_message_with_data(
+                    &query.tenant,
+                    row.message.clone(),
+                    Some(Bytes::from(fixture_data_bytes(data, case_id))),
+                )
+                .await
+            }
+            None => {
+                node.dwn()
+                    .process_message(&query.tenant, row.message.clone())
+                    .await
+            }
+        };
+        assert_eq!(
+            reply.status.code, 202,
+            "{case_id} seed {} admission: {}",
+            row.id, reply.status.detail
+        );
+
+        if let Some(data) = row.data.as_ref() {
+            let inline = URL_SAFE_NO_PAD.encode(fixture_data_bytes(data, case_id));
+            let stored = node
+                .store()
+                .get(&query.tenant, &row.message_cid)
+                .await
+                .unwrap_or_else(|err| panic!("{case_id} seed {} lookup: {err}", row.id))
+                .unwrap_or_else(|| panic!("{case_id} seed {} is missing", row.id));
+            let stored = serde_json::to_value(stored).expect("seed message must serialize");
+            assert_eq!(
+                stored.get("encodedData").and_then(Value::as_str),
+                Some(inline.as_str()),
+                "{case_id} seed {} must carry its declared inline data",
+                row.id
+            );
+        }
+    }
+
+    let page = node
+        .store()
+        .log_read(&query.tenant, Default::default())
+        .await
+        .unwrap_or_else(|err| panic!("{case_id} seeded feed read: {err}"));
+    for row in query_seed_rows(fixture_set, case_id, seed_set) {
+        let event = page
+            .events
+            .iter()
+            .find(|event| event.message_cid.as_deref() == Some(row.message_cid.as_str()))
+            .unwrap_or_else(|| panic!("{case_id} seed {} is missing from the feed", row.id));
+        assert_eq!(
+            event.seq, row.position,
+            "{case_id} seed {} declared feed position",
+            row.id
+        );
+    }
+}
+
+async fn messages_query_request(
+    case_id: &str,
+    query: &MessagesQueryFixture,
+    signer: PrivateJwkSigner,
+    cursor_override: Option<Value>,
+    grant_ids_override: Option<&[String]>,
+) -> Value {
+    let request = query
+        .request
+        .as_ref()
+        .and_then(Value::as_object)
+        .unwrap_or_else(|| panic!("{case_id} MessagesQuery request must be an object"));
+
     let mut descriptor = serde_json::Map::from_iter([
         (
             "interface".to_string(),
             Value::String("Messages".to_string()),
         ),
         ("method".to_string(), Value::String("Query".to_string())),
-        (
-            "messageTimestamp".to_string(),
-            Value::String("2025-02-02T00:00:00.000000Z".to_string()),
-        ),
     ]);
     descriptor.extend(request.clone());
 
+    assert!(
+        descriptor
+            .get("messageTimestamp")
+            .and_then(Value::as_str)
+            .is_some(),
+        "{case_id} MessagesQuery fixture must declare messageTimestamp"
+    );
+
+    if let Some(cursor) = cursor_override {
+        descriptor.insert("cursor".to_string(), cursor);
+    }
+    if let Some(grant_ids) = grant_ids_override {
+        descriptor.insert(
+            "permissionGrantIds".to_string(),
+            serde_json::to_value(grant_ids).expect("grant IDs must serialize"),
+        );
+    }
+
+    let descriptor: MessagesQueryDescriptor = serde_json::from_value(Value::Object(descriptor))
+        .unwrap_or_else(|err| panic!("{case_id} MessagesQuery descriptor must deserialize: {err}"));
+    let permission_grant_ids = descriptor.permission_grant_ids.clone();
+    let descriptor = serde_json::to_value(&descriptor).expect("descriptor must serialize");
+    let mut payload = serde_json::Map::new();
+    if let Some(grant_ids) = permission_grant_ids {
+        payload.insert(
+            "permissionGrantIds".to_string(),
+            serde_json::to_value(grant_ids).expect("grant IDs must serialize"),
+        );
+    }
+    let signature = signature_for_descriptor(&descriptor, Value::Object(payload), signer).await;
+
     serde_json::json!({
-        "authorization": {},
         "descriptor": descriptor,
+        "authorization": { "signature": signature },
     })
+}
+
+fn normalized_messages_query_cursor(
+    case_id: &str,
+    query: &MessagesQueryFixture,
+    epoch: &str,
+) -> Option<Value> {
+    let cursor = query.request.as_ref()?.get("cursor")?;
+    let cursor = cursor
+        .as_object()
+        .unwrap_or_else(|| panic!("{case_id} MessagesQuery cursor must be an object"));
+
+    if cursor.get("streamId").is_some() && cursor.get("epoch").is_some() {
+        return Some(Value::Object(cursor.clone()));
+    }
+
+    let position = cursor
+        .get("position")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("{case_id} cursor fragment must declare a position"));
+    let message_cid = cursor.get("messageCid").and_then(Value::as_str);
+    let position = position
+        .parse::<u64>()
+        .unwrap_or_else(|err| panic!("{case_id} cursor fragment position must be decimal: {err}"));
+    let token = build_token(&query.tenant, epoch, position, message_cid);
+
+    Some(serde_json::to_value(token).expect("progress token must serialize"))
+}
+
+// Covers: DWN-SYNC-004
+// Covers: DWN-REC-005
+async fn assert_messages_query_case(
+    fixture_set: &FixtureSet,
+    case: &FixtureCase,
+    query: &MessagesQueryFixture,
+) {
+    let node = open_query_node(fixture_set, &case.id).await;
+    seed_query_node(&node, fixture_set, &case.id, query).await;
+
+    let epoch = node
+        .store()
+        .epoch()
+        .await
+        .unwrap_or_else(|err| panic!("{} tenant epoch: {}", case.id, err));
+    let cursor = normalized_messages_query_cursor(&case.id, query, &epoch);
+    let signer = query_signer(fixture_set, &case.id, messages_query_author(query));
+    let request = messages_query_request(&case.id, query, signer, cursor, None).await;
+    let actual = node.dwn().process_message(&query.tenant, request).await;
+    let actual = serde_json::to_value(actual).expect("query reply must serialize");
+    assert_messages_query_reply(&query.reply, &actual, &case.id, query);
+
+    if actual
+        .get("status")
+        .and_then(|status| status.get("code"))
+        .and_then(Value::as_u64)
+        == Some(410)
+    {
+        let error = actual
+            .get("error")
+            .and_then(Value::as_object)
+            .unwrap_or_else(|| panic!("{} progress gap must carry an error object", case.id));
+        for key in ["requested", "oldestAvailable", "latestAvailable"] {
+            assert!(
+                error.get(key).is_some_and(Value::is_object),
+                "{} progress gap must preserve {key}",
+                case.id
+            );
+        }
+    }
+
+    if let Some(resume) = query.resume.as_ref().and_then(Value::as_object) {
+        let actual_cursor = actual
+            .get("cursor")
+            .cloned()
+            .unwrap_or_else(|| panic!("{} first page must return a cursor", case.id));
+        let declared_position = resume
+            .get("cursor")
+            .and_then(|cursor| cursor.get("position"))
+            .cloned()
+            .unwrap_or_else(|| panic!("{} resume must declare a cursor position", case.id));
+        assert_eq!(
+            actual_cursor.get("position"),
+            Some(&declared_position),
+            "{} resume uses the captured page cursor",
+            case.id
+        );
+
+        let signer = query_signer(fixture_set, &case.id, messages_query_author(query));
+        let request =
+            messages_query_request(&case.id, query, signer, Some(actual_cursor), None).await;
+        let second = node.dwn().process_message(&query.tenant, request).await;
+        let second = serde_json::to_value(second).expect("resume reply must serialize");
+        let expected = resume
+            .get("reply")
+            .unwrap_or_else(|| panic!("{} resume must declare a reply", case.id));
+        assert_messages_query_reply(expected, &second, &case.id, query);
+    }
+
+    // Detachment exposes inline data beside a clone of the retained message,
+    // so the stored representation must still carry it after the query. A
+    // delete admission retains its initial write without inline data, so only
+    // seed sets without a delete make this observable.
+    if let Some(seed_set) = query.seed_set.as_deref() {
+        let seed = query_seed_rows(fixture_set, &case.id, seed_set);
+        let has_delete = seed
+            .iter()
+            .any(|row| row.indexes.get("method").and_then(Value::as_str) == Some("Delete"));
+        if !has_delete {
+            for row in seed {
+                let Some(data) = row.data.as_ref() else {
+                    continue;
+                };
+                let inline = URL_SAFE_NO_PAD.encode(fixture_data_bytes(data, &case.id));
+                let stored = node
+                    .store()
+                    .get(&query.tenant, &row.message_cid)
+                    .await
+                    .unwrap_or_else(|err| panic!("{} retained message lookup: {}", case.id, err))
+                    .unwrap_or_else(|| {
+                        panic!("{} retained message {} is missing", case.id, row.id)
+                    });
+                let stored = serde_json::to_value(stored).expect("retained message must serialize");
+                assert_eq!(
+                    stored.get("encodedData").and_then(Value::as_str),
+                    Some(inline.as_str()),
+                    "{} query must not mutate retained message {}",
+                    case.id,
+                    row.id
+                );
+            }
+        }
+    }
+}
+
+// Covers: DWN-AUTH-003
+async fn assert_messages_query_grant_case(
+    fixture_set: &FixtureSet,
+    case: &FixtureCase,
+    query: &MessagesQueryFixture,
+) {
+    let node = open_query_node(fixture_set, &case.id).await;
+    seed_query_node(&node, fixture_set, &case.id, query).await;
+
+    let grant_id = query
+        .grant
+        .as_deref()
+        .unwrap_or_else(|| panic!("{} must reference a permission grant", case.id));
+    let declared_grant_id = permission_grant_record_id(fixture_set, &case.id, grant_id);
+    let requested = query
+        .request
+        .as_ref()
+        .and_then(|request| request.get("permissionGrantIds"))
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("{} grant request must declare permissionGrantIds", case.id));
+    assert_eq!(
+        requested.first().and_then(Value::as_str),
+        Some(declared_grant_id.as_str()),
+        "{} primary grant request must invoke the declared grant",
+        case.id
+    );
+
+    admit_permission_grant(&node, fixture_set, &case.id, &query.tenant, grant_id).await;
+
+    let signer = query_signer(fixture_set, &case.id, messages_query_author(query));
+    let request = messages_query_request(&case.id, query, signer, None, None).await;
+    let actual = node.dwn().process_message(&query.tenant, request).await;
+    let actual = serde_json::to_value(actual).expect("grant query reply must serialize");
+    assert_messages_query_reply(&query.reply, &actual, &case.id, query);
+
+    for control in query
+        .controls
+        .as_ref()
+        .unwrap_or_else(|| panic!("{} must declare grant controls", case.id))
+    {
+        if let Some(grant) = control.grant.as_deref() {
+            admit_permission_grant(&node, fixture_set, &case.id, &query.tenant, grant).await;
+        }
+
+        let signer = query_signer(fixture_set, &case.id, messages_query_author(query));
+        let request = messages_query_request(
+            &case.id,
+            query,
+            signer,
+            None,
+            Some(&control.permission_grant_ids),
+        )
+        .await;
+        let actual = node.dwn().process_message(&query.tenant, request).await;
+        let actual = serde_json::to_value(actual).expect("grant control reply must serialize");
+
+        assert_eq!(
+            actual
+                .get("status")
+                .and_then(|status| status.get("code"))
+                .and_then(Value::as_u64),
+            Some(control.expected_status_code),
+            "{} control {} status",
+            case.id,
+            control.id
+        );
+
+        if control.expected_status_code == 200 {
+            let target = control.message_cid.as_deref().unwrap_or_else(|| {
+                panic!(
+                    "{} control {} must declare a messageCid",
+                    case.id, control.id
+                )
+            });
+            let entry = actual
+                .get("entries")
+                .and_then(Value::as_array)
+                .and_then(|entries| {
+                    entries.iter().find(|entry| {
+                        entry.get("messageCid").and_then(Value::as_str) == Some(target)
+                    })
+                })
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{} control {} must return the target entry",
+                        case.id, control.id
+                    )
+                });
+            assert_eq!(
+                entry.get("encodedData").and_then(Value::as_str),
+                control.encoded_data.as_deref(),
+                "{} control {} encoded data",
+                case.id,
+                control.id
+            );
+            let message = entry
+                .get("message")
+                .and_then(Value::as_object)
+                .unwrap_or_else(|| {
+                    panic!("{} control {} must return a message", case.id, control.id)
+                });
+            assert!(
+                !message.contains_key("encodedData"),
+                "{} control {} message must not retain inline data",
+                case.id,
+                control.id
+            );
+        } else {
+            assert!(
+                actual.get("entries").is_none(),
+                "{} control {} must not return feed entries",
+                case.id,
+                control.id
+            );
+        }
+    }
+}
+
+fn permission_grant_fixture<'a>(
+    fixture_set: &'a FixtureSet,
+    case_id: &str,
+    grant_id: &str,
+) -> &'a PermissionGrantFixture {
+    fixture_set
+        .permission_grants
+        .as_ref()
+        .and_then(|grants| grants.get(grant_id))
+        .unwrap_or_else(|| panic!("{case_id} references undeclared permission grant {grant_id}"))
+}
+
+fn permission_grant_record_id(fixture_set: &FixtureSet, case_id: &str, grant_id: &str) -> String {
+    permission_grant_fixture(fixture_set, case_id, grant_id)
+        .message
+        .get("recordId")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("{case_id} permission grant {grant_id} must declare a recordId"))
+        .to_string()
+}
+
+async fn admit_permission_grant(
+    node: &SqliteNativeDwn,
+    fixture_set: &FixtureSet,
+    case_id: &str,
+    tenant: &str,
+    grant_id: &str,
+) {
+    let grant = permission_grant_fixture(fixture_set, case_id, grant_id);
+    let data = fixture_data_bytes(&grant.data, case_id);
+    let message: Message<Descriptor> = serde_json::from_value(grant.message.clone())
+        .unwrap_or_else(|err| {
+            panic!("{case_id} permission grant {grant_id} must deserialize: {err}")
+        });
+    message
+        .cid()
+        .unwrap_or_else(|err| panic!("{case_id} permission grant {grant_id} CID: {err}"));
+
+    let reply = node
+        .process_message_with_data(tenant, grant.message.clone(), Some(Bytes::from(data)))
+        .await;
+    assert_eq!(
+        reply.status.code, 202,
+        "{case_id} permission grant {grant_id} admission: {}",
+        reply.status.detail
+    );
+}
+
+// Covers: DWN-REC-007
+async fn assert_messages_query_transition_case(
+    fixture_set: &FixtureSet,
+    case: &FixtureCase,
+    query: &MessagesQueryFixture,
+) {
+    let transition = query
+        .transition
+        .as_ref()
+        .and_then(Value::as_object)
+        .unwrap_or_else(|| panic!("{} must declare transition observations", case.id));
+    let target_cid = transition
+        .get("messageCid")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| panic!("{} transition must declare a messageCid", case.id));
+    let from = transition
+        .get("from")
+        .and_then(Value::as_object)
+        .unwrap_or_else(|| panic!("{} transition must declare from", case.id));
+    let to = transition
+        .get("to")
+        .and_then(Value::as_object)
+        .unwrap_or_else(|| panic!("{} transition must declare to", case.id));
+    let expected = query.reply.as_object().expect("transition reply object");
+
+    let seed_set = query
+        .seed_set
+        .as_deref()
+        .unwrap_or_else(|| panic!("{} transition must declare a seed set", case.id));
+    let seed = query_seed_rows(fixture_set, &case.id, seed_set);
+
+    let mut store = SqliteStore::in_memory(None);
+    store
+        .open()
+        .await
+        .unwrap_or_else(|err| panic!("{} store open: {}", case.id, err));
+
+    for row in seed {
+        let message: Message<Descriptor> = serde_json::from_value(row.message.clone())
+            .unwrap_or_else(|err| {
+                panic!(
+                    "{} seed {} message must deserialize: {}",
+                    case.id, row.id, err
+                )
+            });
+        assert_eq!(
+            message.cid().expect("seed CID").to_string(),
+            row.message_cid,
+            "{} seed {} declared messageCid",
+            case.id,
+            row.id
+        );
+
+        let mut value = row.message.clone();
+        if row.message_cid == target_cid {
+            let completed_inline = to
+                .get("encodedData")
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("{} transition to.encodedData", case.id));
+            if let Some(data) = row.data.as_ref() {
+                assert_eq!(
+                    URL_SAFE_NO_PAD.encode(fixture_data_bytes(data, &case.id)),
+                    completed_inline,
+                    "{} transition declares the seed's inline representation",
+                    case.id
+                );
+            }
+            value
+                .as_object_mut()
+                .expect("seed message object")
+                .remove("encodedData");
+            assert!(
+                from.get("encodedData").is_some_and(Value::is_null),
+                "{} transition must declare a metadata-only starting representation",
+                case.id
+            );
+        }
+        let message: Message<Descriptor> = serde_json::from_value(value)
+            .unwrap_or_else(|err| panic!("{} seed {} representation: {}", case.id, row.id, err));
+        assert_eq!(
+            message.cid().expect("representation CID").to_string(),
+            row.message_cid,
+            "{} seed {} representation preserves its CID",
+            case.id,
+            row.id
+        );
+
+        let indexes = seed_indexes(row);
+        store
+            .put(&query.tenant, message, indexes)
+            .await
+            .unwrap_or_else(|err| panic!("{} seed {} put: {}", case.id, row.id, err));
+    }
+
+    let before = store
+        .log_read(&query.tenant, Default::default())
+        .await
+        .unwrap_or_else(|err| panic!("{} transition feed read: {}", case.id, err));
+    let target = before
+        .events
+        .iter()
+        .filter(|event| event.message_cid.as_deref() == Some(target_cid))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        target.len(),
+        1,
+        "{} transition target must occur exactly once",
+        case.id
+    );
+    assert_eq!(
+        Some(target[0].seq.as_str()),
+        from.get("position").and_then(Value::as_str),
+        "{} transition records the original position",
+        case.id
+    );
+    assert!(target[0].encoded_data.is_none());
+
+    let target_row = seed
+        .iter()
+        .find(|row| row.message_cid == target_cid)
+        .expect("transition target seed");
+    let mut completed_value = target_row.message.clone();
+    completed_value["encodedData"] = to
+        .get("encodedData")
+        .cloned()
+        .expect("transition completed encoded data");
+    let completed: Message<Descriptor> =
+        serde_json::from_value(completed_value).expect("completed representation");
+    store
+        .put(&query.tenant, completed, seed_indexes(target_row))
+        .await
+        .unwrap_or_else(|err| panic!("{} data completion put: {}", case.id, err));
+
+    let after = store
+        .log_read(&query.tenant, Default::default())
+        .await
+        .unwrap_or_else(|err| panic!("{} transition feed re-read: {}", case.id, err));
+    assert_eq!(
+        after.events.len() as u64,
+        expected
+            .get("entryCount")
+            .and_then(Value::as_u64)
+            .expect("transition entryCount"),
+        "{} transition keeps membership count",
+        case.id
+    );
+    let occurrences = after
+        .events
+        .iter()
+        .filter(|event| event.message_cid.as_deref() == Some(target_cid))
+        .count() as u64;
+    assert_eq!(
+        occurrences,
+        expected
+            .get("messageCidOccurrences")
+            .and_then(Value::as_u64)
+            .expect("transition messageCidOccurrences"),
+        "{} transition keeps one membership for the target CID",
+        case.id
+    );
+    let target_after = after
+        .events
+        .iter()
+        .find(|event| event.message_cid.as_deref() == Some(target_cid))
+        .expect("completed target");
+    assert_eq!(
+        target_after.seq.as_str(),
+        to.get("position")
+            .and_then(Value::as_str)
+            .expect("transition completed position"),
+        "{} data completion preserves the position",
+        case.id
+    );
+    assert_eq!(
+        target_after.encoded_data.as_deref(),
+        to.get("encodedData").and_then(Value::as_str),
+        "{} data completion exposes the declared data",
+        case.id
+    );
+    assert_eq!(
+        before
+            .cursor
+            .as_ref()
+            .map(|cursor| cursor.position.as_str()),
+        after.cursor.as_ref().map(|cursor| cursor.position.as_str()),
+        "{} data completion does not allocate a second position",
+        case.id
+    );
+
+    let mut different_value = target_row.message.clone();
+    different_value["descriptor"]["messageTimestamp"] =
+        Value::String("2025-01-01T00:03:09.000000Z".to_string());
+    let different: Message<Descriptor> =
+        serde_json::from_value(different_value).expect("control message");
+    let different_cid = different.cid().expect("control CID").to_string();
+    assert_ne!(different_cid, target_cid);
+    store
+        .put(&query.tenant, different, seed_indexes(target_row))
+        .await
+        .unwrap_or_else(|err| panic!("{} distinct-CID control put: {}", case.id, err));
+    let control = store
+        .log_read(&query.tenant, Default::default())
+        .await
+        .unwrap_or_else(|err| panic!("{} control feed read: {}", case.id, err));
+    assert_eq!(
+        control.events.len() as u64,
+        expected
+            .get("entryCount")
+            .and_then(Value::as_u64)
+            .expect("transition entryCount")
+            + 1,
+        "{} a distinct CID allocates a new position",
+        case.id
+    );
+    assert_eq!(
+        control.events.last().map(|event| event.seq.as_str()),
+        Some("4"),
+        "{} distinct CID control position",
+        case.id
+    );
+}
+
+fn seed_indexes(row: &QuerySeedEntry) -> MapValue {
+    let mut indexes = row
+        .indexes
+        .iter()
+        .map(|(key, value)| {
+            (
+                key.clone(),
+                serde_json::from_value(value.clone()).expect("seed index value"),
+            )
+        })
+        .collect::<MapValue>();
+    indexes.insert(
+        "isLatestBaseState".to_string(),
+        dwn_rs_core::Value::Bool(row.is_latest_base_state),
+    );
+    indexes
+}
+
+#[tokio::test]
+async fn fixture_messages_query_reader_less_returns_501_without_error() {
+    for suite in load_fixture_suites() {
+        if !suite.has_assertion(MESSAGES_QUERY_REPLIES_ASSERTION) {
+            continue;
+        }
+        for case in &suite.fixture_set.cases {
+            if case.rust_status != RustStatus::Supported {
+                continue;
+            }
+            let query = messages_query_fixture(case);
+            if QueryLane::parse(&case.id, query.lane.as_deref()) != QueryLane::ReaderLess {
+                continue;
+            }
+
+            assert_messages_query_reader_less_case(&suite.fixture_set, case, &query).await;
+        }
+    }
+}
+
+// Covers: DWN-REC-001
+async fn assert_messages_query_reader_less_case(
+    fixture_set: &FixtureSet,
+    case: &FixtureCase,
+    query: &MessagesQueryFixture,
+) {
+    let mut store = SqliteStore::in_memory(None);
+    store
+        .open()
+        .await
+        .unwrap_or_else(|err| panic!("{} store open: {}", case.id, err));
+
+    let signer = query_signer(fixture_set, &case.id, messages_query_author(query));
+    let request = messages_query_request(&case.id, query, signer, None, None).await;
+    let actual = messages_query_without_reader(
+        &query.tenant,
+        &request,
+        store,
+        Some(std::sync::Arc::new(query_resolver(fixture_set, &case.id))),
+    )
+    .await;
+    let actual = serde_json::to_value(actual).expect("reader-less reply must serialize");
+    assert_messages_query_reply(&query.reply, &actual, &case.id, query);
+
+    assert_eq!(
+        actual
+            .get("status")
+            .and_then(|status| status.get("code"))
+            .and_then(Value::as_u64),
+        Some(501),
+        "{} reader-less status",
+        case.id
+    );
+    assert!(
+        actual.get("error").is_none(),
+        "{} reader-less reply must not carry a structured error",
+        case.id
+    );
+}
+
+fn control_query(cids_only: bool) -> MessagesQueryFixture {
+    MessagesQueryFixture {
+        tenant: "did:example:alice".to_string(),
+        author: Some("did:example:alice".to_string()),
+        seed_set: None,
+        lane: Some("query".to_string()),
+        store_capabilities: None,
+        request: Some(serde_json::json!({ "filters": [], "cidsOnly": cids_only })),
+        reply: serde_json::json!({}),
+        resume: None,
+        transition: None,
+        grant: None,
+        controls: None,
+    }
+}
+
+fn assert_projection_rejected(case_id: &str, expected: Value, actual: Value, cids_only: bool) {
+    let query = control_query(cids_only);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_messages_query_reply(&expected, &actual, case_id, &query);
+    }));
+    assert!(result.is_err(), "{case_id} mutation must be rejected");
+}
+
+// Covers: DWN-REC-005
+#[test]
+fn messages_query_projection_controls_reject_mutations() {
+    let query = control_query(false);
+    let expected = serde_json::json!({
+        "status": { "code": 200 },
+        "entries": [{ "messageCid": "cid-1", "encodedData": null, "messageHasEncodedData": false }]
+    });
+    let actual = serde_json::json!({
+        "status": { "code": 200 },
+        "entries": [{ "messageCid": "cid-1", "seq": "1", "message": {} }]
+    });
+    assert_messages_query_reply(&expected, &actual, "positive", &query);
+
+    assert_projection_rejected(
+        "wrong-cid",
+        expected.clone(),
+        serde_json::json!({
+            "status": { "code": 200 },
+            "entries": [{ "messageCid": "cid-2", "seq": "1", "message": {} }]
+        }),
+        false,
+    );
+    assert_projection_rejected(
+        "byte-array-cid",
+        expected.clone(),
+        serde_json::json!({
+            "status": { "code": 200 },
+            "entries": [{ "messageCid": [1, 2, 3], "seq": "1", "message": {} }]
+        }),
+        false,
+    );
+    assert_projection_rejected(
+        "wrong-order",
+        serde_json::json!({
+            "status": { "code": 200 },
+            "entries": [{ "messageCid": "cid-1" }, { "messageCid": "cid-2" }]
+        }),
+        serde_json::json!({
+            "status": { "code": 200 },
+            "entries": [{ "messageCid": "cid-2" }, { "messageCid": "cid-1" }]
+        }),
+        false,
+    );
+    assert_projection_rejected(
+        "wrong-count",
+        expected.clone(),
+        serde_json::json!({
+            "status": { "code": 200 },
+            "entries": [
+                { "messageCid": "cid-1", "seq": "1", "message": {} },
+                { "messageCid": "cid-1", "seq": "2", "message": {} }
+            ]
+        }),
+        false,
+    );
+    assert_projection_rejected(
+        "present-message-missing",
+        serde_json::json!({
+            "status": { "code": 200 },
+            "entries": [{ "messageCid": "cid-1", "message": "present" }]
+        }),
+        serde_json::json!({
+            "status": { "code": 200 },
+            "entries": [{ "messageCid": "cid-1" }]
+        }),
+        false,
+    );
+    assert_projection_rejected(
+        "inline-data-present",
+        serde_json::json!({
+            "status": { "code": 200 },
+            "entries": [{ "messageCid": "cid-1", "messageHasEncodedData": false }]
+        }),
+        serde_json::json!({
+            "status": { "code": 200 },
+            "entries": [{ "messageCid": "cid-1", "message": { "encodedData": "aGVsbG8" } }]
+        }),
+        false,
+    );
+    assert_projection_rejected(
+        "inline-data-absent",
+        serde_json::json!({
+            "status": { "code": 200 },
+            "entries": [{ "messageCid": "cid-1", "messageHasEncodedData": true }]
+        }),
+        serde_json::json!({
+            "status": { "code": 200 },
+            "entries": [{ "messageCid": "cid-1", "message": {} }]
+        }),
+        false,
+    );
+    assert_projection_rejected(
+        "unknown-reply-directive",
+        serde_json::json!({ "replyOnly": true }),
+        serde_json::json!({ "status": { "code": 200 }, "replyOnly": true }),
+        false,
+    );
+    assert_projection_rejected(
+        "unknown-entry-directive",
+        serde_json::json!({
+            "status": { "code": 200 },
+            "entries": [{ "messageCid": "cid-1", "bogus": true }]
+        }),
+        serde_json::json!({
+            "status": { "code": 200 },
+            "entries": [{ "messageCid": "cid-1" }]
+        }),
+        false,
+    );
+    assert_projection_rejected(
+        "unknown-omission-directive",
+        serde_json::json!({
+            "status": { "code": 200 },
+            "entries": [{ "messageCid": "cid-1" }],
+            "entryFieldsOmitted": ["bogus"]
+        }),
+        serde_json::json!({
+            "status": { "code": 200 },
+            "entries": [{ "messageCid": "cid-1" }]
+        }),
+        false,
+    );
+
+    let cids_only_expected = serde_json::json!({
+        "status": { "code": 200 },
+        "entries": [{ "messageCid": "cid-1" }],
+        "entryFieldsOmitted": ["message", "encodedData"]
+    });
+    assert_projection_rejected(
+        "cids-only-missing-initial-write-control",
+        cids_only_expected.clone(),
+        serde_json::json!({
+            "status": { "code": 200 },
+            "entries": [{ "messageCid": "cid-1" }]
+        }),
+        true,
+    );
+    assert_projection_rejected(
+        "cids-only-initial-write-present",
+        serde_json::json!({
+            "status": { "code": 200 },
+            "entries": [{ "messageCid": "cid-1" }],
+            "entryFieldsOmitted": ["message", "encodedData", "initialWrite"]
+        }),
+        serde_json::json!({
+            "status": { "code": 200 },
+            "entries": [{ "messageCid": "cid-1", "initialWrite": null }]
+        }),
+        true,
+    );
+    assert_projection_rejected(
+        "omission-rejects-null",
+        serde_json::json!({
+            "status": { "code": 200 },
+            "entries": [{ "messageCid": "cid-1" }],
+            "entryFieldsOmitted": ["message"]
+        }),
+        serde_json::json!({
+            "status": { "code": 200 },
+            "entries": [{ "messageCid": "cid-1", "message": null }]
+        }),
+        false,
+    );
+}
+
+// Covers: DWN-REC-001
+#[tokio::test]
+async fn messages_query_rejects_unsigned_and_position_only_requests() {
+    let suite = load_fixture_suites()
+        .into_iter()
+        .find(|suite| suite.has_assertion(MESSAGES_QUERY_REPLIES_ASSERTION))
+        .expect("MessagesQuery suite");
+    let case = suite
+        .fixture_set
+        .cases
+        .iter()
+        .find(|case| case.id == "messages-query-empty-feed")
+        .expect("empty-feed case");
+    let query = messages_query_fixture(case);
+    let node = open_query_node(&suite.fixture_set, &case.id).await;
+    let signer = query_signer(&suite.fixture_set, &case.id, messages_query_author(&query));
+
+    let mut unsigned = messages_query_request(&case.id, &query, signer.clone(), None, None).await;
+    unsigned["authorization"] = serde_json::json!({});
+    let reply = node.dwn().process_message(&query.tenant, unsigned).await;
+    assert_eq!(reply.status.code, 400, "unsigned query status");
+
+    let fragment = serde_json::json!({
+        "descriptor": {
+            "interface": "Messages",
+            "method": "Query",
+            "messageTimestamp": "2025-02-02T00:00:00.000000Z",
+            "filters": [],
+            "cursor": { "position": "0" }
+        }
+    });
+    let signature = signature_for_descriptor(
+        &fragment["descriptor"],
+        serde_json::json!({}),
+        query_signer(&suite.fixture_set, &case.id, messages_query_author(&query)),
+    )
+    .await;
+    let mut request = fragment;
+    request["authorization"] = serde_json::json!({ "signature": signature });
+    let reply = node.dwn().process_message(&query.tenant, request).await;
+    assert_eq!(
+        reply.status.code, 400,
+        "literal position-only cursor status"
+    );
+}
+
+#[test]
+fn messages_query_missing_seed_set_fails() {
+    let suite = load_fixture_suites()
+        .into_iter()
+        .find(|suite| suite.has_assertion(MESSAGES_QUERY_REPLIES_ASSERTION))
+        .expect("MessagesQuery suite");
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        query_seed_rows(&suite.fixture_set, "missing-seed", "missing-set");
+    }));
+    assert!(result.is_err(), "missing seed set must fail loudly");
+}
+
+// Covers: DWN-REC-005
+fn assert_messages_query_reply(
+    expected: &Value,
+    actual: &Value,
+    case_id: &str,
+    query: &MessagesQueryFixture,
+) {
+    let expected = expected
+        .as_object()
+        .unwrap_or_else(|| panic!("{case_id} expected reply must be an object"));
+    let actual = actual
+        .as_object()
+        .unwrap_or_else(|| panic!("{case_id} actual reply must be an object"));
+
+    for (key, value) in expected {
+        match key.as_str() {
+            "status" => assert_messages_query_status(value, actual.get("status"), case_id),
+            "entries" => {
+                assert_messages_query_entries(value, actual.get("entries"), case_id, query)
+            }
+            "cursor" => assert_messages_query_cursor(value, actual.get("cursor"), case_id),
+            "drained" => assert_eq!(
+                actual.get("drained"),
+                Some(value),
+                "{case_id} reply drained"
+            ),
+            "fingerprint" => assert_eq!(
+                actual.get("fingerprint"),
+                Some(value),
+                "{case_id} reply fingerprint"
+            ),
+            "error" => assert_messages_query_error(value, actual.get("error"), case_id),
+            "entryFieldsOmitted" => {
+                assert_messages_query_omission(value, actual.get("entries"), case_id, query)
+            }
+            other => panic!("{case_id} unknown MessagesQuery reply directive {other}"),
+        }
+    }
+}
+
+fn assert_messages_query_status(expected: &Value, actual: Option<&Value>, case_id: &str) {
+    let expected = expected
+        .as_object()
+        .unwrap_or_else(|| panic!("{case_id} expected status must be an object"));
+    let actual = actual
+        .and_then(Value::as_object)
+        .unwrap_or_else(|| panic!("{case_id} reply is missing status"));
+
+    for (key, value) in expected {
+        match key.as_str() {
+            "code" => assert_eq!(
+                actual.get("code"),
+                Some(value),
+                "{case_id} reply status.code"
+            ),
+            "detail" => assert_eq!(
+                actual.get("detail"),
+                Some(value),
+                "{case_id} reply status.detail"
+            ),
+            other => panic!("{case_id} unknown status field {other}"),
+        }
+    }
+}
+
+fn assert_messages_query_cursor(expected: &Value, actual: Option<&Value>, case_id: &str) {
+    let expected = expected
+        .as_object()
+        .unwrap_or_else(|| panic!("{case_id} expected cursor must be an object"));
+    let actual = actual
+        .and_then(Value::as_object)
+        .unwrap_or_else(|| panic!("{case_id} reply is missing a cursor"));
+
+    for (key, value) in expected {
+        match key.as_str() {
+            "position" | "streamId" | "epoch" | "messageCid" => {
+                assert_eq!(actual.get(key), Some(value), "{case_id} cursor {key}")
+            }
+            other => panic!("{case_id} unknown cursor field {other}"),
+        }
+    }
+}
+
+fn assert_messages_query_error(expected: &Value, actual: Option<&Value>, case_id: &str) {
+    let expected = expected
+        .as_object()
+        .unwrap_or_else(|| panic!("{case_id} expected error must be an object"));
+    let actual = actual
+        .and_then(Value::as_object)
+        .unwrap_or_else(|| panic!("{case_id} reply is missing error"));
+
+    for (key, value) in expected {
+        match key.as_str() {
+            "code" | "reason" => {
+                assert_eq!(actual.get(key), Some(value), "{case_id} error {key}")
+            }
+            "requested" | "oldestAvailable" | "latestAvailable" => {
+                assert_messages_query_cursor(value, actual.get(key), case_id)
+            }
+            other => panic!("{case_id} unknown ProgressGap field {other}"),
+        }
+    }
+}
+
+fn assert_messages_query_entries(
+    expected: &Value,
+    actual: Option<&Value>,
+    case_id: &str,
+    query: &MessagesQueryFixture,
+) {
+    let expected = expected
+        .as_array()
+        .unwrap_or_else(|| panic!("{case_id} expected entries must be an array"));
+    let actual = actual
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "{case_id} reply entries length"
+    );
+
+    for (index, (expected, actual)) in expected.iter().zip(actual).enumerate() {
+        let expected = expected
+            .as_object()
+            .unwrap_or_else(|| panic!("{case_id} entry {index} must be an object"));
+        let actual = actual
+            .as_object()
+            .unwrap_or_else(|| panic!("{case_id} entry {index} must be an object"));
+
+        for (key, value) in expected {
+            match key.as_str() {
+                "messageCid" | "isLatestBaseState" | "module" => assert_eq!(
+                    actual.get(key),
+                    Some(value),
+                    "{case_id} entry {index} {key}"
+                ),
+                "encodedData" => match value {
+                    Value::Null => {
+                        if let Some(encoded) = actual.get("encodedData") {
+                            assert!(
+                                encoded.is_null(),
+                                "{case_id} entry {index} encodedData must be absent or null"
+                            );
+                        }
+                    }
+                    other => assert_eq!(
+                        actual.get("encodedData"),
+                        Some(other),
+                        "{case_id} entry {index} encodedData"
+                    ),
+                },
+                "message" => match value {
+                    Value::String(present) if present == "present" => {
+                        assert!(
+                            actual.get("message").is_some_and(Value::is_object),
+                            "{case_id} entry {index} message must be present as an object"
+                        );
+                    }
+                    Value::Object(_) => {
+                        let message = actual.get("message").unwrap_or_else(|| {
+                            panic!("{case_id} entry {index} message must be present")
+                        });
+                        assert_json_subset(value, message, case_id);
+                    }
+                    other => {
+                        panic!("{case_id} entry {index} unsupported message directive {other:?}")
+                    }
+                },
+                "messageHasEncodedData" => {
+                    let expected = value.as_bool().unwrap_or_else(|| {
+                        panic!("{case_id} entry {index} messageHasEncodedData must be a bool")
+                    });
+                    let message = actual
+                        .get("message")
+                        .and_then(Value::as_object)
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "{case_id} entry {index} messageHasEncodedData requires a message object"
+                            )
+                        });
+                    assert_eq!(
+                        message.contains_key("encodedData"),
+                        expected,
+                        "{case_id} entry {index} messageHasEncodedData"
+                    );
+                }
+                other => panic!("{case_id} entry {index} unknown directive {other}"),
+            }
+        }
+    }
+
+    if messages_query_cids_only(query) {
+        for entry in actual {
+            let entry = entry
+                .as_object()
+                .unwrap_or_else(|| panic!("{case_id} cidsOnly entry must be an object"));
+            for key in ["message", "encodedData", "initialWrite"] {
+                assert!(
+                    !entry.contains_key(key),
+                    "{case_id} cidsOnly entry must omit {key}"
+                );
+            }
+        }
+    }
+}
+
+fn assert_messages_query_omission(
+    expected: &Value,
+    actual: Option<&Value>,
+    case_id: &str,
+    query: &MessagesQueryFixture,
+) {
+    let names = expected
+        .as_array()
+        .unwrap_or_else(|| panic!("{case_id} entryFieldsOmitted must be an array"));
+    let entries = actual
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("{case_id} omission control requires entries"));
+
+    let names = names
+        .iter()
+        .map(|name| {
+            name.as_str()
+                .unwrap_or_else(|| panic!("{case_id} entryFieldsOmitted names must be strings"))
+        })
+        .collect::<Vec<_>>();
+
+    for name in &names {
+        assert!(
+            matches!(*name, "message" | "encodedData" | "initialWrite" | "module"),
+            "{case_id} unknown omission directive {name}"
+        );
+    }
+
+    if messages_query_cids_only(query) {
+        for required in ["message", "encodedData", "initialWrite"] {
+            assert!(
+                names.contains(&required),
+                "{case_id} cidsOnly omission control must assert {required}"
+            );
+        }
+    }
+
+    for entry in entries {
+        let entry = entry
+            .as_object()
+            .unwrap_or_else(|| panic!("{case_id} omission entry must be an object"));
+        for name in &names {
+            assert!(
+                !entry.contains_key(*name),
+                "{case_id} omission control requires absent {name}"
+            );
+        }
+    }
+}
+
+fn messages_query_cids_only(query: &MessagesQueryFixture) -> bool {
+    query
+        .request
+        .as_ref()
+        .and_then(|request| request.get("cidsOnly"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 fn assert_json_subset(expected: &Value, actual: &Value, case_id: &str) {
