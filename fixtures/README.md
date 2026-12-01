@@ -11,4 +11,4 @@ Rust tests must load these files directly and must not require Bun, Node, or the
 ## Status Values
 
 - `supported`: the active Rust model is expected to parse and re-serialize the fixture descriptor byte-for-byte at the JSON level.
-- `known_gap`: the fixture is valid current Enbox behavior, but the inherited Rust model does not represent it yet. Raw CID parity is still checked.
+- `known_gap`: the fixture captures valid current Enbox behavior that the inherited Rust model does not represent yet, or a derived corpus entry whose declared inputs or assertions still need repair. Name the specific blocker; a fixture or harness gap is not evidence of missing Rust behavior. Raw CID parity is still checked.

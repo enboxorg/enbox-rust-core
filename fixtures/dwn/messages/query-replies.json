@@ -7,73 +7,247 @@
     "handler": "MessagesQueryHandler.handle",
     "test": "packages/dwn-sdk-js/tests/handlers/messages-query.spec.ts"
   },
+  "keys": {
+    "alice": {
+      "algorithm": "EdDSA",
+      "kid": "did:example:alice#key1",
+      "privateJwk": {
+        "alg": "EdDSA",
+        "crv": "Ed25519",
+        "d": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+        "kty": "OKP",
+        "x": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"
+      },
+      "publicJwk": {
+        "alg": "EdDSA",
+        "crv": "Ed25519",
+        "kty": "OKP",
+        "x": "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg"
+      }
+    },
+    "bob": {
+      "algorithm": "EdDSA",
+      "kid": "did:example:bob#key1",
+      "privateJwk": {
+        "alg": "EdDSA",
+        "crv": "Ed25519",
+        "d": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
+        "kty": "OKP",
+        "x": "Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc"
+      },
+      "publicJwk": {
+        "alg": "EdDSA",
+        "crv": "Ed25519",
+        "kty": "OKP",
+        "x": "Kay64UG8yvCyLhqU000LxzYeUm0L_hLIl5S8kyKWbdc"
+      }
+    }
+  },
   "querySeedSets": {
     "query-feed": [
       {
-        "position": "1",
+        "id": "modules-configure-notes",
+        "indexes": {
+          "interface": "Modules",
+          "method": "Configure",
+          "module": "https://example.com/protocol/notes"
+        },
+        "isLatestBaseState": true,
+        "message": {
+          "authorization": {
+            "signature": {
+              "payload": "eyJkZXNjcmlwdG9yQ2lkIjoiYmFmeXJlaWNmZHc1c3Y3azZxbnhyYm9rMnhweG83NWJ5bHVlaHdvZ3VmeWdjY3FucXFvcXB0cXhmdTQifQ",
+              "signatures": [
+                {
+                  "protected": "eyJraWQiOiJkaWQ6ZXhhbXBsZTphbGljZSNrZXkxIiwiYWxnIjoiRWREU0EifQ",
+                  "signature": "oB5b6mPZI-s2FBwRYSg0zX-FqD587FuWco0adSb8Oi9-401MnW2lH47nhiN46eTCJIaR0I00cl7ptnH9Z5UEAQ"
+                }
+              ]
+            }
+          },
+          "descriptor": {
+            "definition": {
+              "module": "https://example.com/protocol/notes",
+              "published": false,
+              "structure": {
+                "note": {}
+              },
+              "types": {
+                "note": {
+                  "dataFormats": [
+                    "text/plain"
+                  ]
+                }
+              }
+            },
+            "interface": "Modules",
+            "messageTimestamp": "2025-01-01T00:02:59.000000Z",
+            "method": "Configure"
+          }
+        },
+        "messageCid": "bafyreic3forfxtdhkrccn7dr7kdrntu2hiqjietp4qlemlc3gbwu5m4vve",
+        "position": "1"
+      },
+      {
         "id": "records-write-inline",
-        "messageCid": "bafyreid4sryquow54mk2izkkibglbnxsld67kpopa4xqd6dnfm5yn4c64m",
         "indexes": {
           "interface": "Records",
           "method": "Write",
           "module": "https://example.com/protocol/notes",
           "modulePath": "note"
         },
+        "isLatestBaseState": true,
         "message": {
+          "authorization": {
+            "signature": {
+              "payload": "eyJjb250ZXh0SWQiOiJiYWZ5cmVpZjc1MnRuNHg1Zm94dGd5ZW1kbWZkeGJqb2ljcGI2Zmx2aWdkbXNiY3Rpbmc3cGN4aXRkcSIsImRlc2NyaXB0b3JDaWQiOiJiYWZ5cmVpZGQ0YXhjcHB4emozcWZrZDZvN2Z2eHpyYzZwMnhiZ2dxc2t5M3R6ZHk3ZnRzeHFvd2VwZSIsInJlY29yZElkIjoiYmFmeXJlaWY3NTJ0bjR4NWZveHRneWVtZG1mZHhiam9pY3BiNmZsdmlnZG1zYmN0aW5nN3BjeGl0ZHEifQ",
+              "signatures": [
+                {
+                  "protected": "eyJraWQiOiJkaWQ6ZXhhbXBsZTphbGljZSNrZXkxIiwiYWxnIjoiRWREU0EifQ",
+                  "signature": "RJ6kiwAbQJoZPe8Gj1I3uSz3NjUKWKbuyF65SzxtJ7wHMo-xPhDxDQc6dlKpxqaabUxQXqwA7KEBh7ZOl-G9Bg"
+                }
+              ]
+            }
+          },
+          "contextId": "bafyreif752tn4x5foxtgyemdmfdxbjoicpb6flvigdmsbcting7pcxitdq",
           "descriptor": {
+            "dataCid": "bafkreidbudxnzww57ku2mevz6retghrvyj6ulotuir2yhermqcauxn6uny",
+            "dataFormat": "text/plain",
+            "dataSize": 11,
+            "dateCreated": "2025-01-01T00:03:00.000000Z",
             "interface": "Records",
+            "messageTimestamp": "2025-01-01T00:03:00.000000Z",
             "method": "Write",
             "module": "https://example.com/protocol/notes",
-            "modulePath": "note",
-            "messageTimestamp": "2025-01-01T00:03:00.000000Z",
-            "dataCid": "bafkreifzjut3te2nhyekklss27nh3k72ysco7y32koao5eei66wof36n5e",
-            "dataSize": 11,
-            "dataFormat": "text/plain"
-          }
+            "modulePath": "note"
+          },
+          "recordId": "bafyreif752tn4x5foxtgyemdmfdxbjoicpb6flvigdmsbcting7pcxitdq"
         },
-        "encodedData": "aGVsbG8gcXVlcnk",
-        "isLatestBaseState": true
+        "messageCid": "bafyreicx3wll5lwgew3vz6o4x6upnqtl2xjtgxheh6w6tn6e5yewsartzq",
+        "position": "2",
+        "data": {
+          "encoding": "utf8",
+          "value": "hello query"
+        }
       },
       {
-        "position": "2",
         "id": "records-delete-note",
-        "messageCid": "bafyreic7uxfzjh3smvznwyjpgxmvfoknyjfrabpc5evdivtr4mddxhoq2e",
         "indexes": {
           "interface": "Records",
           "method": "Delete",
           "module": "https://example.com/protocol/notes",
           "modulePath": "note"
         },
+        "isLatestBaseState": true,
         "message": {
+          "authorization": {
+            "signature": {
+              "payload": "eyJkZXNjcmlwdG9yQ2lkIjoiYmFmeXJlaWhueWYya250MnhzdmZybHVvZnNzenZnemhtM3d3enI0bms0eXBidjRyaXFsbXdsb3Vua2EifQ",
+              "signatures": [
+                {
+                  "protected": "eyJraWQiOiJkaWQ6ZXhhbXBsZTphbGljZSNrZXkxIiwiYWxnIjoiRWREU0EifQ",
+                  "signature": "WS-iKM7mxxBuCWmzvfu7HkUz4zIIgx2wkhKPb-Sz4oPRilrFZgUCbN73YgZL8J09s9FldeImI3rDMiPKyKjwBQ"
+                }
+              ]
+            }
+          },
           "descriptor": {
             "interface": "Records",
-            "method": "Delete",
-            "module": "https://example.com/protocol/notes",
-            "modulePath": "note",
             "messageTimestamp": "2025-01-01T00:03:01.000000Z",
-            "recordId": "note-1"
+            "method": "Delete",
+            "prune": false,
+            "recordId": "bafyreif752tn4x5foxtgyemdmfdxbjoicpb6flvigdmsbcting7pcxitdq"
           }
         },
-        "isLatestBaseState": true
-      },
+        "messageCid": "bafyreiedpzqb7h7punbyeoifo2vsidwlcgwfvbbupuilw7txznn6sa34rm",
+        "position": "3"
+      }
+    ],
+    "detach-feed": [
       {
-        "position": "3",
-        "id": "protocols-configure-notes",
-        "messageCid": "bafyreicwdyqxszsld7dwbzcprzqry7zrmdl3si2z32xtr6hwxiqbnhxwcu",
+        "id": "modules-configure-notes",
         "indexes": {
           "interface": "Modules",
           "method": "Configure",
           "module": "https://example.com/protocol/notes"
         },
+        "isLatestBaseState": true,
         "message": {
+          "authorization": {
+            "signature": {
+              "payload": "eyJkZXNjcmlwdG9yQ2lkIjoiYmFmeXJlaWNmZHc1c3Y3azZxbnhyYm9rMnhweG83NWJ5bHVlaHdvZ3VmeWdjY3FucXFvcXB0cXhmdTQifQ",
+              "signatures": [
+                {
+                  "protected": "eyJraWQiOiJkaWQ6ZXhhbXBsZTphbGljZSNrZXkxIiwiYWxnIjoiRWREU0EifQ",
+                  "signature": "oB5b6mPZI-s2FBwRYSg0zX-FqD587FuWco0adSb8Oi9-401MnW2lH47nhiN46eTCJIaR0I00cl7ptnH9Z5UEAQ"
+                }
+              ]
+            }
+          },
           "descriptor": {
+            "definition": {
+              "module": "https://example.com/protocol/notes",
+              "published": false,
+              "structure": {
+                "note": {}
+              },
+              "types": {
+                "note": {
+                  "dataFormats": [
+                    "text/plain"
+                  ]
+                }
+              }
+            },
             "interface": "Modules",
-            "method": "Configure",
-            "module": "https://example.com/protocol/notes",
-            "messageTimestamp": "2025-01-01T00:03:02.000000Z"
+            "messageTimestamp": "2025-01-01T00:02:59.000000Z",
+            "method": "Configure"
           }
         },
-        "isLatestBaseState": true
+        "messageCid": "bafyreic3forfxtdhkrccn7dr7kdrntu2hiqjietp4qlemlc3gbwu5m4vve",
+        "position": "1"
+      },
+      {
+        "id": "records-write-inline",
+        "indexes": {
+          "interface": "Records",
+          "method": "Write",
+          "module": "https://example.com/protocol/notes",
+          "modulePath": "note"
+        },
+        "isLatestBaseState": true,
+        "message": {
+          "authorization": {
+            "signature": {
+              "payload": "eyJjb250ZXh0SWQiOiJiYWZ5cmVpZjc1MnRuNHg1Zm94dGd5ZW1kbWZkeGJqb2ljcGI2Zmx2aWdkbXNiY3Rpbmc3cGN4aXRkcSIsImRlc2NyaXB0b3JDaWQiOiJiYWZ5cmVpZGQ0YXhjcHB4emozcWZrZDZvN2Z2eHpyYzZwMnhiZ2dxc2t5M3R6ZHk3ZnRzeHFvd2VwZSIsInJlY29yZElkIjoiYmFmeXJlaWY3NTJ0bjR4NWZveHRneWVtZG1mZHhiam9pY3BiNmZsdmlnZG1zYmN0aW5nN3BjeGl0ZHEifQ",
+              "signatures": [
+                {
+                  "protected": "eyJraWQiOiJkaWQ6ZXhhbXBsZTphbGljZSNrZXkxIiwiYWxnIjoiRWREU0EifQ",
+                  "signature": "RJ6kiwAbQJoZPe8Gj1I3uSz3NjUKWKbuyF65SzxtJ7wHMo-xPhDxDQc6dlKpxqaabUxQXqwA7KEBh7ZOl-G9Bg"
+                }
+              ]
+            }
+          },
+          "contextId": "bafyreif752tn4x5foxtgyemdmfdxbjoicpb6flvigdmsbcting7pcxitdq",
+          "descriptor": {
+            "dataCid": "bafkreidbudxnzww57ku2mevz6retghrvyj6ulotuir2yhermqcauxn6uny",
+            "dataFormat": "text/plain",
+            "dataSize": 11,
+            "dateCreated": "2025-01-01T00:03:00.000000Z",
+            "interface": "Records",
+            "messageTimestamp": "2025-01-01T00:03:00.000000Z",
+            "method": "Write",
+            "module": "https://example.com/protocol/notes",
+            "modulePath": "note"
+          },
+          "recordId": "bafyreif752tn4x5foxtgyemdmfdxbjoicpb6flvigdmsbcting7pcxitdq"
+        },
+        "messageCid": "bafyreicx3wll5lwgew3vz6o4x6upnqtl2xjtgxheh6w6tn6e5yewsartzq",
+        "position": "2",
+        "data": {
+          "encoding": "utf8",
+          "value": "hello query"
+        }
       }
     ]
   },
@@ -81,10 +255,12 @@
     {
       "id": "messages-query-empty-feed",
       "description": "An owner query over an empty durable feed returns no entries, is drained, and returns the captured feed-head cursor and global empty fingerprint.",
-      "rustStatus": "known_gap",
+      "rustStatus": "supported",
       "query": {
         "tenant": "did:example:alice",
+        "author": "did:example:alice",
         "request": {
+          "messageTimestamp": "2025-02-02T00:00:00.000000Z",
           "filters": [],
           "cidsOnly": false
         },
@@ -99,17 +275,20 @@
           },
           "drained": true,
           "fingerprint": "0000000000000000000000000000000000000000000000000000000000000000"
-        }
+        },
+        "lane": "query"
       }
     },
     {
       "id": "messages-query-full-entry-detaches-inline-data",
       "description": "A full RecordsWrite feed entry exposes encodedData beside the message, not inside the returned message object.",
-      "rustStatus": "known_gap",
+      "rustStatus": "supported",
       "query": {
         "tenant": "did:example:alice",
-        "seedSet": "query-feed",
+        "author": "did:example:alice",
+        "seedSet": "detach-feed",
         "request": {
+          "messageTimestamp": "2025-02-02T00:00:00.000000Z",
           "filters": [
             {
               "interface": "Records",
@@ -124,7 +303,7 @@
           },
           "entries": [
             {
-              "messageCid": "bafyreid4sryquow54mk2izkkibglbnxsld67kpopa4xqd6dnfm5yn4c64m",
+              "messageCid": "bafyreicx3wll5lwgew3vz6o4x6upnqtl2xjtgxheh6w6tn6e5yewsartzq",
               "isLatestBaseState": true,
               "module": "https://example.com/protocol/notes",
               "encodedData": "aGVsbG8gcXVlcnk",
@@ -132,20 +311,23 @@
             }
           ],
           "cursor": {
-            "position": "3"
+            "position": "2"
           },
           "drained": true
-        }
+        },
+        "lane": "query"
       }
     },
     {
       "id": "messages-query-cids-only-pagination",
       "description": "cidsOnly pagination returns CID inventory without messages or inline data and resumes after the high-water cursor.",
-      "rustStatus": "known_gap",
+      "rustStatus": "supported",
       "query": {
         "tenant": "did:example:alice",
+        "author": "did:example:alice",
         "seedSet": "query-feed",
         "request": {
+          "messageTimestamp": "2025-02-02T00:00:00.000000Z",
           "filters": [
             {
               "module": "https://example.com/protocol/notes"
@@ -161,15 +343,16 @@
           },
           "entries": [
             {
-              "messageCid": "bafyreid4sryquow54mk2izkkibglbnxsld67kpopa4xqd6dnfm5yn4c64m"
+              "messageCid": "bafyreic3forfxtdhkrccn7dr7kdrntu2hiqjietp4qlemlc3gbwu5m4vve"
             },
             {
-              "messageCid": "bafyreic7uxfzjh3smvznwyjpgxmvfoknyjfrabpc5evdivtr4mddxhoq2e"
+              "messageCid": "bafyreicx3wll5lwgew3vz6o4x6upnqtl2xjtgxheh6w6tn6e5yewsartzq"
             }
           ],
           "entryFieldsOmitted": [
             "message",
-            "encodedData"
+            "encodedData",
+            "initialWrite"
           ],
           "cursor": {
             "position": "2"
@@ -183,24 +366,27 @@
           "reply": {
             "entries": [
               {
-                "messageCid": "bafyreicwdyqxszsld7dwbzcprzqry7zrmdl3si2z32xtr6hwxiqbnhxwcu"
+                "messageCid": "bafyreiedpzqb7h7punbyeoifo2vsidwlcgwfvbbupuilw7txznn6sa34rm"
               }
             ],
             "drained": true
           }
-        }
+        },
+        "lane": "query"
       }
     },
     {
       "id": "messages-query-filtered-high-water-without-entry",
       "description": "A query whose remaining scanned positions are out of scope advances its cursor to the feed head even when no matching messageCid is returned.",
-      "rustStatus": "known_gap",
+      "rustStatus": "supported",
       "query": {
         "tenant": "did:example:alice",
+        "author": "did:example:alice",
         "seedSet": "query-feed",
         "request": {
+          "messageTimestamp": "2025-02-02T00:00:00.000000Z",
           "cursor": {
-            "position": "1"
+            "position": "2"
           },
           "filters": [
             {
@@ -219,7 +405,8 @@
             "position": "3"
           },
           "drained": true
-        }
+        },
+        "lane": "query"
       }
     },
     {
@@ -285,10 +472,12 @@
     {
       "id": "messages-query-progress-gap",
       "description": "A cursor from another stream is rejected with 410 ProgressGap and structured stream-mismatch metadata.",
-      "rustStatus": "known_gap",
+      "rustStatus": "supported",
       "query": {
         "tenant": "did:example:alice",
+        "author": "did:example:alice",
         "request": {
+          "messageTimestamp": "2025-02-02T00:00:00.000000Z",
           "filters": [],
           "cursor": {
             "streamId": "wrong-stream",
@@ -304,7 +493,8 @@
             "code": "ProgressGap",
             "reason": "stream_mismatch"
           }
-        }
+        },
+        "lane": "query"
       }
     },
     {

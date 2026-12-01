@@ -27,13 +27,14 @@ Current assertion types:
 - `state-index.operations`: apply Rust-native StateIndex insert/delete/read operations and compare roots, protocol roots, subtree hashes, and leaves for supported cases. `StateIndex` was removed from upstream Enbox (`25821eda`) and is an intentional Rust extension; see [TEST_COVERAGE.md](./TEST_COVERAGE.md#rust-extension-fixtures).
 - `messages-sync.replies`: seed native sync state from fixture entries and compare Rust-native `MessagesSync` root/subtree/leaves/diff replies. `MessagesSync` was removed from upstream Enbox and is an intentional Rust extension; see [TEST_COVERAGE.md](./TEST_COVERAGE.md#rust-extension-fixtures).
 - `message.process`: route a fixture message through the native `Dwn.process_message` boundary and compare the fixture reply/status shape; suites using this assertion must include valid and invalid cases for every current handler key.
+- `messages-query.replies`: seed the declared durable-feed inputs and execute the production `MessagesQuery` handler, comparing reply projections with strict omission, presence and transition-observation directives. Cases declare a lane: `query` (real node feed), `storeTransition` (real store observations), `grant` (real admitted permission grant) or `readerLess` (handler with no feed reader). Unknown lanes or directives fail rather than being ignored.
 - `protocol.authorization-corpus`: validate protocol definition directives and grant authorization status/error outcomes for scope, publication conditions, expiry, delegation, and revocation.
 - `descriptor.roundtrip`: parse and re-serialize supported descriptors without changing JSON shape.
 
 Each case contains current TypeScript outputs and a Rust migration status:
 
 - `supported`: the active Rust model is expected to pass all applicable assertions.
-- `known_gap`: the fixture captures valid TypeScript behavior that Rust does not model yet. CID assertions still run because they only require raw JSON compatibility.
+- `known_gap`: the fixture captures valid TypeScript behavior that Rust does not model yet, or a derived corpus entry whose declared inputs or assertions still need repair. Record the specific blocker with the case; a fixture or harness gap must not be reported as missing Rust behavior. CID assertions still run because they only require raw JSON compatibility.
 
 ## Rust-extension fixtures
 
