@@ -412,18 +412,19 @@
     {
       "id": "messages-query-same-cid-transition-keeps-position",
       "description": "A same-CID index or data-completion transition updates the feed entry in place and does not append a second CID or move its position.",
-      "rustStatus": "known_gap",
+      "rustStatus": "supported",
       "query": {
         "tenant": "did:example:alice",
+        "author": "did:example:alice",
         "seedSet": "query-feed",
         "transition": {
-          "messageCid": "bafyreid4sryquow54mk2izkkibglbnxsld67kpopa4xqd6dnfm5yn4c64m",
+          "messageCid": "bafyreicx3wll5lwgew3vz6o4x6upnqtl2xjtgxheh6w6tn6e5yewsartzq",
           "from": {
-            "position": "1",
+            "position": "2",
             "encodedData": null
           },
           "to": {
-            "position": "1",
+            "position": "2",
             "encodedData": "aGVsbG8gcXVlcnk"
           }
         },
@@ -431,7 +432,8 @@
           "entryCount": 3,
           "messageCidOccurrences": 1,
           "position": "1"
-        }
+        },
+        "lane": "storeTransition"
       }
     },
     {
