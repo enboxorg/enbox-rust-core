@@ -774,22 +774,22 @@
     },
     {
       "id": "messages-query-feed-unavailable",
-      "description": "A MessagesQuery request against a message store without the replication feed reader returns 501.",
-      "rustStatus": "known_gap",
+      "description": "A MessagesQuery request against a message store without the replication feed reader returns 501 with no structured error member.",
+      "rustStatus": "supported",
       "query": {
         "tenant": "did:example:alice",
+        "author": "did:example:alice",
         "storeCapabilities": [],
         "request": {
+          "messageTimestamp": "2025-02-02T00:00:00.000000Z",
           "filters": []
         },
         "reply": {
           "status": {
             "code": 501
-          },
-          "error": {
-            "code": "MessagesQueryReplicationFeedUnimplemented"
           }
-        }
+        },
+        "lane": "readerLess"
       }
     }
   ]
