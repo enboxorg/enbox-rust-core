@@ -55,10 +55,7 @@ const MESSAGE_PROCESS_ASSERTION: &str = "message.process";
 const PROTOCOL_AUTHORIZATION_CORPUS_ASSERTION: &str = "protocol.authorization-corpus";
 const DESCRIPTOR_ROUNDTRIP_ASSERTION: &str = "descriptor.roundtrip";
 
-const EXPECTED_DEFERRED_MESSAGES_QUERY_CASES: &[&str] = &[
-    "messages-query-scoped-metadata-feed",
-    "messages-query-feed-unavailable",
-];
+const EXPECTED_DEFERRED_MESSAGES_QUERY_CASES: &[&str] = &["messages-query-feed-unavailable"];
 const EXPECTED_EXECUTED_MESSAGES_QUERY_CASES: &[(&str, &str)] = &[
     ("messages-query-empty-feed", "query"),
     ("messages-query-full-entry-detaches-inline-data", "query"),
@@ -68,6 +65,7 @@ const EXPECTED_EXECUTED_MESSAGES_QUERY_CASES: &[(&str, &str)] = &[
         "messages-query-same-cid-transition-keeps-position",
         "storeTransition",
     ),
+    ("messages-query-scoped-metadata-feed", "grant"),
     ("messages-query-progress-gap", "query"),
 ];
 
