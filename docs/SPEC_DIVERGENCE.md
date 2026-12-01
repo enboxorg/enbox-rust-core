@@ -57,9 +57,11 @@ Correctness in this crate is anchored in tiers, from strongest to weakest:
    (`ledger_divergences_still_hold` in
    `crates/dwn-rs-core/tests/conformance_fixtures.rs`) recomputes the contrasting
    historical values for entries that have an executable proof and fails if the
-   preserved literals or the divergence change. It does not fetch upstream, so it
-   cannot detect an upstream edit without a source refresh. The ledger is not a
-   conformance count.
+   preserved literals or the divergence change. The `recordId` entry's proof must
+   stay executable; validation rejects a non-executable proof for it, so the
+   preservation controls cannot be skipped by clearing that flag. It does not
+   fetch upstream, so it cannot detect an upstream edit without a source refresh.
+   The ledger is not a conformance count.
 
 ## Divergence classes
 
