@@ -4226,6 +4226,13 @@ fn validate_divergence_ledger(value: &Value) -> Result<DivergenceLedger, String>
             }
         }
 
+        // The recordId entry's proof is the executable preservation control. If
+        // its flag can be switched off, the descriptor pin, literal
+        // recomputation and historical inequality are all skipped silently.
+        if entry.id == DIVERGENCE_ENTRY_RECORD_ID && !entry.proof.executable {
+            return Err(format!("{} proof must stay executable", entry.id));
+        }
+
         if !entry.proof.executable {
             // spec-todo: the historical prose has no algorithm to recompute, so
             // the entry is documentation-only. Assert it makes no false claim.
@@ -4400,27 +4407,54 @@ fn ledger_validation_rejects_changed_proof_literal() {
 
 #[test]
 fn ledger_validation_rejects_coordinated_proof_regeneration() {
+    for disable_proof in [false, true] {
+        let mut value = divergence_ledger_value();
+        let entry = divergence_entry_mut(&mut value, DIVERGENCE_ENTRY_RECORD_ID);
+        let proof = entry["proof"].as_object_mut().expect("proof object");
+        let mut descriptor = proof["descriptor"].clone();
+        descriptor["dataSize"] = Value::from(12);
+        let descriptor_cid = compute_cid(&descriptor);
+        let mut impl_input = descriptor.clone();
+        impl_input
+            .as_object_mut()
+            .expect("descriptor object")
+            .insert("author".to_string(), proof["author"].clone());
+        let impl_record_id = compute_cid(&impl_input);
+        let historical_record_id =
+            compute_cid(&serde_json::json!({ "descriptorCid": descriptor_cid }));
+        proof.insert("descriptor".to_string(), descriptor);
+        proof.insert("descriptorCid".to_string(), Value::String(descriptor_cid));
+        proof.insert("implRecordId".to_string(), Value::String(impl_record_id));
+        proof.insert(
+            "specRecordId".to_string(),
+            Value::String(historical_record_id),
+        );
+        if disable_proof {
+            proof.insert("executable".to_string(), Value::Bool(false));
+            proof.remove("algorithm");
+        }
+        assert_divergence_ledger_rejected(&value, "coordinated proof regeneration");
+    }
+}
+
+#[test]
+fn ledger_validation_rejects_disabled_executable_proof() {
+    // Turning the executable flag off and dropping the algorithm is the silent
+    // bypass: validation would treat the entry as documentation-only and skip
+    // the pinned descriptor, literals and recomputation.
     let mut value = divergence_ledger_value();
-    let entry = divergence_entry_mut(&mut value, DIVERGENCE_ENTRY_RECORD_ID);
-    let proof = entry["proof"].as_object_mut().expect("proof object");
-    let mut descriptor = proof["descriptor"].clone();
-    descriptor["dataSize"] = Value::from(12);
-    let descriptor_cid = compute_cid(&descriptor);
-    let mut impl_input = descriptor.clone();
-    impl_input
+    let proof = divergence_entry_mut(&mut value, DIVERGENCE_ENTRY_RECORD_ID)["proof"]
         .as_object_mut()
-        .expect("descriptor object")
-        .insert("author".to_string(), proof["author"].clone());
-    let impl_record_id = compute_cid(&impl_input);
-    let historical_record_id = compute_cid(&serde_json::json!({ "descriptorCid": descriptor_cid }));
-    proof.insert("descriptor".to_string(), descriptor);
-    proof.insert("descriptorCid".to_string(), Value::String(descriptor_cid));
-    proof.insert("implRecordId".to_string(), Value::String(impl_record_id));
-    proof.insert(
-        "specRecordId".to_string(),
-        Value::String(historical_record_id),
-    );
-    assert_divergence_ledger_rejected(&value, "coordinated proof regeneration");
+        .expect("proof object");
+    proof.insert("executable".to_string(), Value::Bool(false));
+    proof.remove("algorithm");
+    assert_divergence_ledger_rejected(&value, "disabled executable proof");
+
+    // Keeping the algorithm does not make a non-executable proof acceptable.
+    let mut value = divergence_ledger_value();
+    divergence_entry_mut(&mut value, DIVERGENCE_ENTRY_RECORD_ID)["proof"]["executable"] =
+        Value::Bool(false);
+    assert_divergence_ledger_rejected(&value, "non-executable proof with algorithm");
 }
 
 #[test]

@@ -114,6 +114,7 @@
           "packages/dwn-sdk-js/src/interfaces/records-write.ts:757-765"
         ],
         "rustAnchors": [
+          "crates/dwn-rs-core/src/interfaces/messages/descriptors/records/mod.rs:51-60",
           "crates/dwn-rs-core/src/handlers/records/common.rs:72-144"
         ],
         "note": "Aligned in the current Enbox draft for this scoped formula only. Not a conformance PASS and not evidence of signed-message admission."
