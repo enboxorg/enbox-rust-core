@@ -3778,6 +3778,10 @@ const DIVERGENCE_CURRENT_RECORDED_ON: &str = "2026-12-01";
 const DIVERGENCE_ENTRY_RECORD_ID: &str = "records-write-recordid-author";
 const DIVERGENCE_ENTRY_CONTEXT_ID: &str = "records-write-contextid-todo";
 
+const DIVERGENCE_RECORD_ID_FORMULA: &str = "CID({ ...descriptor, author })";
+const DIVERGENCE_CONTEXT_FORMULA: &str =
+    "root contextId = recordId; child contextId = parentContextId + '/' + recordId";
+
 const DIVERGENCE_DESCRIPTOR_CID: &str =
     "bafyreidgpqe6zujtci3k7gze4dh7e7prapj3tqer6cvpzhuyzil7ju6wo4";
 const DIVERGENCE_IMPL_RECORD_ID: &str =
@@ -4185,6 +4189,19 @@ fn validate_divergence_ledger(value: &Value) -> Result<DivergenceLedger, String>
                 entry.id
             ));
         }
+        // Each entry's mapping must name the scoped formula exactly, so silent
+        // prose drift in that one field cannot pass as aligned.
+        let expected_formula = match entry.id.as_str() {
+            DIVERGENCE_ENTRY_RECORD_ID => DIVERGENCE_RECORD_ID_FORMULA,
+            DIVERGENCE_ENTRY_CONTEXT_ID => DIVERGENCE_CONTEXT_FORMULA,
+            other => return Err(format!("unexpected divergence entry {other}")),
+        };
+        if entry.current_target.formula != expected_formula {
+            return Err(format!(
+                "{} current target formula must stay {expected_formula}",
+                entry.id
+            ));
+        }
         require_divergence_anchors(
             &entry.current_target.anchors,
             &[],
@@ -4312,14 +4329,6 @@ fn validate_divergence_ledger(value: &Value) -> Result<DivergenceLedger, String>
         let impl_record_id = compute_cid(&impl_input);
         if impl_record_id != expected_impl {
             return Err(format!("{} impl recordId drifted", entry.id));
-        }
-        // The current Enbox target uses the same Author-inclusive formula; the
-        // recorded mapping must name that formula rather than a generic status.
-        if entry.current_target.formula != "CID({ ...descriptor, author })" {
-            return Err(format!(
-                "{} current target formula must name the Author-inclusive hash",
-                entry.id
-            ));
         }
 
         let historical_input = serde_json::json!({ "descriptorCid": descriptor_cid });
@@ -4485,6 +4494,14 @@ fn ledger_validation_rejects_relabelled_historical_class() {
     divergence_entry_mut(&mut value, DIVERGENCE_ENTRY_RECORD_ID)["spec"]["class"] =
         Value::String("aligned".to_string());
     assert_divergence_ledger_rejected(&value, "relabelled historical class");
+}
+
+#[test]
+fn ledger_validation_rejects_wrong_context_formula() {
+    let mut value = divergence_ledger_value();
+    divergence_entry_mut(&mut value, DIVERGENCE_ENTRY_CONTEXT_ID)["currentTarget"]["formula"] =
+        Value::String("contextId = entryId".to_string());
+    assert_divergence_ledger_rejected(&value, "context formula joining entryId");
 }
 
 #[test]
