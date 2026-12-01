@@ -45,6 +45,15 @@ record the removal commit in `removedUpstreamAt` plus an `issue` link. They are 
 TypeScript adapter for them because the upstream modules no longer exist. Rust validates these
 fixtures directly through `conformance_fixtures.rs`; the parity story is tracked in #187/#188/#192.
 
+## Historical divergence ledger
+
+`fixtures/spec/divergence/ledger.json` is not a conformance suite and is not
+counted as a conformance result. It preserves a dated DIF DWN draft oracle and
+its executable proof, and maps each entry to the current Enbox target. The
+provenance gate validates its two distinct source roles; the Rust runner asserts
+the mapping and preservation controls. See
+[SPEC_DIVERGENCE.md](./SPEC_DIVERGENCE.md).
+
 ## Current Runners
 
 Rust CI runs `crates/dwn-rs-core/tests/conformance_fixtures.rs` as part of `cargo test --workspace`. This runner discovers suites from `fixtures/manifest.json`, computes JSON CIDs with `dwn_rs_core::cid::generate_cid_from_json`, and does not require Bun, Node, or the TypeScript workspace.

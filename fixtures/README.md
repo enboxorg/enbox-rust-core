@@ -6,6 +6,8 @@ Rust tests must load these files directly and must not require Bun, Node, or the
 
 `manifest.json` is the entry point used by conformance runners. See `docs/CONFORMANCE.md` for the shared runner contract.
 
+`spec/divergence/ledger.json` is not a conformance suite. It preserves a dated DIF DWN draft oracle and its executable proof, and maps each entry to the current Enbox target. See `docs/SPEC_DIVERGENCE.md`.
+
 ## Status Values
 
 - `supported`: the active Rust model is expected to parse and re-serialize the fixture descriptor byte-for-byte at the JSON level.

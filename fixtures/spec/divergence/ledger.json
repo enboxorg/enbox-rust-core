@@ -1,14 +1,73 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "oracle": "spec",
-  "description": "Divergence ledger (Track B). Catalogs places where the DIF DWN prose spec is wrong, silent, or an explicit TODO and the implementation is the de-facto truth, plus our-side (impl/fork) divergences from upstream behavior. This is an upstream-contribution backlog, NOT a conformance test. The reference being diverged from is named in source.spec; each entry records the impl behavior, what the spec says (or fails to say), a proposed fix, and a disposition. Nothing here has been filed upstream yet.",
+  "description": "Divergence ledger (Track B). Catalogs places where the DIF DWN prose spec is wrong, silent, or an explicit TODO and the implementation is the de-facto truth, plus our-side (impl/fork) divergences from upstream behavior. This is an upstream-contribution backlog, NOT a conformance test. The reference being diverged from is named in source.spec; each entry records the impl behavior, what the spec says (or fails to say), a proposed fix, and a disposition. Nothing here has been filed upstream yet. source.currentTarget records current Enbox alignment separately; it is provenance, not a conformance result.",
+  "archival": {
+    "status": "historical-provenance",
+    "recordedOn": "2026-12-01",
+    "statement": "Enbox is based on DIF DWN; the current Enbox draft governs this task. The inspected DIF difference is lineage/provenance evidence, not active Enbox contribution work, a current-Enbox failure, or a conformance result."
+  },
   "source": {
     "spec": {
       "name": "Decentralized Web Node (DWN)",
       "organization": "Decentralized Identity Foundation",
+      "repository": "decentralized-identity/decentralized-web-node",
+      "commit": "fbde42a6c26eafe895f9bb6eb60bfaf02a401a4b",
+      "verifiedOn": "2026-06-11",
       "version": "0.0.1 (Draft Community Group Report)",
       "url": "https://identity.foundation/decentralized-web-node/spec/",
-      "section": "Record ID Generation, Entry ID, Computed Context IDs"
+      "section": "Record ID Generation, Entry ID, Computed Context IDs",
+      "anchors": [
+        "spec/spec.md:375-377",
+        "spec/spec.md:1028",
+        "spec/spec.md:1174-1178",
+        "spec/spec.md:1186"
+      ]
+    },
+    "currentTarget": {
+      "name": "Enbox DWN draft",
+      "repository": "enboxorg/dwn-spec",
+      "commit": "e3f64910206b41a393c097b87137277d733772df",
+      "anchors": [
+        "spec/spec.md:645-655",
+        "spec/spec.md:1151-1152",
+        "spec/spec.md:1395-1428"
+      ],
+      "supportingEvidence": [
+        {
+          "source": "typescript",
+          "repository": "enboxorg/enbox",
+          "commit": "1d02b19555f256ecb9f7df5a47048425c549a6d7",
+          "anchors": [
+            "packages/dwn-sdk-js/src/interfaces/records-write.ts:544-552",
+            "packages/dwn-sdk-js/src/interfaces/records-write.ts:700-710",
+            "packages/dwn-sdk-js/src/interfaces/records-write.ts:757-765"
+          ]
+        },
+        {
+          "source": "rust-admission",
+          "repository": "enboxorg/enbox-rust-core",
+          "commit": "5268b19d96adb5729e207c603d6200085e180a54",
+          "anchors": [
+            "crates/dwn-rs-core/src/handlers/records/common.rs:72-144"
+          ]
+        },
+        {
+          "source": "rust-constructor",
+          "repository": "enboxorg/enbox-rust-core",
+          "commit": "4b7a039f8b11c672983a9922f040fc088b28069d",
+          "anchors": [
+            "crates/dwn-rs-core/src/interfaces/messages/descriptors/records/parameters.rs:353-386",
+            "crates/dwn-rs-core/src/handlers/records/tests/typed_construction.rs"
+          ]
+        }
+      ]
+    },
+    "observation": {
+      "performedOn": "2026-12-01",
+      "path": "spec/spec.md",
+      "matchesCommit": "fbde42a6c26eafe895f9bb6eb60bfaf02a401a4b",
+      "statement": "The DIF main-branch spec/spec.md retrieved on this date is byte-identical to the file at the recorded commit. This observation is scoped to that file: it does not assert that other DIF files, the rendered site, or future upstream revisions are frozen."
     }
   },
   "verification": {
@@ -18,7 +77,17 @@
       "dwn-sdk-js @ main / @tbd54566975/dwn-sdk-js (2024): src/interfaces/records-write.ts getEntryId() = CID({ ...descriptor, author }); contextId computation and the root contextId==recordId integrity check are BOTH gated behind `descriptor.protocol !== undefined`.",
       "enbox fork packages/dwn-sdk-js/src/interfaces/records-write.ts (read 2026-06-11): the protocol gate was removed in the contextId computation ('compute contextId — all records belong to a protocol'); validateIntegrity gates the root contextId==recordId check on parentId === undefined and treats contextId as optional (consistency-checked against the signature payload).",
       "Rust impl crates/dwn-rs-core/src/handlers/records/common.rs: entry_id() matches upstream getEntryId(); validate_records_write_integrity() was realigned to upstream — contextId is optional and consistency-checked, and the root contextId==recordId check is gated behind descriptor.protocol (resolving the former records-write-contextid-protocol-guard divergence)."
-    ]
+    ],
+    "currentBehaviour": {
+      "recordedOn": "2026-12-01",
+      "repository": "enboxorg/enbox-rust-core",
+      "commit": "5268b19d96adb5729e207c603d6200085e180a54",
+      "anchors": [
+        "crates/dwn-rs-core/src/handlers/records/common.rs:72-144",
+        "crates/dwn-rs-core/src/handlers/records/common.rs:146-148"
+      ],
+      "says": "The protocol-gated description in basis is the dated 2026-06-11 record. Current admission validates contextId against the signed payload and, for a parent-less initial write, requires contextId == recordId without a protocol/module gate. Typed construction derives contextId unconditionally."
+    }
   },
   "entries": [
     {
@@ -33,6 +102,21 @@
         "says": "The prose Record ID Generation Process (spec.md:375) computes recordId = CID({ descriptorCid }): it DAG-CBOR-encodes and CIDs an object whose only property is `descriptorCid` (the stringified CIDv1 of the DAG-CBOR descriptor). This diverges from every known interoperable implementation in TWO structural ways: (a) the spec object omits the `author` DID entirely, whereas the impl folds it in; and (b) the spec hashes a single-field { descriptorCid } envelope, whereas the impl inlines all descriptor fields directly (alongside `author`), never an inner descriptorCid. The same process is reused to define entryId (spec.md:1186-1187), so entryId inherits this defect. Editorial aside: the spec has no standalone 'Entry ID Generation' heading — entryId is defined only by reference to the Record ID Generation Process — but that is wording, not a divergence.",
         "ref": "https://identity.foundation/decentralized-web-node/spec/#recordid-generation",
         "class": "spec-wrong"
+      },
+      "currentTarget": {
+        "status": "aligned",
+        "formula": "CID({ ...descriptor, author })",
+        "anchors": [
+          "spec/spec.md:645-655"
+        ],
+        "typescriptAnchors": [
+          "packages/dwn-sdk-js/src/interfaces/records-write.ts:544-552",
+          "packages/dwn-sdk-js/src/interfaces/records-write.ts:757-765"
+        ],
+        "rustAnchors": [
+          "crates/dwn-rs-core/src/handlers/records/common.rs:72-144"
+        ],
+        "note": "Aligned in the current Enbox draft for this scoped formula only. Not a conformance PASS and not evidence of signed-message admission."
       },
       "proposedFix": "Rewrite step 1 of the Record ID Generation Process so the hashed object is the full set of descriptor fields plus an `author` property (recordId = CID({ ...descriptor, author })), matching the de-facto interoperable implementation, instead of the single-field { descriptorCid } envelope. Add a short anchored 'Entry ID Generation' note stating entryId is produced by this same process (so the entryId == recordId initial-write check at spec.md:1186-1187 is self-contained).",
       "proof": {
@@ -68,6 +152,25 @@
         "says": "The '#### Computed Context IDs' section (spec.md:1174-1178) is an empty '::: todo :::' — no generation algorithm is provided. Separately, spec.md:1028 is normative: a record attached to a Protocol MUST have a Computed Context ID, and a record NOT attached to a Protocol MUST NOT have a contextId. The presence rule exists, but the algorithm that produces the value does not.",
         "ref": "https://identity.foundation/decentralized-web-node/spec/#computed-context-ids",
         "class": "spec-todo"
+      },
+      "currentTarget": {
+        "status": "aligned",
+        "formula": "root contextId = recordId; child contextId = parentContextId + '/' + recordId",
+        "anchors": [
+          "spec/spec.md:1395-1428",
+          "spec/spec.md:1151-1152"
+        ],
+        "typescriptAnchors": [
+          "packages/dwn-sdk-js/src/interfaces/records-write.ts:544-552",
+          "packages/dwn-sdk-js/src/interfaces/records-write.ts:700-710"
+        ],
+        "rustAnchors": [
+          "crates/dwn-rs-core/src/handlers/records/common.rs:72-144",
+          "crates/dwn-rs-core/src/interfaces/messages/descriptors/records/parameters.rs:353-386"
+        ],
+        "currentBehaviour": "Typed construction derives contextId unconditionally; admission validates the signed contextId and requires a parent-less initial write to carry contextId == recordId.",
+        "historicalBehaviourNote": "impl.behavior above describes the 2024 DIF/TS-era protocol-gated model and is preserved as historical evidence. It is not the current constructor or admission rule.",
+        "note": "Aligned in the current Enbox draft for this scoped derivation only. Not a conformance PASS."
       },
       "proposedFix": "Fill in the Computed Context IDs section with the '/'-delimited context-path scheme: a root protocol record's contextId = its recordId; a non-root protocol record's contextId = parentContextId + \"/\" + recordId; and (restating spec.md:1028) a record not attached to a Protocol MUST NOT have a contextId.",
       "proof": {
