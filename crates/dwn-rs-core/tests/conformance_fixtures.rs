@@ -303,6 +303,8 @@ struct QueryGrantControlFixture {
     permission_grant_ids: Vec<String>,
     expected_status_code: u64,
     #[serde(default)]
+    expected_detail_contains: Option<String>,
+    #[serde(default)]
     message_cid: Option<String>,
     #[serde(default)]
     encoded_data: Option<String>,
@@ -1710,6 +1712,34 @@ async fn assert_messages_query_grant_case(
                 case.id,
                 control.id
             );
+            let expected_detail =
+                control
+                    .expected_detail_contains
+                    .as_deref()
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{} control {} must declare its expected denial detail",
+                            case.id, control.id
+                        )
+                    });
+            let detail = actual
+                .get("status")
+                .and_then(|status| status.get("detail"))
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{} control {} must return a status detail",
+                        case.id, control.id
+                    )
+                });
+            assert!(
+                detail.contains(expected_detail),
+                "{} control {} denial detail {:?} must contain {:?}",
+                case.id,
+                control.id,
+                detail,
+                expected_detail
+            );
         }
     }
 }
@@ -1762,6 +1792,18 @@ async fn admit_permission_grant(
     );
 }
 
+fn assert_messages_query_transition_reply_members(
+    expected: &serde_json::Map<String, Value>,
+    case_id: &str,
+) {
+    for key in expected.keys() {
+        match key.as_str() {
+            "entryCount" | "messageCidOccurrences" | "position" => {}
+            other => panic!("{case_id} unknown store-transition reply member {other}"),
+        }
+    }
+}
+
 // Covers: DWN-REC-007
 async fn assert_messages_query_transition_case(
     fixture_set: &FixtureSet,
@@ -1786,6 +1828,7 @@ async fn assert_messages_query_transition_case(
         .and_then(Value::as_object)
         .unwrap_or_else(|| panic!("{} transition must declare to", case.id));
     let expected = query.reply.as_object().expect("transition reply object");
+    assert_messages_query_transition_reply_members(expected, &case.id);
 
     let seed_set = query
         .seed_set
@@ -1939,6 +1982,15 @@ async fn assert_messages_query_transition_case(
         target_after.encoded_data.as_deref(),
         to.get("encodedData").and_then(Value::as_str),
         "{} data completion exposes the declared data",
+        case.id
+    );
+    assert_eq!(
+        expected
+            .get("position")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("{} transition reply must declare position", case.id)),
+        target_after.seq.as_str(),
+        "{} transition reply position matches the observed completed position",
         case.id
     );
     assert_eq!(
@@ -2249,6 +2301,27 @@ fn messages_query_projection_controls_reject_mutations() {
             "entries": [{ "messageCid": "cid-1", "message": null }]
         }),
         false,
+    );
+}
+
+// Covers: DWN-REC-007
+#[test]
+fn messages_query_transition_controls_reject_unknown_members() {
+    let result = std::panic::catch_unwind(|| {
+        let expected = serde_json::json!({
+            "entryCount": 3,
+            "messageCidOccurrences": 1,
+            "position": "2",
+            "bogus": true
+        });
+        assert_messages_query_transition_reply_members(
+            expected.as_object().expect("transition reply"),
+            "unknown-transition-member",
+        );
+    });
+    assert!(
+        result.is_err(),
+        "unknown transition observations must fail loudly"
     );
 }
 

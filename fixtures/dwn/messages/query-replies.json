@@ -661,14 +661,14 @@
         "reply": {
           "entryCount": 3,
           "messageCidOccurrences": 1,
-          "position": "1"
+          "position": "2"
         },
         "lane": "storeTransition"
       }
     },
     {
       "id": "messages-query-scoped-metadata-feed",
-      "description": "A protocol-scoped delegated feed includes authorized metadata and strips record payload bytes where the grant only authorizes metadata visibility.",
+      "description": "A protocol-scoped feed includes authorized metadata and strips record payload bytes where the grant only authorizes metadata visibility.",
       "rustStatus": "supported",
       "query": {
         "tenant": "did:example:alice",
@@ -705,7 +705,8 @@
             "permissionGrantIds": [
               "grantmessagesreadmissing"
             ],
-            "expectedStatusCode": 401
+            "expectedStatusCode": 401,
+            "expectedDetailContains": "could not find permission grant"
           },
           {
             "id": "wrong-grantee-grant",
@@ -713,7 +714,8 @@
             "permissionGrantIds": [
               "bafyreifqbg7akguwhyoekriuabhhtqnts5c7amwquih5d6ofqqacn4dh64"
             ],
-            "expectedStatusCode": 401
+            "expectedStatusCode": 401,
+            "expectedDetailContains": "grant is not authorized for author"
           },
           {
             "id": "out-of-scope-grant",
@@ -721,7 +723,8 @@
             "permissionGrantIds": [
               "bafyreigiwzaksmflhx6z4f33hwcnvddessrnbnmoodfaon2mtvssbino7q"
             ],
-            "expectedStatusCode": 401
+            "expectedStatusCode": 401,
+            "expectedDetailContains": "grant is outside of scope"
           }
         ],
         "reply": {
