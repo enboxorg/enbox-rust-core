@@ -92,6 +92,9 @@ jobs:
       - name: Verify fixture source.commit matches .enbox-version
         run: tools/conformance/check-fixture-provenance.sh
 
+      - name: Test the fixture provenance gate
+        run: tools/conformance/check-fixture-provenance-cases.sh
+
   schema-drift:
     name: Embedded schema drift (pinned Enbox)
     runs-on: ubuntu-latest

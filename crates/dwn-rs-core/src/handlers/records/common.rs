@@ -113,10 +113,11 @@ pub(crate) fn validate_records_write_integrity(
     }
 
     // `contextId` is a module-only surface: per DWN spec.md:1028 a record NOT
-    // attached to a module MUST NOT have a contextId, and upstream implementations
-    // including enbox's own dwn-sdk-js do not require a contextId for non-module records.
-    // `We therefore treat it as optional and only require the value to agree with the
-    // signature payload (both-absent is valid), matching upstream `validateIntegrity`.
+    // attached to a module MUST NOT have a contextId. This consistency check
+    // therefore treats it as optional and only requires the value to agree with
+    // the signature payload (both-absent is valid here), matching upstream
+    // `validateIntegrity`. The parent-less initial-write root check below
+    // requires the deterministic value.
     let context_id = context_id(message);
     let signature_context_id = records_write_data_authdata.context_id.clone();
     if context_id != Some(signature_context_id) {
@@ -132,10 +133,8 @@ pub(crate) fn validate_records_write_integrity(
                 canonical_rfc3339(descriptor.date_created),
             ));
         }
-        // Only a module-scoped root record carries the deterministic
-        // `contextId == recordId`. Upstream gates this check on
-        // `descriptor.module !== undefined`; a module-less record has no
-        // contextId to validate.
+        // A parent-less initial write carries the deterministic
+        // `contextId == recordId`.
         if descriptor.parent_id.is_none() && context_id.as_deref() != Some(record_id.as_str()) {
             return Err("RecordsWriteValidateIntegrityContextIdMismatch: root contextId must match recordId".to_string());
         }

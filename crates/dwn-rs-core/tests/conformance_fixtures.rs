@@ -3758,23 +3758,112 @@ fn fixture_jws_ed25519_match_spec() {
 }
 
 // ---------------------------------------------------------------------------
-// Track B: spec-vs-impl divergence ledger (fixtures/spec/divergence/ledger.json)
+// Track B: historical DIF divergence ledger (fixtures/spec/divergence/ledger.json)
 //
-// The ledger catalogs places where the DIF DWN prose spec is wrong, silent, or
-// an explicit TODO and the impl is the de-facto truth. This test is a
-// REGRESSION MARKER, not a conformance test: for entries with an executable
-// proof it recomputes both the spec-prose-derived value and the impl value and
-// asserts they STILL differ. If upstream ever fixes the spec — or someone
-// "fixes" the impl to match the broken prose — these assertions FAIL LOUD,
-// forcing the ledger entry to be re-evaluated and the divergence retired.
+// The ledger preserves a historical DIF DWN draft oracle and its executable
+// proof, and separately records how the current Enbox draft and implementations
+// map the same surface. This is a provenance/preservation control: it is not a
+// conformance suite, and a formula vector is not evidence that a signed message
+// is admitted.
 // ---------------------------------------------------------------------------
+
+const DIVERGENCE_HISTORICAL_COMMIT: &str = "fbde42a6c26eafe895f9bb6eb60bfaf02a401a4b";
+const DIVERGENCE_CURRENT_TARGET_COMMIT: &str = "e3f64910206b41a393c097b87137277d733772df";
+const DIVERGENCE_TS_COMMIT: &str = "1d02b19555f256ecb9f7df5a47048425c549a6d7";
+const DIVERGENCE_RUST_ADMISSION_COMMIT: &str = "5268b19d96adb5729e207c603d6200085e180a54";
+const DIVERGENCE_RUST_CONSTRUCTOR_COMMIT: &str = "4b7a039f8b11c672983a9922f040fc088b28069d";
+const DIVERGENCE_HISTORICAL_VERIFIED_ON: &str = "2026-06-11";
+const DIVERGENCE_CURRENT_RECORDED_ON: &str = "2026-12-01";
+
+const DIVERGENCE_ENTRY_RECORD_ID: &str = "records-write-recordid-author";
+const DIVERGENCE_ENTRY_CONTEXT_ID: &str = "records-write-contextid-todo";
+
+const DIVERGENCE_DESCRIPTOR_CID: &str =
+    "bafyreidgpqe6zujtci3k7gze4dh7e7prapj3tqer6cvpzhuyzil7ju6wo4";
+const DIVERGENCE_IMPL_RECORD_ID: &str =
+    "bafyreig7m4ezumnhkzmnn6gvlxm63lqm63rppi5pt67shyyke7jaasabxa";
+const DIVERGENCE_HISTORICAL_RECORD_ID: &str =
+    "bafyreicroejdjo7rmrvzohxukhwzefknntzgdhxqxkorbsutqlidm5p7di";
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DivergenceLedger {
     schema_version: u64,
     oracle: String,
+    archival: DivergenceArchival,
+    source: DivergenceSource,
+    verification: DivergenceVerification,
     entries: Vec<DivergenceEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DivergenceArchival {
+    status: String,
+    recorded_on: String,
+    statement: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DivergenceSource {
+    spec: DivergenceHistoricalSource,
+    current_target: DivergenceCurrentTarget,
+    observation: DivergenceObservation,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DivergenceHistoricalSource {
+    organization: String,
+    repository: String,
+    commit: String,
+    verified_on: String,
+    anchors: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DivergenceCurrentTarget {
+    repository: String,
+    commit: String,
+    anchors: Vec<String>,
+    supporting_evidence: Vec<DivergenceEvidencePin>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DivergenceEvidencePin {
+    source: String,
+    repository: String,
+    commit: String,
+    anchors: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DivergenceObservation {
+    performed_on: String,
+    path: String,
+    matches_commit: String,
+    statement: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DivergenceVerification {
+    performed_on: String,
+    basis: Vec<String>,
+    current_behaviour: DivergenceCurrentBehaviour,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DivergenceCurrentBehaviour {
+    recorded_on: String,
+    repository: String,
+    commit: String,
+    anchors: Vec<String>,
+    says: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3784,6 +3873,8 @@ struct DivergenceEntry {
     #[serde(rename = "impl")]
     impl_side: DivergenceImpl,
     spec: DivergenceSpec,
+    #[serde(rename = "currentTarget")]
+    current_target: DivergenceEntryTarget,
     proof: DivergenceProof,
     disposition: String,
     upstream: Option<Value>,
@@ -3792,7 +3883,6 @@ struct DivergenceEntry {
 #[derive(Debug, Deserialize)]
 struct DivergenceImpl {
     behavior: String,
-    #[allow(dead_code)]
     #[serde(rename = "ref")]
     reference: String,
 }
@@ -3801,9 +3891,21 @@ struct DivergenceImpl {
 struct DivergenceSpec {
     says: String,
     class: String,
-    #[allow(dead_code)]
     #[serde(rename = "ref")]
     reference: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DivergenceEntryTarget {
+    status: String,
+    formula: String,
+    anchors: Vec<String>,
+    typescript_anchors: Vec<String>,
+    rust_anchors: Vec<String>,
+    note: String,
+    current_behaviour: Option<String>,
+    historical_behaviour_note: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3819,168 +3921,554 @@ struct DivergenceProof {
     spec_record_id: Option<String>,
 }
 
-fn load_divergence_ledger() -> DivergenceLedger {
-    let path = fixtures_root()
+fn divergence_ledger_path() -> PathBuf {
+    fixtures_root()
         .join("spec")
         .join("divergence")
-        .join("ledger.json");
-    let ledger = read_json::<DivergenceLedger>(&path);
-    assert_eq!(ledger.schema_version, 1, "divergence ledger schema version");
-    assert_eq!(
-        ledger.oracle, "spec",
-        "divergence ledger must declare oracle=spec"
-    );
-    ledger
+        .join("ledger.json")
 }
 
-#[test]
-fn ledger_divergences_still_hold() {
-    let ledger = load_divergence_ledger();
+fn divergence_ledger_value() -> Value {
+    read_json::<Value>(&divergence_ledger_path())
+}
 
-    // Every seeded RecordsWrite-ID divergence must be present and well-formed.
-    // entryId is no longer a standalone entry: the spec DOES define it (by
-    // reference to the Record ID Generation Process), so it folds into the
-    // recordId entry. The former contextId protocol-guard entry
-    // (`records-write-contextid-protocol-guard`) was retired once the impl was
-    // realigned to upstream's `descriptor.protocol` gate — it is no longer a
-    // divergence.
-    let expected_ids = [
-        "records-write-recordid-author",
-        "records-write-contextid-todo",
-    ];
+fn divergence_entry_mut<'a>(value: &'a mut Value, id: &str) -> &'a mut Value {
+    value["entries"]
+        .as_array_mut()
+        .expect("divergence ledger entries")
+        .iter_mut()
+        .find(|entry| entry["id"].as_str() == Some(id))
+        .expect("divergence ledger entry")
+}
+
+fn require_divergence_anchors(
+    anchors: &[String],
+    expected: &[&str],
+    context: &str,
+) -> Result<(), String> {
+    if anchors.is_empty() {
+        return Err(format!("{context} must declare source anchors"));
+    }
+    for expected_anchor in expected {
+        if !anchors.iter().any(|anchor| anchor == expected_anchor) {
+            return Err(format!("{context} must include anchor {expected_anchor}"));
+        }
+    }
+    Ok(())
+}
+
+fn require_divergence_evidence(
+    evidence: &[DivergenceEvidencePin],
+    source: &str,
+    repository: &str,
+    commit: &str,
+) -> Result<(), String> {
+    let pin = evidence
+        .iter()
+        .find(|pin| pin.source == source)
+        .ok_or_else(|| format!("currentTarget supportingEvidence must include source {source}"))?;
+    if pin.repository != repository {
+        return Err(format!(
+            "currentTarget supportingEvidence {source} repository must be {repository}"
+        ));
+    }
+    if pin.commit != commit {
+        return Err(format!(
+            "currentTarget supportingEvidence {source} commit must be {commit}"
+        ));
+    }
+    require_divergence_anchors(&pin.anchors, &[], &format!("supportingEvidence {source}"))
+}
+
+fn validate_divergence_ledger(value: &Value) -> Result<DivergenceLedger, String> {
+    let ledger: DivergenceLedger = serde_json::from_value(value.clone())
+        .map_err(|error| format!("divergence ledger shape: {error}"))?;
+
+    if ledger.schema_version != 2 {
+        return Err(format!(
+            "divergence ledger schemaVersion must be 2, got {}",
+            ledger.schema_version
+        ));
+    }
+    if ledger.oracle != "spec" {
+        return Err("divergence ledger must declare oracle=spec".to_string());
+    }
+
+    if ledger.archival.status != "historical-provenance" {
+        return Err("divergence ledger must record historical-provenance status".to_string());
+    }
+    if ledger.archival.recorded_on != DIVERGENCE_CURRENT_RECORDED_ON {
+        return Err("divergence ledger archival date must be recorded".to_string());
+    }
+    if ledger.archival.statement.is_empty() {
+        return Err("divergence ledger archival statement must not be empty".to_string());
+    }
+
+    let historical = &ledger.source.spec;
+    if historical.organization != "Decentralized Identity Foundation" {
+        return Err("historical source organization must name DIF".to_string());
+    }
+    if historical.repository != "decentralized-identity/decentralized-web-node" {
+        return Err("historical source repository must be the DIF DWN repository".to_string());
+    }
+    if historical.commit != DIVERGENCE_HISTORICAL_COMMIT {
+        return Err(format!(
+            "historical source commit must be {DIVERGENCE_HISTORICAL_COMMIT}"
+        ));
+    }
+    if historical.verified_on != DIVERGENCE_HISTORICAL_VERIFIED_ON {
+        return Err(format!(
+            "historical source verification date must be {DIVERGENCE_HISTORICAL_VERIFIED_ON}"
+        ));
+    }
+    require_divergence_anchors(
+        &historical.anchors,
+        &[
+            "spec/spec.md:375-377",
+            "spec/spec.md:1028",
+            "spec/spec.md:1174-1178",
+            "spec/spec.md:1186",
+        ],
+        "historical source",
+    )?;
+
+    let current = &ledger.source.current_target;
+    if current.repository != "enboxorg/dwn-spec" {
+        return Err("current target repository must be the Enbox DWN draft".to_string());
+    }
+    if current.commit != DIVERGENCE_CURRENT_TARGET_COMMIT {
+        return Err(format!(
+            "current target commit must be {DIVERGENCE_CURRENT_TARGET_COMMIT}"
+        ));
+    }
+    require_divergence_anchors(
+        &current.anchors,
+        &[
+            "spec/spec.md:645-655",
+            "spec/spec.md:1151-1152",
+            "spec/spec.md:1395-1428",
+        ],
+        "current target",
+    )?;
+    if historical.commit == current.commit {
+        return Err("historical and current source identities must stay distinct".to_string());
+    }
+    require_divergence_evidence(
+        &current.supporting_evidence,
+        "typescript",
+        "enboxorg/enbox",
+        DIVERGENCE_TS_COMMIT,
+    )?;
+    require_divergence_evidence(
+        &current.supporting_evidence,
+        "rust-admission",
+        "enboxorg/enbox-rust-core",
+        DIVERGENCE_RUST_ADMISSION_COMMIT,
+    )?;
+    require_divergence_evidence(
+        &current.supporting_evidence,
+        "rust-constructor",
+        "enboxorg/enbox-rust-core",
+        DIVERGENCE_RUST_CONSTRUCTOR_COMMIT,
+    )?;
+
+    let observation = &ledger.source.observation;
+    if observation.performed_on != DIVERGENCE_CURRENT_RECORDED_ON {
+        return Err("upstream observation must record its check date".to_string());
+    }
+    if observation.path != "spec/spec.md" {
+        return Err("upstream observation must be scoped to spec/spec.md".to_string());
+    }
+    if observation.matches_commit != historical.commit {
+        return Err("upstream observation must match the historical commit".to_string());
+    }
+    if observation.statement.is_empty() {
+        return Err("upstream observation must describe its scope".to_string());
+    }
+
+    let verification = &ledger.verification;
+    if verification.performed_on != DIVERGENCE_HISTORICAL_VERIFIED_ON {
+        return Err("historical verification date must be preserved".to_string());
+    }
+    if verification.basis.len() != 4 {
+        return Err("historical verification basis must keep all recorded entries".to_string());
+    }
+    if !verification
+        .basis
+        .iter()
+        .any(|line| line.contains("fbde42a6"))
+    {
+        return Err("historical verification basis must retain the DIF commit".to_string());
+    }
+    if !verification
+        .basis
+        .iter()
+        .any(|line| line.contains("descriptor.protocol"))
+    {
+        return Err(
+            "historical verification basis must retain the dated protocol-gate record".to_string(),
+        );
+    }
+    let current_behaviour = &verification.current_behaviour;
+    if current_behaviour.recorded_on != DIVERGENCE_CURRENT_RECORDED_ON {
+        return Err("current-behaviour annotation must record its date".to_string());
+    }
+    if current_behaviour.repository != "enboxorg/enbox-rust-core"
+        || current_behaviour.commit != DIVERGENCE_RUST_ADMISSION_COMMIT
+    {
+        return Err("current-behaviour annotation must pin the Rust admission source".to_string());
+    }
+    require_divergence_anchors(
+        &current_behaviour.anchors,
+        &["crates/dwn-rs-core/src/handlers/records/common.rs:72-144"],
+        "current-behaviour annotation",
+    )?;
+    if current_behaviour.says.is_empty() {
+        return Err("current-behaviour annotation must describe current behaviour".to_string());
+    }
+
+    let expected_ids = [DIVERGENCE_ENTRY_RECORD_ID, DIVERGENCE_ENTRY_CONTEXT_ID];
     let actual_ids = ledger
         .entries
         .iter()
         .map(|entry| entry.id.as_str())
         .collect::<BTreeSet<_>>();
-    for id in expected_ids {
-        assert!(
-            actual_ids.contains(id),
-            "divergence ledger must contain entry {id}"
-        );
+    let expected_ids = expected_ids.into_iter().collect::<BTreeSet<_>>();
+    if actual_ids != expected_ids {
+        return Err(format!(
+            "divergence ledger entries must be exactly {expected_ids:?}, got {actual_ids:?}"
+        ));
     }
 
-    let mut executable_checked = 0usize;
     for entry in &ledger.entries {
-        assert!(!entry.surface.is_empty(), "{} surface", entry.id);
-        assert!(
-            !entry.impl_side.behavior.is_empty(),
-            "{} impl behavior",
-            entry.id
-        );
-        assert!(!entry.spec.says.is_empty(), "{} spec says", entry.id);
-        assert!(
-            matches!(
-                entry.spec.class.as_str(),
-                "spec-wrong" | "spec-silent" | "spec-todo" | "impl-extension"
-            ),
-            "{} spec class must be a known divergence class",
-            entry.id
-        );
-        // Spec-side entries are upstream-contribution backlog; the impl/fork
-        // divergence (impl-extension) awaits an owner decision instead.
-        let expected_disposition = if entry.spec.class == "impl-extension" {
-            "needs-owner-decision"
-        } else {
-            "contribute-upstream"
+        if entry.surface.is_empty() {
+            return Err(format!("{} surface must not be empty", entry.id));
+        }
+        if entry.impl_side.behavior.is_empty() || entry.impl_side.reference.is_empty() {
+            return Err(format!("{} impl record must be intact", entry.id));
+        }
+        if entry.spec.says.is_empty() || entry.spec.reference.is_empty() {
+            return Err(format!(
+                "{} historical spec record must be intact",
+                entry.id
+            ));
+        }
+        let expected_class = match entry.id.as_str() {
+            DIVERGENCE_ENTRY_RECORD_ID => "spec-wrong",
+            DIVERGENCE_ENTRY_CONTEXT_ID => "spec-todo",
+            other => return Err(format!("unexpected divergence entry {other}")),
         };
-        assert_eq!(
-            entry.disposition, expected_disposition,
-            "{} disposition",
-            entry.id
-        );
-        assert!(
-            entry.upstream.is_none(),
-            "{} upstream link should be null until contributed",
-            entry.id
-        );
+        if entry.spec.class != expected_class {
+            return Err(format!(
+                "{} historical class must stay {expected_class}",
+                entry.id
+            ));
+        }
+        if entry.disposition != "contribute-upstream" {
+            return Err(format!(
+                "{} historical disposition must stay contribute-upstream",
+                entry.id
+            ));
+        }
+        if entry.upstream.is_some() {
+            return Err(format!("{} upstream link must stay null", entry.id));
+        }
+        if entry.current_target.status != "aligned" {
+            return Err(format!(
+                "{} current target status must stay aligned for the scoped formula",
+                entry.id
+            ));
+        }
+        if entry.current_target.formula.is_empty() || entry.current_target.note.is_empty() {
+            return Err(format!(
+                "{} current target mapping must be complete",
+                entry.id
+            ));
+        }
+        require_divergence_anchors(
+            &entry.current_target.anchors,
+            &[],
+            &format!("{} current target", entry.id),
+        )?;
+        require_divergence_anchors(
+            &entry.current_target.typescript_anchors,
+            &[],
+            &format!("{} current target TypeScript evidence", entry.id),
+        )?;
+        require_divergence_anchors(
+            &entry.current_target.rust_anchors,
+            &[],
+            &format!("{} current target Rust evidence", entry.id),
+        )?;
+        if entry.id == DIVERGENCE_ENTRY_CONTEXT_ID {
+            if entry
+                .current_target
+                .current_behaviour
+                .as_deref()
+                .unwrap_or("")
+                .is_empty()
+            {
+                return Err(
+                    "context entry must record current behaviour beside the historical prose"
+                        .to_string(),
+                );
+            }
+            if entry
+                .current_target
+                .historical_behaviour_note
+                .as_deref()
+                .unwrap_or("")
+                .is_empty()
+            {
+                return Err(
+                    "context entry must mark impl.behavior as historical evidence".to_string(),
+                );
+            }
+        }
 
         if !entry.proof.executable {
-            // spec-silent / spec-todo: prose has no algorithm to recompute, so
-            // the ledger entry is documentation-only. Just assert it is intact.
-            assert!(
-                entry.proof.algorithm.is_none(),
-                "{} non-executable proof must not claim an algorithm",
-                entry.id
-            );
+            // spec-todo: the historical prose has no algorithm to recompute, so
+            // the entry is documentation-only. Assert it makes no false claim.
+            if entry.proof.algorithm.is_some() {
+                return Err(format!(
+                    "{} non-executable proof must not claim an algorithm",
+                    entry.id
+                ));
+            }
             continue;
         }
 
-        // Executable proof: recompute both sides with the IMPL's CID code and
-        // assert the divergence still holds, pinned to the recorded literals.
-        assert_eq!(
-            entry.proof.algorithm.as_deref(),
-            Some("recordId"),
-            "{} only the recordId algorithm is executable",
-            entry.id
-        );
+        if entry.id != DIVERGENCE_ENTRY_RECORD_ID {
+            return Err(format!("{} is not an executable proof entry", entry.id));
+        }
+        if entry.proof.algorithm.as_deref() != Some("recordId") {
+            return Err("only the recordId algorithm is executable".to_string());
+        }
         let descriptor = entry
             .proof
             .descriptor
             .as_ref()
-            .unwrap_or_else(|| panic!("{} executable proof must include descriptor", entry.id));
-        let author = entry
-            .proof
-            .author
-            .as_deref()
-            .unwrap_or_else(|| panic!("{} executable proof must include author", entry.id));
+            .ok_or_else(|| format!("{} executable proof must include descriptor", entry.id))?;
+        // Independent input pin: a coordinated regeneration of the descriptor
+        // and every derived literal must still fail this preservation control.
+        if descriptor
+            != &serde_json::json!({
+                "interface": "Records",
+                "method": "Write",
+                "messageTimestamp": "2025-01-01T00:00:06.000000Z",
+                "dateCreated": "2025-01-01T00:00:06.000000Z",
+                "dataCid": "bafyreietui4xdkiu4xvmx4fi2jivjtndbhb4drzpxomrjvd4mdz4w2avra",
+                "dataSize": 11,
+                "dataFormat": "text/plain"
+            })
+        {
+            return Err(format!(
+                "{} proof descriptor must match the pinned historical vector",
+                entry.id
+            ));
+        }
+        if entry.proof.author.as_deref() != Some("did:example:alice") {
+            return Err(format!("{} proof author must be pinned", entry.id));
+        }
+        let author = entry.proof.author.as_deref().expect("author checked");
         let descriptor_cid =
-            entry.proof.descriptor_cid.as_deref().unwrap_or_else(|| {
-                panic!("{} executable proof must include descriptorCid", entry.id)
-            });
+            entry.proof.descriptor_cid.as_deref().ok_or_else(|| {
+                format!("{} executable proof must include descriptorCid", entry.id)
+            })?;
         let expected_impl =
-            entry.proof.impl_record_id.as_deref().unwrap_or_else(|| {
-                panic!("{} executable proof must include implRecordId", entry.id)
-            });
-        let expected_spec =
-            entry.proof.spec_record_id.as_deref().unwrap_or_else(|| {
-                panic!("{} executable proof must include specRecordId", entry.id)
-            });
+            entry.proof.impl_record_id.as_deref().ok_or_else(|| {
+                format!("{} executable proof must include implRecordId", entry.id)
+            })?;
+        let expected_historical =
+            entry.proof.spec_record_id.as_deref().ok_or_else(|| {
+                format!("{} executable proof must include specRecordId", entry.id)
+            })?;
 
-        // descriptorCid the proof carries must itself be correct per the impl.
-        assert_eq!(
-            compute_cid(descriptor),
-            descriptor_cid,
-            "{} proof descriptorCid",
-            entry.id
-        );
+        if descriptor_cid != DIVERGENCE_DESCRIPTOR_CID
+            || expected_impl != DIVERGENCE_IMPL_RECORD_ID
+            || expected_historical != DIVERGENCE_HISTORICAL_RECORD_ID
+        {
+            return Err(format!(
+                "{} proof literals must stay byte-identical to the recorded evidence",
+                entry.id
+            ));
+        }
 
-        // impl recordId = CID({ ...descriptor, author }).
+        if compute_cid(descriptor) != descriptor_cid {
+            return Err(format!("{} proof descriptorCid drifted", entry.id));
+        }
         let mut impl_input = descriptor.clone();
         impl_input
             .as_object_mut()
             .expect("descriptor must be an object")
             .insert("author".to_string(), Value::String(author.to_string()));
         let impl_record_id = compute_cid(&impl_input);
+        if impl_record_id != expected_impl {
+            return Err(format!("{} impl recordId drifted", entry.id));
+        }
+        // The current Enbox target uses the same Author-inclusive formula; the
+        // recorded mapping must name that formula rather than a generic status.
+        if entry.current_target.formula != "CID({ ...descriptor, author })" {
+            return Err(format!(
+                "{} current target formula must name the Author-inclusive hash",
+                entry.id
+            ));
+        }
 
-        // spec-prose recordId = CID({ descriptorCid }) — author omitted (the bug).
-        let spec_input = serde_json::json!({ "descriptorCid": descriptor_cid });
-        let spec_record_id = compute_cid(&spec_input);
-
-        assert_eq!(
-            impl_record_id, expected_impl,
-            "{} impl recordId drifted from the recorded literal — update the ledger",
-            entry.id
-        );
-        assert_eq!(
-            spec_record_id, expected_spec,
-            "{} spec-prose recordId drifted from the recorded literal — update the ledger",
-            entry.id
-        );
-        // The whole point of the divergence: these must still differ. If this
-        // ever passes (impl == spec), upstream or the impl converged — retire it.
-        assert_ne!(
-            impl_record_id, spec_record_id,
-            "{} divergence resolved (impl recordId now equals spec-prose recordId) — retire the ledger entry",
-            entry.id
-        );
-        executable_checked += 1;
+        let historical_input = serde_json::json!({ "descriptorCid": descriptor_cid });
+        let historical_record_id = compute_cid(&historical_input);
+        if historical_record_id != expected_historical {
+            return Err(format!(
+                "{} historical DIF recordId drifted from the recorded literal",
+                entry.id
+            ));
+        }
+        if impl_record_id == historical_record_id {
+            return Err(format!(
+                "{} divergence resolved (impl recordId now equals historical DIF recordId)",
+                entry.id
+            ));
+        }
     }
 
+    Ok(ledger)
+}
+
+fn assert_divergence_ledger_rejected(value: &Value, context: &str) {
     assert!(
-        executable_checked > 0,
-        "at least one executable divergence proof must be exercised"
+        validate_divergence_ledger(value).is_err(),
+        "{context} must be rejected by divergence ledger validation"
     );
+}
+
+// Covers: DWN-REC-002
+// Covers: DWN-AUTH-001
+#[test]
+fn ledger_divergences_still_hold() {
+    let value = divergence_ledger_value();
+    let ledger = validate_divergence_ledger(&value)
+        .unwrap_or_else(|error| panic!("divergence ledger validation failed: {error}"));
+    assert_eq!(
+        ledger.entries.len(),
+        2,
+        "the two historical divergence entries must stay present"
+    );
+}
+
+#[test]
+fn ledger_validation_rejects_collapsed_source_identity() {
+    let mut value = divergence_ledger_value();
+    value["source"]["currentTarget"]["commit"] =
+        Value::String(DIVERGENCE_HISTORICAL_COMMIT.to_string());
+    assert_divergence_ledger_rejected(&value, "collapsed historical/current commit");
+}
+
+#[test]
+fn ledger_validation_rejects_missing_historical_identity() {
+    let mut value = divergence_ledger_value();
+    value["source"]["spec"]
+        .as_object_mut()
+        .expect("historical source object")
+        .remove("commit");
+    assert_divergence_ledger_rejected(&value, "missing historical commit");
+}
+
+#[test]
+fn ledger_validation_rejects_missing_historical_anchors() {
+    let mut value = divergence_ledger_value();
+    value["source"]["spec"]["anchors"] = serde_json::json!([]);
+    assert_divergence_ledger_rejected(&value, "missing historical anchors");
+}
+
+#[test]
+fn ledger_validation_rejects_omitted_author() {
+    let mut value = divergence_ledger_value();
+    divergence_entry_mut(&mut value, DIVERGENCE_ENTRY_RECORD_ID)["proof"]
+        .as_object_mut()
+        .expect("proof object")
+        .remove("author");
+    assert_divergence_ledger_rejected(&value, "omitted proof author");
+}
+
+#[test]
+fn ledger_validation_rejects_changed_proof_literal() {
+    let mut value = divergence_ledger_value();
+    divergence_entry_mut(&mut value, DIVERGENCE_ENTRY_RECORD_ID)["proof"]["implRecordId"] =
+        Value::String("bafyreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string());
+    assert_divergence_ledger_rejected(&value, "changed proof literal");
+}
+
+#[test]
+fn ledger_validation_rejects_coordinated_proof_regeneration() {
+    let mut value = divergence_ledger_value();
+    let entry = divergence_entry_mut(&mut value, DIVERGENCE_ENTRY_RECORD_ID);
+    let proof = entry["proof"].as_object_mut().expect("proof object");
+    let mut descriptor = proof["descriptor"].clone();
+    descriptor["dataSize"] = Value::from(12);
+    let descriptor_cid = compute_cid(&descriptor);
+    let mut impl_input = descriptor.clone();
+    impl_input
+        .as_object_mut()
+        .expect("descriptor object")
+        .insert("author".to_string(), proof["author"].clone());
+    let impl_record_id = compute_cid(&impl_input);
+    let historical_record_id = compute_cid(&serde_json::json!({ "descriptorCid": descriptor_cid }));
+    proof.insert("descriptor".to_string(), descriptor);
+    proof.insert("descriptorCid".to_string(), Value::String(descriptor_cid));
+    proof.insert("implRecordId".to_string(), Value::String(impl_record_id));
+    proof.insert(
+        "specRecordId".to_string(),
+        Value::String(historical_record_id),
+    );
+    assert_divergence_ledger_rejected(&value, "coordinated proof regeneration");
+}
+
+#[test]
+fn ledger_validation_rejects_removed_stable_entry() {
+    let mut value = divergence_ledger_value();
+    value["entries"]
+        .as_array_mut()
+        .expect("entries array")
+        .retain(|entry| entry["id"].as_str() != Some(DIVERGENCE_ENTRY_CONTEXT_ID));
+    assert_divergence_ledger_rejected(&value, "removed stable entry");
+}
+
+#[test]
+fn ledger_validation_rejects_resurrected_retired_entry() {
+    let mut value = divergence_ledger_value();
+    let mut retired = divergence_entry_mut(&mut value, DIVERGENCE_ENTRY_RECORD_ID).clone();
+    retired["id"] = Value::String("records-write-contextid-protocol-guard".to_string());
+    value["entries"]
+        .as_array_mut()
+        .expect("entries array")
+        .push(retired);
+    assert_divergence_ledger_rejected(&value, "resurrected retired entry");
+}
+
+#[test]
+fn ledger_validation_rejects_relabelled_historical_class() {
+    let mut value = divergence_ledger_value();
+    divergence_entry_mut(&mut value, DIVERGENCE_ENTRY_RECORD_ID)["spec"]["class"] =
+        Value::String("aligned".to_string());
+    assert_divergence_ledger_rejected(&value, "relabelled historical class");
+}
+
+#[test]
+fn ledger_validation_rejects_divergent_current_target_status() {
+    let mut value = divergence_ledger_value();
+    divergence_entry_mut(&mut value, DIVERGENCE_ENTRY_CONTEXT_ID)["currentTarget"]["status"] =
+        Value::String("divergent".to_string());
+    assert_divergence_ledger_rejected(&value, "divergent current-target status");
+}
+
+#[test]
+fn ledger_validation_rejects_missing_current_target_mapping() {
+    let mut value = divergence_ledger_value();
+    divergence_entry_mut(&mut value, DIVERGENCE_ENTRY_CONTEXT_ID)
+        .as_object_mut()
+        .expect("entry object")
+        .remove("currentTarget");
+    assert_divergence_ledger_rejected(&value, "missing current-target mapping");
 }
 
 // Covers: ENBOX-ENC-003
