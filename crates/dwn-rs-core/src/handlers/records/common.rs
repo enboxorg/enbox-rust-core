@@ -112,12 +112,9 @@ pub(crate) fn validate_records_write_integrity(
         })?;
     }
 
-    // `contextId` is a module-only surface: per DWN spec.md:1028 a record NOT
-    // attached to a module MUST NOT have a contextId. This consistency check
-    // therefore treats it as optional and only requires the value to agree with
-    // the signature payload (both-absent is valid here), matching upstream
-    // `validateIntegrity`. The parent-less initial-write root check below
-    // requires the deterministic value.
+    // The message `contextId` must agree with the value covered by the
+    // signature. The parent-less initial-write check below additionally requires
+    // the deterministic root value (`contextId == recordId`).
     let context_id = context_id(message);
     let signature_context_id = records_write_data_authdata.context_id.clone();
     if context_id != Some(signature_context_id) {
