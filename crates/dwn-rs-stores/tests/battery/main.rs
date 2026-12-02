@@ -12,6 +12,7 @@ mod concurrent_crash;
 mod control_repair_recovery;
 mod durable_event_log_sqlite;
 mod encryption_persistence;
+mod messages_encryption_domain;
 mod native_dwn_integration;
 mod records_context_subtree;
 mod records_convergence;

@@ -4,6 +4,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     descriptors::{Modules, Records},
+    encryption::ENCRYPTION_MODULE_URI,
     errors::EventLogError,
     permissions::PERMISSIONS_MODULE_URI,
     stores::{
@@ -196,12 +197,17 @@ pub fn permission_fingerprint_scope(module: &str) -> String {
     format!("perm:{module}")
 }
 
+pub fn encryption_fingerprint_scope(module: &str) -> String {
+    format!("enc:{module}")
+}
+
 /// Derives the fingerprint scopes affected by a message.
 ///
 /// Every message contributes to the global scope (`""`). A string-valued
-/// `module` index adds `module:<uri>`. Permission-module messages can also
-/// add `perm:<uri>` for their target module; a string-valued `tag.module`
-/// index takes precedence over `descriptor_tag_proto` when both are available.
+/// `module` index adds `module:<uri>`. Permission-module and encryption-module
+/// messages can also add `perm:<uri>` or `enc:<uri>` for the module their
+/// `module` tag names; a string-valued `tag.module` index takes precedence over
+/// `descriptor_tag_proto` when both are available.
 pub fn fingerprint_scopes(descriptor_tag_proto: Option<&str>, indexes: &KeyValues) -> Vec<String> {
     let mut scopes = vec![GLOBAL_DOMAIN.to_owned()];
 
@@ -216,6 +222,10 @@ pub fn fingerprint_scopes(descriptor_tag_proto: Option<&str>, indexes: &KeyValue
     if module == PERMISSIONS_MODULE_URI {
         if let Some(tagged_module) = tagged_module {
             scopes.push(permission_fingerprint_scope(tagged_module));
+        }
+    } else if module == ENCRYPTION_MODULE_URI {
+        if let Some(tagged_module) = tagged_module {
+            scopes.push(encryption_fingerprint_scope(tagged_module));
         }
     }
 
@@ -572,6 +582,48 @@ mod tests {
             .last()
             .map(String::as_str),
             Some("perm:https://example.com/from-descriptor")
+        );
+    }
+
+    #[test]
+    fn derives_encryption_fingerprint_scope_from_the_module_tag() {
+        let mut encryption_indexes = KeyValues::new();
+        encryption_indexes.insert(
+            "module".to_string(),
+            Value::String(crate::encryption::ENCRYPTION_MODULE_URI.to_string()),
+        );
+        encryption_indexes.insert(
+            "tag.module".to_string(),
+            Value::String("https://example.com/app".to_string()),
+        );
+        assert_eq!(
+            fingerprint_scopes(None, &encryption_indexes),
+            vec![
+                "".to_string(),
+                format!("module:{}", crate::encryption::ENCRYPTION_MODULE_URI),
+                "enc:https://example.com/app".to_string(),
+            ]
+        );
+
+        // The descriptor tag supplies the fallback when the index is gone.
+        encryption_indexes.remove("tag.module");
+        assert_eq!(
+            fingerprint_scopes(
+                Some("https://example.com/from-descriptor"),
+                &encryption_indexes
+            )
+            .last()
+            .map(String::as_str),
+            Some("enc:https://example.com/from-descriptor")
+        );
+
+        // A missing tag adds no encryption domain.
+        assert_eq!(
+            fingerprint_scopes(None, &encryption_indexes),
+            vec![
+                "".to_string(),
+                format!("module:{}", crate::encryption::ENCRYPTION_MODULE_URI),
+            ]
         );
     }
 

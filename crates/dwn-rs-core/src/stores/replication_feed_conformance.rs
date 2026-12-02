@@ -14,11 +14,12 @@ use super::{
 };
 use crate::{
     descriptors::{DeleteDescriptor, Modules, Records},
+    encryption::ENCRYPTION_MODULE_URI,
     errors::{EventLogError, MessageReplicationError, MessageStoreError, StoreError},
     fields::WriteFields,
     filters::{Filter, FilterKey, Filters},
     permissions::PERMISSIONS_MODULE_URI,
-    Descriptor, Fields, Message, ProgressToken, Value,
+    Descriptor, Fields, MapValue, Message, ProgressToken, Value,
 };
 
 const TENANT: &str = "did:example:alice";
@@ -45,6 +46,8 @@ where
     eligible_message_types(&factory).await;
     fingerprints(&factory).await;
     perm_fingerprint_domain(&factory).await;
+    encryption_fingerprint_domain(&factory).await;
+    encryption_domain_lifecycle(&factory).await;
     multi_tenant_isolation(&factory).await;
     malformed_cursor_rejected(&factory).await;
     token_too_old_unreachable_without_retention(&factory).await;
@@ -834,6 +837,250 @@ where
             .expect("unrelated perm fingerprint"),
         Fingerprint::default()
     );
+}
+
+/// A feed-eligible RecordsWrite in the encryption module with the given tags.
+fn tagged_write_message(
+    module: &str,
+    module_path: &str,
+    tags: Option<MapValue>,
+    timestamp: &str,
+) -> Message<Descriptor> {
+    let timestamp = timestamp.parse().expect("valid fixture timestamp");
+    let descriptor = crate::descriptors::records::WriteDescriptor {
+        module: module.to_string(),
+        module_path: module_path.to_string(),
+        recipient: None,
+        schema: None,
+        tags,
+        parent_id: None,
+        data_cid: "bafkreighhqlnlu3xumutodqyjeg6dkd6bhuhqydnemkjgoyn7eveukkfai".to_string(),
+        data_size: 0,
+        date_created: timestamp,
+        message_timestamp: timestamp,
+        published: None,
+        date_published: None,
+        data_format: "application/json".to_string(),
+        permission_grant_id: None,
+        squash: None,
+    };
+    Message {
+        descriptor: Descriptor::Records(Box::new(Records::Write(Box::new(descriptor)))),
+        fields: Fields::Write(WriteFields {
+            record_id: Some(format!("record-{module_path}-{timestamp}")),
+            context_id: Some(format!("record-{module_path}-{timestamp}")),
+            ..Default::default()
+        }),
+    }
+}
+
+fn module_tag(value: Value) -> MapValue {
+    MapValue::from([("module".to_string(), value)])
+}
+
+async fn read_domain_fingerprint<S>(store: &S, scope: &str) -> Fingerprint
+where
+    S: ReplicationFeedReader,
+{
+    store
+        .fingerprint(TENANT, std::slice::from_ref(&scope.to_string()))
+        .await
+        .expect("domain fingerprint")
+}
+
+async fn encryption_fingerprint_domain<S, F, Fut>(factory: &F)
+where
+    S: MessageStore + ReplicationFeedReader,
+    F: Fn() -> Fut,
+    Fut: Future<Output = S>,
+{
+    // Covers: DWN-REC-005, DWN-SYNC-001
+    let store = new_store(factory).await;
+    let target = "https://example.com/app";
+    let delivery = tagged_write_message(
+        ENCRYPTION_MODULE_URI,
+        "grantKey",
+        Some(module_tag(Value::String(target.to_string()))),
+        "2025-01-01T00:00:00Z",
+    );
+    // Missing and non-string `module` tags add no encryption domain.
+    for tags in [
+        None,
+        Some(module_tag(Value::Bool(true))),
+        Some(MapValue::from([(
+            "modulePath".to_string(),
+            Value::String("grantKey".to_string()),
+        )])),
+    ] {
+        let message = tagged_write_message(
+            ENCRYPTION_MODULE_URI,
+            "grantKey",
+            tags,
+            "2025-01-01T00:00:01Z",
+        );
+        let message_cid = cid(&message);
+        store
+            .put(
+                TENANT,
+                message,
+                indexes(Some(ENCRYPTION_MODULE_URI), None, "untagged"),
+            )
+            .await
+            .expect("untagged delivery put");
+
+        assert_eq!(
+            store
+                .fingerprint(TENANT, &[format!("enc:{target}")])
+                .await
+                .expect("encryption module fingerprint"),
+            Fingerprint::default(),
+            "the untagged delivery must not contribute"
+        );
+        store.delete(TENANT, &message_cid).await.expect("delete");
+    }
+
+    let delivery_cid = cid(&delivery);
+    store
+        .put(
+            TENANT,
+            delivery,
+            indexes(Some(ENCRYPTION_MODULE_URI), None, "delivery"),
+        )
+        .await
+        .expect("encrypted delivery put");
+
+    let contribution = cid_contribution(&delivery_cid);
+    for scope in [
+        "".to_string(),
+        format!("module:{ENCRYPTION_MODULE_URI}"),
+        format!("enc:{target}"),
+    ] {
+        assert_eq!(
+            store
+                .fingerprint(TENANT, std::slice::from_ref(&scope))
+                .await
+                .expect("encryption-domain fingerprint"),
+            contribution,
+            "scope {scope} must carry the delivery contribution"
+        );
+    }
+    assert_eq!(
+        store
+            .fingerprint(TENANT, &[format!("enc:{}", "https://example.com/other")])
+            .await
+            .expect("unrelated encryption domain"),
+        Fingerprint::default()
+    );
+
+    // Application-local control records never reach `enc:`.
+    let control = tagged_write_message(
+        target,
+        "$encryption/audience",
+        Some(module_tag(Value::String(target.to_string()))),
+        "2025-01-01T00:00:02Z",
+    );
+    store
+        .put(
+            TENANT,
+            control,
+            indexes(Some(target), None, "application-control"),
+        )
+        .await
+        .expect("application control put");
+    assert_eq!(
+        store
+            .fingerprint(TENANT, &[format!("enc:{target}")])
+            .await
+            .expect("encryption domain after application control"),
+        contribution
+    );
+}
+
+async fn encryption_domain_lifecycle<S, F, Fut>(factory: &F)
+where
+    S: MessageStore + ReplicationFeedReader,
+    F: Fn() -> Fut,
+    Fut: Future<Output = S>,
+{
+    // Covers: DWN-REC-004, DWN-REC-007
+    let store = new_store(factory).await;
+    let target = "https://example.com/app";
+    let delivery = tagged_write_message(
+        ENCRYPTION_MODULE_URI,
+        "grantKey",
+        Some(module_tag(Value::String(target.to_string()))),
+        "2025-01-01T00:00:00Z",
+    );
+    let delivery_cid = cid(&delivery);
+    let delivery_indexes = indexes(Some(ENCRYPTION_MODULE_URI), None, "delivery");
+    store
+        .put(TENANT, delivery.clone(), delivery_indexes.clone())
+        .await
+        .expect("delivery put");
+    let contribution = cid_contribution(&delivery_cid);
+    let scope = format!("enc:{target}");
+
+    // Same-CID data completion adds no second contribution.
+    let Fields::Write(mut completed_fields) = delivery.fields.clone() else {
+        panic!("delivery fixture must carry write fields");
+    };
+    completed_fields.encoded_data = Some("ZGF0YQ".to_string());
+    let completed = Message {
+        descriptor: delivery.descriptor.clone(),
+        fields: Fields::Write(completed_fields),
+    };
+    assert_eq!(cid(&completed), delivery_cid);
+    store
+        .put(TENANT, completed, delivery_indexes.clone())
+        .await
+        .expect("same-CID data completion");
+    assert_eq!(read_domain_fingerprint(&store, &scope).await, contribution);
+
+    // An index-only replacement that would change the domain set is rejected.
+    let mut mutated = delivery_indexes.clone();
+    mutated.insert(
+        "tag.module".to_string(),
+        Value::String("https://example.com/other".to_string()),
+    );
+    assert!(matches!(
+        store.put(TENANT, delivery.clone(), mutated).await,
+        Err(MessageStoreError::StoreError(StoreError::ReplicationError(
+            MessageReplicationError::FingerprintScopesMismatch
+        )))
+    ));
+    assert_eq!(read_domain_fingerprint(&store, &scope).await, contribution);
+
+    // Removal is exactly self-inverse.
+    store
+        .delete(TENANT, &delivery_cid)
+        .await
+        .expect("delete delivery");
+    assert_eq!(
+        read_domain_fingerprint(&store, &scope).await,
+        Fingerprint::default()
+    );
+
+    // Reverse arrival order converges on the same domain aggregate.
+    let second = tagged_write_message(
+        ENCRYPTION_MODULE_URI,
+        "wrappedGrantKey",
+        Some(module_tag(Value::String(target.to_string()))),
+        "2025-01-01T00:00:03Z",
+    );
+    let second_cid = cid(&second);
+    let second_indexes = indexes(Some(ENCRYPTION_MODULE_URI), None, "second");
+    store
+        .put(TENANT, second.clone(), second_indexes.clone())
+        .await
+        .expect("second put");
+    store
+        .put(TENANT, delivery.clone(), delivery_indexes.clone())
+        .await
+        .expect("first put, reversed order");
+
+    let mut expected = contribution;
+    xor_in_place(&mut expected, &cid_contribution(&second_cid));
+    assert_eq!(read_domain_fingerprint(&store, &scope).await, expected);
 }
 
 async fn multi_tenant_isolation<S, F, Fut>(factory: &F)

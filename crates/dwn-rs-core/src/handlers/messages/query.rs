@@ -5,6 +5,7 @@ use crate::auth::resolver::DidResolver;
 use crate::descriptors::messages::record_id;
 use crate::descriptors::records::strip_encoded_data;
 use crate::descriptors::Records;
+use crate::encryption::ENCRYPTION_MODULE_URI;
 use crate::handlers::messages::authorization::{
     authorize_query_or_subscribe, MessageAuthorizationKind, QueryAuthorization,
 };
@@ -13,7 +14,8 @@ use crate::handlers::records::common::fetch_initial_write_message;
 use crate::permissions::{AuthorizationValidationError, PERMISSIONS_MODULE_URI};
 use crate::replies::messages::{Query, QueryEntry};
 use crate::stores::replication_feed_reader::{
-    module_fingerprint_scope, permission_fingerprint_scope, GLOBAL_DOMAIN,
+    encryption_fingerprint_scope, module_fingerprint_scope, permission_fingerprint_scope,
+    GLOBAL_DOMAIN,
 };
 use crate::stores::{EventLogEntry, EventLogReadOptions, MessageStore, ReplicationFeedReader};
 use crate::{
@@ -299,17 +301,21 @@ pub(crate) fn query_fingerprint_scopes(
 
         let module = filter.module.as_deref()?;
 
-        if module.is_empty() || module == PERMISSIONS_MODULE_URI {
+        // A filter naming a core module directly cannot be described by the
+        // tagged domains that module contributes, so its coverage is unknown.
+        if module.is_empty() || module == PERMISSIONS_MODULE_URI || module == ENCRYPTION_MODULE_URI
+        {
             return None;
         }
 
         modules.insert(module.to_string());
     }
 
-    let mut scopes = Vec::with_capacity(modules.len() * 2);
+    let mut scopes = Vec::with_capacity(modules.len() * 3);
     for module in modules {
         scopes.push(module_fingerprint_scope(&module));
         scopes.push(permission_fingerprint_scope(&module));
+        scopes.push(encryption_fingerprint_scope(&module));
     }
 
     Some(scopes)
@@ -837,7 +843,7 @@ mod tests {
     }
 
     #[test]
-    fn module_only_filters_include_module_and_permission_domains() {
+    fn module_only_filters_include_tagged_core_module_domains() {
         assert_eq!(
             query_fingerprint_scopes(&[
                 module_filter("https://example.com/zeta"),
@@ -847,21 +853,29 @@ mod tests {
             Some(vec![
                 "module:https://example.com/alpha".to_string(),
                 "perm:https://example.com/alpha".to_string(),
+                "enc:https://example.com/alpha".to_string(),
                 "module:https://example.com/zeta".to_string(),
                 "perm:https://example.com/zeta".to_string(),
+                "enc:https://example.com/zeta".to_string(),
             ])
         );
     }
 
     #[test]
-    fn explicit_core_module_has_no_fingerprint() {
-        assert_eq!(
-            query_fingerprint_scopes(&[
-                module_filter("https://example.com/notes"),
-                module_filter(PERMISSIONS_MODULE_URI),
-            ]),
-            None
-        );
+    fn explicit_core_modules_have_no_fingerprint() {
+        for core_module in [PERMISSIONS_MODULE_URI, ENCRYPTION_MODULE_URI] {
+            assert_eq!(
+                query_fingerprint_scopes(&[
+                    module_filter("https://example.com/notes"),
+                    module_filter(core_module),
+                ]),
+                None
+            );
+            assert_eq!(
+                query_fingerprint_scopes(&[module_filter(core_module)]),
+                None
+            );
+        }
     }
 
     #[test]

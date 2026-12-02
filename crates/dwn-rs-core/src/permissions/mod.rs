@@ -8,6 +8,7 @@ use crate::auth::jws::{
     RecordsWriteAuthorizationPayloadData,
 };
 use crate::descriptors::RECORDS;
+use crate::encryption::ENCRYPTION_MODULE_URI;
 pub use crate::permissions::errors::AuthorizationValidationError;
 pub use crate::permissions::errors::DelegationSide;
 use crate::permissions::errors::{
@@ -285,54 +286,121 @@ impl ValidatedMessagesGrantSet {
         self.grants.iter().any(|grant| grant.scope.is_unscoped())
     }
 
-    async fn covers_message<MS: MessageStore + Sync>(
+    /// Whether a filter is only matched by subtree grants.
+    ///
+    /// Returns `None` when no grant matches the filter at all. Any matching
+    /// unscoped or module-root grant makes the filter a full-access target.
+    fn filter_metadata_only(&self, filter: &MessagesFilter) -> Option<bool> {
+        let target: ModuleScopeTarget<'_> = filter.into();
+        let mut matched = false;
+        let mut metadata_only = true;
+
+        for grant in &self.grants {
+            if grant.scope.matches_module_target(&target) {
+                matched = true;
+                metadata_only &= grant.scope.is_subtree_scope();
+            }
+        }
+
+        matched.then_some(metadata_only)
+    }
+
+    /// Resolves whether any grant covers `message`, and whether every covering
+    /// grant is subtree-scoped.
+    async fn covering_access<MS: MessageStore + Sync>(
         &self,
         tenant: &str,
         message: &Message<Descriptor>,
         message_store: &MS,
-    ) -> Result<bool, PermissionError> {
-        let target = resolve_messages_scope_target(tenant, message, message_store).await?;
+    ) -> Result<Option<MessagesReadGrantAccess>, PermissionError> {
+        let ResolvedMessagesScopeTarget::Match {
+            target,
+            core_module,
+        } = resolve_messages_scope_target(tenant, message, message_store).await?
+        else {
+            return Ok(None);
+        };
 
-        Ok(self
-            .grants
-            .iter()
-            .any(|grant| grant.scope.matches_module_target(&target.as_ref())))
-    }
+        let mut covered = false;
+        let mut metadata_only = true;
 
-    async fn covers_filter(&self, filter: &MessagesFilter) -> bool {
-        let target = filter.into();
+        for grant in &self.grants {
+            // Subtree grants cannot reach core-module support records.
+            if core_module && grant.scope.is_subtree_scope() {
+                continue;
+            }
+            if grant.scope.matches_module_target(&target.as_ref()) {
+                covered = true;
+                metadata_only &= grant.scope.is_subtree_scope();
+            }
+        }
 
-        self.grants
-            .iter()
-            .any(|grant| grant.scope.matches_module_target(&target))
+        Ok(covered.then_some(if metadata_only {
+            MessagesReadGrantAccess::MetadataOnly
+        } else {
+            MessagesReadGrantAccess::Full
+        }))
     }
 }
 
+/// Resolves the scope target a message represents for grant matching.
+///
+/// Permission-module records map to their embedded scope; encryption-module
+/// records map to their `module` tag and optional `modulePath` and `contextId`
+/// tags. Records belonging to a core module are flagged so subtree grants can
+/// be excluded before target matching.
 async fn resolve_messages_scope_target<MS: MessageStore + Sync>(
     tenant: &str,
     message: &Message<Descriptor>,
     message_store: &MS,
-) -> Result<OwnedModuleScopeTarget, PermissionError> {
+) -> Result<ResolvedMessagesScopeTarget, PermissionError> {
     match &message.descriptor {
         Descriptor::Records(records) => match records.as_ref() {
             Records::Write(write) => {
                 let context_id = context_id(message);
 
-                let (module, module_path) = if write.module == PERMISSIONS_MODULE_URI {
+                if write.module == PERMISSIONS_MODULE_URI {
                     let embedded_scope =
                         get_scope_from_permission_record(tenant, message_store, message).await?;
-                    (
-                        embedded_scope.module().map(str::to_owned),
-                        embedded_scope.module_path().map(str::to_owned),
-                    )
-                } else {
-                    (Some(write.module.clone()), Some(write.module_path.clone()))
-                };
+                    let Some(module) = embedded_scope.module() else {
+                        return Ok(ResolvedMessagesScopeTarget::Unmatchable);
+                    };
+                    return Ok(ResolvedMessagesScopeTarget::Match {
+                        target: OwnedModuleScopeTarget {
+                            module: Some(module.to_string()),
+                            module_path: embedded_scope.module_path().map(str::to_owned),
+                            context_id,
+                        },
+                        core_module: true,
+                    });
+                }
 
-                Ok(OwnedModuleScopeTarget {
-                    module,
-                    module_path,
-                    context_id,
+                if write.module == ENCRYPTION_MODULE_URI {
+                    let tags = write.tags.as_ref();
+                    let Some(module) = tags.and_then(|tags| string_tag(tags, "module")) else {
+                        return Ok(ResolvedMessagesScopeTarget::Unmatchable);
+                    };
+                    return Ok(ResolvedMessagesScopeTarget::Match {
+                        target: OwnedModuleScopeTarget {
+                            module: Some(module.to_string()),
+                            module_path: tags
+                                .and_then(|tags| string_tag(tags, "modulePath"))
+                                .map(str::to_owned),
+                            context_id: tags
+                                .and_then(|tags| string_tag(tags, "contextId"))
+                                .map(str::to_owned),
+                        },
+                        core_module: true,
+                    });
+                }
+
+                Ok(ResolvedMessagesScopeTarget::Match {
+                    target: OwnedModuleScopeTarget {
+                        module: Some(write.module.clone()),
+                        module_path: Some(write.module_path.clone()),
+                        context_id,
+                    },
+                    core_module: false,
                 })
             }
             Records::Delete(delete) => {
@@ -348,14 +416,35 @@ async fn resolve_messages_scope_target<MS: MessageStore + Sync>(
             _ => Err(GrantError::InvalidRecordsDescriptorType.into()),
         },
         Descriptor::Modules(modules) => match modules.as_ref() {
-            Modules::Configure(configure) => Ok(OwnedModuleScopeTarget {
-                module: Some(configure.definition.module.clone()),
-                module_path: None,
-                context_id: None,
+            Modules::Configure(configure) => Ok(ResolvedMessagesScopeTarget::Match {
+                target: OwnedModuleScopeTarget {
+                    module: Some(configure.definition.module.clone()),
+                    module_path: None,
+                    context_id: None,
+                },
+                core_module: false,
             }),
             _ => Err(GrantError::InvalidModuleDescriptorType.into()),
         },
         _ => Err(GrantError::InvalidDescriptorType.into()),
+    }
+}
+
+/// The outcome of mapping a message onto a grant scope target.
+enum ResolvedMessagesScopeTarget {
+    /// The message has no scope target any grant can match.
+    Unmatchable,
+    /// The message is described by this target.
+    Match {
+        target: OwnedModuleScopeTarget,
+        core_module: bool,
+    },
+}
+
+fn string_tag<'a>(tags: &'a BTreeMap<String, Value>, key: &str) -> Option<&'a str> {
+    match tags.get(key) {
+        Some(Value::String(value)) => Some(value.as_str()),
+        _ => None,
     }
 }
 
@@ -1394,18 +1483,14 @@ where
         fetch_and_validate_messages_grants(tenant, messages_read_message, auth, message_store)
             .await?;
 
-    if !permission_grants
-        .covers_message(tenant, message_to_read, message_store)
+    let Some(access) = permission_grants
+        .covering_access(tenant, message_to_read, message_store)
         .await?
-    {
+    else {
         return Err(GrantError::OutsideScope.into());
-    }
+    };
 
-    if permission_grants.has_unscoped_grants() {
-        Ok(MessagesReadGrantAccess::Full)
-    } else {
-        Ok(MessagesReadGrantAccess::MetadataOnly)
-    }
+    Ok(access)
 }
 
 pub async fn authorize_messages_subscribe_and_query<MessageStore>(
@@ -1438,15 +1523,25 @@ pub(crate) async fn authorize_messages_filter_scope(
         });
     }
 
+    let mut metadata_only = false;
     for filter in filters {
-        if !permission_grants.covers_filter(filter).await {
+        let Some(filter_metadata_only) = permission_grants.filter_metadata_only(filter) else {
+            return Err(GrantError::OutsideScope.into());
+        };
+
+        // Subtree grants cannot reach a core module's support records.
+        if filter_metadata_only && filter.module.as_deref().is_some_and(is_core_module_uri) {
             return Err(GrantError::OutsideScope.into());
         }
+
+        metadata_only |= filter_metadata_only;
     }
 
-    Ok(MessagesGrantAccess {
-        metadata_only: !permission_grants.has_unscoped_grants(),
-    })
+    Ok(MessagesGrantAccess { metadata_only })
+}
+
+fn is_core_module_uri(module: &str) -> bool {
+    module == PERMISSIONS_MODULE_URI || module == ENCRYPTION_MODULE_URI
 }
 
 /// Authorizes an embedded author-delegated grant for a MessagesQuery or
@@ -2155,33 +2250,63 @@ mod tests {
             }
         );
 
-        let scoped = ValidatedMessagesGrantSet {
+        // A module-root grant covers the whole module and keeps full access.
+        let module_root = ValidatedMessagesGrantSet {
             grants: vec![messages_grant(
-                "scoped-a",
+                "module-root-a",
                 Some("https://example.com/a"),
                 None,
             )],
         };
-        assert!(authorize_messages_filter_scope(&scoped, &[]).await.is_err());
+        assert!(authorize_messages_filter_scope(&module_root, &[])
+            .await
+            .is_err());
         assert_eq!(
-            authorize_messages_filter_scope(&scoped, &[messages_filter("https://example.com/a")],)
+            authorize_messages_filter_scope(
+                &module_root,
+                &[messages_filter("https://example.com/a")],
+            )
+            .await
+            .unwrap(),
+            MessagesGrantAccess {
+                metadata_only: false
+            }
+        );
+        assert!(authorize_messages_filter_scope(
+            &module_root,
+            &[messages_filter("https://example.com/b")],
+        )
+        .await
+        .is_err());
+
+        // A subtree grant reaches only its own subtree and stays metadata-only.
+        let subtree = ValidatedMessagesGrantSet {
+            grants: vec![messages_grant(
+                "subtree-a",
+                Some("https://example.com/a"),
+                Some(MessagesSelector::ModulePath(ModulePath(
+                    "thread/message".to_string(),
+                ))),
+            )],
+        };
+        let subtree_filter = MessagesFilter {
+            module: Some("https://example.com/a".to_string()),
+            module_path: Some("thread/message/1".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            authorize_messages_filter_scope(&subtree, &[subtree_filter])
                 .await
                 .unwrap(),
             MessagesGrantAccess {
                 metadata_only: true
             }
         );
-        assert!(authorize_messages_filter_scope(
-            &scoped,
-            &[messages_filter("https://example.com/b")],
-        )
-        .await
-        .is_err());
 
         let separately_covered = ValidatedMessagesGrantSet {
             grants: vec![
-                messages_grant("scoped-a", Some("https://example.com/a"), None),
-                messages_grant("scoped-b", Some("https://example.com/b"), None),
+                messages_grant("module-root-a", Some("https://example.com/a"), None),
+                messages_grant("module-root-b", Some("https://example.com/b"), None),
             ],
         };
         assert_eq!(
@@ -2195,7 +2320,7 @@ mod tests {
             .await
             .unwrap(),
             MessagesGrantAccess {
-                metadata_only: true
+                metadata_only: false
             }
         );
         assert!(authorize_messages_filter_scope(
@@ -2208,20 +2333,75 @@ mod tests {
         .await
         .is_err());
 
+        // One subtree-only filter makes the whole request metadata-only.
         let mixed = ValidatedMessagesGrantSet {
             grants: vec![
-                messages_grant("scoped", Some("https://example.com/a"), None),
-                messages_grant("unscoped", None, None),
+                messages_grant("module-root-a", Some("https://example.com/a"), None),
+                messages_grant(
+                    "subtree-b",
+                    Some("https://example.com/b"),
+                    Some(MessagesSelector::ModulePath(ModulePath(
+                        "thread".to_string(),
+                    ))),
+                ),
             ],
         };
         assert_eq!(
-            authorize_messages_filter_scope(&mixed, &[messages_filter("https://example.com/a")],)
-                .await
-                .unwrap(),
+            authorize_messages_filter_scope(
+                &mixed,
+                &[
+                    messages_filter("https://example.com/a"),
+                    MessagesFilter {
+                        module: Some("https://example.com/b".to_string()),
+                        module_path: Some("thread".to_string()),
+                        ..Default::default()
+                    },
+                ],
+            )
+            .await
+            .unwrap(),
+            MessagesGrantAccess {
+                metadata_only: true
+            }
+        );
+
+        // A non-subtree grant matching the same filter restores full access.
+        let mixed_same_module = ValidatedMessagesGrantSet {
+            grants: vec![
+                messages_grant("module-root-a", Some("https://example.com/a"), None),
+                messages_grant(
+                    "subtree-a",
+                    Some("https://example.com/a"),
+                    Some(MessagesSelector::ModulePath(ModulePath(
+                        "thread".to_string(),
+                    ))),
+                ),
+            ],
+        };
+        assert_eq!(
+            authorize_messages_filter_scope(
+                &mixed_same_module,
+                &[MessagesFilter {
+                    module: Some("https://example.com/a".to_string()),
+                    module_path: Some("thread".to_string()),
+                    ..Default::default()
+                }],
+            )
+            .await
+            .unwrap(),
             MessagesGrantAccess {
                 metadata_only: false
             }
         );
+
+        // Subtree grants cannot authorize core-module support records.
+        for core_module in [PERMISSIONS_MODULE_URI, ENCRYPTION_MODULE_URI] {
+            assert!(
+                authorize_messages_filter_scope(&subtree, &[messages_filter(core_module)])
+                    .await
+                    .is_err()
+            );
+        }
     }
 
     #[tokio::test]
@@ -2252,6 +2432,173 @@ mod tests {
         assert!(authorize_messages_filter_scope(&grants, &[uncovered])
             .await
             .is_err());
+    }
+
+    fn grant_set(grants: Vec<PermissionGrant>) -> ValidatedMessagesGrantSet {
+        ValidatedMessagesGrantSet { grants }
+    }
+
+    fn encryption_delivery(tags: serde_json::Value) -> Message<Descriptor> {
+        serde_json::from_value(serde_json::json!({
+            "descriptor": {
+                "interface": "Records",
+                "method": "Write",
+                "messageTimestamp": "2025-01-01T00:00:00.000000Z",
+                "dateCreated": "2025-01-01T00:00:00.000000Z",
+                "dataCid": "bafkreighhqlnlu3xumutodqyjeg6dkd6bhuhqydnemkjgoyn7eveukkfai",
+                "dataSize": 0,
+                "dataFormat": "application/json",
+                "module": ENCRYPTION_MODULE_URI,
+                "modulePath": "grantKey",
+                "tags": tags,
+                "recipient": "did:example:bob"
+            },
+            "recordId": "delivery-1",
+            "contextId": "delivery-1"
+        }))
+        .expect("encryption delivery fixture")
+    }
+
+    fn modules_configure(module: &str) -> Message<Descriptor> {
+        serde_json::from_value(serde_json::json!({
+            "descriptor": {
+                "interface": "Modules",
+                "method": "Configure",
+                "messageTimestamp": "2025-01-01T00:00:00.000000Z",
+                "definition": {
+                    "module": module,
+                    "published": true,
+                    "types": { "note": {} },
+                    "structure": { "note": {} }
+                }
+            }
+        }))
+        .expect("modules configure fixture")
+    }
+
+    // Covers: DWN-AUTH-005, DWN-ENC-001
+    #[tokio::test]
+    async fn messages_read_maps_encryption_records_to_their_module_tag() {
+        let module_root = grant_set(vec![messages_grant(
+            "module-root",
+            Some("https://example.com/app"),
+            None,
+        )]);
+        let tagged = || {
+            serde_json::json!({
+                "module": "https://example.com/app",
+                "modulePath": "grantKey",
+                "contextId": "ctx-1"
+            })
+        };
+
+        assert_eq!(
+            module_root
+                .covering_access(
+                    "did:example:alice",
+                    &encryption_delivery(tagged()),
+                    &NoopMessageStore,
+                )
+                .await
+                .unwrap(),
+            Some(MessagesReadGrantAccess::Full)
+        );
+
+        for tags in [
+            serde_json::json!({"module": "https://example.com/other"}),
+            serde_json::json!({"modulePath": "grantKey"}),
+            serde_json::json!({"module": true}),
+            serde_json::json!({"module": 7}),
+        ] {
+            assert_eq!(
+                module_root
+                    .covering_access(
+                        "did:example:alice",
+                        &encryption_delivery(tags),
+                        &NoopMessageStore,
+                    )
+                    .await
+                    .unwrap(),
+                None,
+                "only a string module tag inside the grant's module covers a delivery"
+            );
+        }
+
+        // A subtree grant never reaches core-module support records, even when
+        // every tag would otherwise match.
+        let subtree = grant_set(vec![messages_grant(
+            "subtree",
+            Some("https://example.com/app"),
+            Some(MessagesSelector::ModulePath(ModulePath(
+                "grantKey".to_string(),
+            ))),
+        )]);
+        assert_eq!(
+            subtree
+                .covering_access(
+                    "did:example:alice",
+                    &encryption_delivery(tagged()),
+                    &NoopMessageStore,
+                )
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    // Covers: DWN-AUTH-005
+    #[tokio::test]
+    async fn messages_read_scopes_modules_configure_to_module_root_grants() {
+        let message = modules_configure("https://example.com/app");
+
+        for (scope, expected) in [
+            (None, Some(MessagesReadGrantAccess::Full)),
+            (
+                Some(MessagesSelector::ModulePath(ModulePath("note".to_string()))),
+                None,
+            ),
+            (
+                Some(MessagesSelector::ContextId(crate::permissions::ContextId(
+                    "ctx-1".to_string(),
+                ))),
+                None,
+            ),
+        ] {
+            let grants = grant_set(vec![messages_grant(
+                "grant",
+                Some("https://example.com/app"),
+                scope,
+            )]);
+            assert_eq!(
+                grants
+                    .covering_access("did:example:alice", &message, &NoopMessageStore)
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+
+        let unscoped = grant_set(vec![messages_grant("unscoped", None, None)]);
+        assert_eq!(
+            unscoped
+                .covering_access("did:example:alice", &message, &NoopMessageStore)
+                .await
+                .unwrap(),
+            Some(MessagesReadGrantAccess::Full)
+        );
+
+        let other_module = grant_set(vec![messages_grant(
+            "other",
+            Some("https://example.com/other"),
+            None,
+        )]);
+        assert_eq!(
+            other_module
+                .covering_access("did:example:alice", &message, &NoopMessageStore)
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     fn delegated_subscribe_message(filters: Vec<MessagesFilter>) -> Message<Descriptor> {
@@ -2317,10 +2664,21 @@ mod tests {
             })
         );
 
-        let scoped_grant = messages_grant("scoped", Some("https://example.com/a"), None);
+        let scoped_grant = messages_grant(
+            "subtree",
+            Some("https://example.com/a"),
+            Some(MessagesSelector::ModulePath(ModulePath(
+                "thread/message".to_string(),
+            ))),
+        );
+        let subtree_filter = MessagesFilter {
+            module: Some("https://example.com/a".to_string()),
+            module_path: Some("thread/message".to_string()),
+            ..Default::default()
+        };
         let metadata = authorize_delegated_messages_subscribe_and_query(
-            &message,
-            &[filter],
+            &delegated_subscribe_message(vec![subtree_filter.clone()]),
+            &[subtree_filter],
             &delegated_auth(Some(scoped_grant.clone())),
             &NoopMessageStore,
         )
@@ -2330,6 +2688,21 @@ mod tests {
             metadata,
             Some(MessagesGrantAccess {
                 metadata_only: true
+            })
+        );
+
+        let module_root_grant = messages_grant("module-root", Some("https://example.com/a"), None);
+        assert_eq!(
+            authorize_delegated_messages_subscribe_and_query(
+                &message,
+                &[filter],
+                &delegated_auth(Some(module_root_grant)),
+                &NoopMessageStore,
+            )
+            .await
+            .unwrap(),
+            Some(MessagesGrantAccess {
+                metadata_only: false
             })
         );
 
