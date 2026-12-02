@@ -667,3 +667,670 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod feed_tests {
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+    use crate::cid::generate_dag_pb_cid_from_bytes;
+    use crate::encryption::{ENCRYPTION_MODULE_GRANT_KEY_PATH, ENCRYPTION_MODULE_URI};
+    use crate::handlers::messages::query::query_fingerprint_scopes;
+    use crate::permissions::{PERMISSIONS_GRANT_PATH, PERMISSIONS_MODULE_URI};
+    use crate::stores::durable_event_log::DurableEventLog;
+    use crate::stores::memory::MemoryMessageStore;
+    use crate::stores::replication_feed_reader::cid_contribution;
+    use crate::stores::wake::InProcessWakeBus;
+    use crate::stores::write_resolver::MessageStoreInitialWriteResolver;
+    use crate::stores::{EventLog, SubscriptionMessage};
+    use crate::testing::{bob_signer, signed_write_message, test_resolver, test_signer, WriteSpec};
+    use crate::{message_filters, Descriptor, MapValue, Message, Value};
+    use base64::Engine as _;
+
+    const APP: &str = "https://example.com/app";
+    const FEED_TENANT: &str = "did:example:alice";
+    const GRANTEE: &str = "did:example:bob";
+
+    struct Feed {
+        store: MemoryMessageStore,
+        event_log: DurableEventLog<MemoryMessageStore, InProcessWakeBus>,
+    }
+
+    impl Feed {
+        async fn new() -> Self {
+            let bus = InProcessWakeBus::new();
+            let store = MemoryMessageStore::default().with_waker_publisher(bus.clone());
+            let resolver = Arc::new(MessageStoreInitialWriteResolver::new(Arc::new(
+                store.clone(),
+            )));
+            let mut event_log = DurableEventLog::new(store.clone(), bus, Some(resolver), None);
+            event_log.open().await.expect("event log opens");
+            Self { store, event_log }
+        }
+
+        fn handler(
+            &self,
+        ) -> MessagesSubscribeHandler<
+            MemoryMessageStore,
+            DurableEventLog<MemoryMessageStore, InProcessWakeBus>,
+            MemoryMessageStore,
+        > {
+            MessagesSubscribeHandler::new(
+                self.store.clone(),
+                self.event_log.clone(),
+                Some(self.store.clone()),
+                Some(Arc::new(test_resolver())),
+            )
+        }
+
+        async fn put(&self, message: serde_json::Value, indexes: MapValue) -> String {
+            let parsed: Message<Descriptor> =
+                serde_json::from_value(message).expect("fixture message");
+            let cid = parsed.cid().expect("fixture cid").to_string();
+            self.store
+                .put(FEED_TENANT, parsed, indexes)
+                .await
+                .expect("feed put");
+            cid
+        }
+
+        async fn put_note(&self, timestamp: &str) -> String {
+            let message = signed_write_message(WriteSpec {
+                module: APP.to_string(),
+                module_path: "note".to_string(),
+                published: Some(true),
+                ..WriteSpec::new(timestamp)
+            })
+            .await;
+            self.put(
+                message,
+                MapValue::from([
+                    (
+                        "interface".to_string(),
+                        Value::String("Records".to_string()),
+                    ),
+                    ("method".to_string(), Value::String("Write".to_string())),
+                    ("module".to_string(), Value::String(APP.to_string())),
+                    (
+                        "messageTimestamp".to_string(),
+                        Value::String(timestamp.to_string()),
+                    ),
+                    ("isLatestBaseState".to_string(), Value::Bool(true)),
+                ]),
+            )
+            .await
+        }
+
+        async fn put_configure(&self, timestamp: &str) -> String {
+            let message = serde_json::json!({
+                "descriptor": {
+                    "interface": "Modules",
+                    "method": "Configure",
+                    "messageTimestamp": timestamp,
+                    "definition": {
+                        "module": APP,
+                        "published": true,
+                        "types": { "note": {} },
+                        "structure": { "note": {} }
+                    }
+                }
+            });
+            self.put(
+                message,
+                MapValue::from([
+                    (
+                        "interface".to_string(),
+                        Value::String("Modules".to_string()),
+                    ),
+                    ("method".to_string(), Value::String("Configure".to_string())),
+                    ("module".to_string(), Value::String(APP.to_string())),
+                    (
+                        "messageTimestamp".to_string(),
+                        Value::String(timestamp.to_string()),
+                    ),
+                    ("isLatestBaseState".to_string(), Value::Bool(true)),
+                ]),
+            )
+            .await
+        }
+
+        async fn put_grant(&self, scope: serde_json::Value, timestamp: &str) -> (String, String) {
+            let data = serde_json::to_vec(&serde_json::json!({
+                "dateExpires": "2099-01-01T00:00:00.000000Z",
+                "scope": scope,
+                "delegated": true,
+            }))
+            .expect("grant data");
+            let mut message = signed_write_message(WriteSpec {
+                module: PERMISSIONS_MODULE_URI.to_string(),
+                module_path: PERMISSIONS_GRANT_PATH.to_string(),
+                recipient: Some(GRANTEE.to_string()),
+                tags: Some(MapValue::from([(
+                    "module".to_string(),
+                    Value::String(APP.to_string()),
+                )])),
+                data_cid: generate_dag_pb_cid_from_bytes(&data).to_string(),
+                data_size: data.len() as u64,
+                data_format: "application/json".to_string(),
+                ..WriteSpec::new(timestamp)
+            })
+            .await;
+            let record_id = message["recordId"]
+                .as_str()
+                .expect("grant record id")
+                .to_string();
+            // Grants carry their payload inline so `fetch_grant` can parse them.
+            message["encodedData"] =
+                serde_json::json!(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&data));
+            let cid = self
+                .put(
+                    message,
+                    MapValue::from([
+                        (
+                            "interface".to_string(),
+                            Value::String("Records".to_string()),
+                        ),
+                        ("method".to_string(), Value::String("Write".to_string())),
+                        (
+                            "module".to_string(),
+                            Value::String(PERMISSIONS_MODULE_URI.to_string()),
+                        ),
+                        (
+                            "modulePath".to_string(),
+                            Value::String(PERMISSIONS_GRANT_PATH.to_string()),
+                        ),
+                        ("recordId".to_string(), Value::String(record_id.clone())),
+                        ("tag.module".to_string(), Value::String(APP.to_string())),
+                        (
+                            "messageTimestamp".to_string(),
+                            Value::String(timestamp.to_string()),
+                        ),
+                        ("isLatestBaseState".to_string(), Value::Bool(true)),
+                    ]),
+                )
+                .await;
+            (record_id, cid)
+        }
+
+        async fn put_delivery(&self, path: &str, timestamp: &str) -> String {
+            let data = bytes::Bytes::from_static(b"delivery-blob");
+            let message = signed_write_message(WriteSpec {
+                module: ENCRYPTION_MODULE_URI.to_string(),
+                module_path: path.to_string(),
+                recipient: Some(GRANTEE.to_string()),
+                tags: Some(MapValue::from([
+                    ("grantId".to_string(), Value::String("grant-1".to_string())),
+                    ("module".to_string(), Value::String(APP.to_string())),
+                ])),
+                data_cid: generate_dag_pb_cid_from_bytes(&data).to_string(),
+                data_size: data.len() as u64,
+                ..WriteSpec::new(timestamp)
+            })
+            .await;
+            self.put(
+                message,
+                MapValue::from([
+                    (
+                        "interface".to_string(),
+                        Value::String("Records".to_string()),
+                    ),
+                    ("method".to_string(), Value::String("Write".to_string())),
+                    (
+                        "module".to_string(),
+                        Value::String(ENCRYPTION_MODULE_URI.to_string()),
+                    ),
+                    ("modulePath".to_string(), Value::String(path.to_string())),
+                    ("tag.module".to_string(), Value::String(APP.to_string())),
+                    (
+                        "messageTimestamp".to_string(),
+                        Value::String(timestamp.to_string()),
+                    ),
+                    ("isLatestBaseState".to_string(), Value::Bool(true)),
+                ]),
+            )
+            .await
+        }
+
+        async fn put_revocation(&self, grant_id: &str, timestamp: &str) -> String {
+            let message = signed_write_message(WriteSpec {
+                module: PERMISSIONS_MODULE_URI.to_string(),
+                module_path: "grant/revocation".to_string(),
+                parent_id: Some(grant_id.to_string()),
+                parent_context_id: Some(grant_id.to_string()),
+                tags: Some(MapValue::from([(
+                    "module".to_string(),
+                    Value::String(APP.to_string()),
+                )])),
+                data_cid: generate_dag_pb_cid_from_bytes(br#"{"description":"revoke"}"#)
+                    .to_string(),
+                data_size: br#"{"description":"revoke"}"#.len() as u64,
+                data_format: "application/json".to_string(),
+                ..WriteSpec::new(timestamp)
+            })
+            .await;
+            self.put(
+                message,
+                MapValue::from([
+                    (
+                        "interface".to_string(),
+                        Value::String("Records".to_string()),
+                    ),
+                    ("method".to_string(), Value::String("Write".to_string())),
+                    (
+                        "module".to_string(),
+                        Value::String(PERMISSIONS_MODULE_URI.to_string()),
+                    ),
+                    (
+                        "modulePath".to_string(),
+                        Value::String("grant/revocation".to_string()),
+                    ),
+                    ("parentId".to_string(), Value::String(grant_id.to_string())),
+                    (
+                        "messageTimestamp".to_string(),
+                        Value::String(timestamp.to_string()),
+                    ),
+                    ("isLatestBaseState".to_string(), Value::Bool(true)),
+                ]),
+            )
+            .await
+        }
+    }
+
+    async fn subscribe_message(
+        filters: Vec<message_filters::Messages>,
+        grants: Option<Vec<String>>,
+        module_role: Option<&str>,
+        signer: crate::auth::PrivateJwkSigner,
+    ) -> Message<Descriptor> {
+        subscribe_message_from(filters, grants, module_role, signer, None).await
+    }
+
+    async fn subscribe_message_from(
+        filters: Vec<message_filters::Messages>,
+        grants: Option<Vec<String>>,
+        module_role: Option<&str>,
+        signer: crate::auth::PrivateJwkSigner,
+        cursor: Option<crate::ProgressToken>,
+    ) -> Message<Descriptor> {
+        let mut descriptor = serde_json::json!({
+            "interface": "Messages",
+            "method": "Subscribe",
+            "messageTimestamp": "2025-01-02T00:00:00.000000Z",
+            "filters": filters,
+        });
+        if let Some(cursor) = &cursor {
+            descriptor["cursor"] = serde_json::to_value(cursor).expect("cursor");
+        }
+        if let Some(grants) = &grants {
+            descriptor["permissionGrantIds"] = serde_json::json!(grants);
+        }
+        let parsed: Descriptor = serde_json::from_value(descriptor).expect("subscribe descriptor");
+        let descriptor = serde_json::to_value(&parsed).expect("canonical descriptor");
+        let mut payload = serde_json::json!({
+            "descriptorCid": crate::cid::generate_cid_from_serialized(&parsed)
+                .expect("descriptor cid")
+                .to_string(),
+        });
+        if let Some(grants) = &grants {
+            payload["permissionGrantIds"] = serde_json::json!(grants);
+        }
+        if let Some(role) = module_role {
+            payload["moduleRole"] = serde_json::json!(role);
+        }
+        let signature = crate::auth::Jws::create(
+            serde_json::to_vec(&payload).expect("payload").as_slice(),
+            &[signer],
+        )
+        .await
+        .expect("signature");
+        serde_json::from_value(serde_json::json!({
+            "descriptor": descriptor,
+            "authorization": { "signature": signature },
+        }))
+        .expect("subscribe message")
+    }
+
+    fn module_filter() -> message_filters::Messages {
+        message_filters::Messages {
+            module: Some(APP.to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn collected(events: &Arc<Mutex<Vec<SubscriptionMessage>>>) -> BTreeSet<String> {
+        events
+            .lock()
+            .expect("events")
+            .iter()
+            .filter_map(|message| match message {
+                SubscriptionMessage::Event { message_cid, .. } => message_cid.clone(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn wait_for(
+        events: &Arc<Mutex<Vec<SubscriptionMessage>>>,
+        predicate: impl Fn(&SubscriptionMessage) -> bool,
+    ) -> bool {
+        for _ in 0..200 {
+            if events.lock().expect("events").iter().any(&predicate) {
+                return true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        false
+    }
+
+    async fn seed(feed: &Feed) -> (BTreeSet<String>, String) {
+        let configure = feed.put_configure("2025-01-01T00:00:00.000000Z").await;
+        let note = feed.put_note("2025-01-01T00:00:01.000000Z").await;
+        let (_, grant) = feed
+            .put_grant(
+                serde_json::json!({"interface": "Records", "method": "Read", "module": APP}),
+                "2025-01-01T00:00:02.000000Z",
+            )
+            .await;
+        let grant_key = feed
+            .put_delivery(
+                ENCRYPTION_MODULE_GRANT_KEY_PATH,
+                "2025-01-01T00:00:03.000000Z",
+            )
+            .await;
+        let wrapped = feed
+            .put_delivery(
+                crate::encryption::ENCRYPTION_MODULE_WRAPPED_GRANT_KEY_PATH,
+                "2025-01-01T00:00:04.000000Z",
+            )
+            .await;
+
+        (
+            BTreeSet::from([configure, note, grant, grant_key.clone(), wrapped]),
+            grant_key,
+        )
+    }
+
+    // Covers: ENBOX-SYNC-001, DWN-SYNC-004
+    #[tokio::test]
+    async fn replay_delivers_the_shadow_inventory_before_the_snapshot() {
+        let feed = Feed::new().await;
+        let (expected, _) = seed(&feed).await;
+
+        let events: Arc<Mutex<Vec<SubscriptionMessage>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let listener: SubscriptionListener =
+            Box::new(move |message| sink.lock().expect("events").push(message));
+
+        let epoch = feed.store.epoch().await.expect("epoch");
+        let cursor = build_token(FEED_TENANT, &epoch, 0, None);
+        let message = subscribe_message_from(
+            vec![module_filter()],
+            None,
+            None,
+            test_signer(),
+            Some(cursor),
+        )
+        .await;
+        let reply = feed
+            .handler()
+            .handle_subscribe(FEED_TENANT, &message, listener)
+            .await;
+
+        assert_eq!(
+            reply.reply.status.code, 200,
+            "{}",
+            reply.reply.status.detail
+        );
+        assert!(reply.subscription.is_some());
+        assert_eq!(
+            collected(&events),
+            expected,
+            "replay covers tagged core records"
+        );
+
+        let scopes = query_fingerprint_scopes(&[module_filter()]).expect("canonical module scopes");
+        let mut fingerprint = crate::stores::replication_feed_reader::Fingerprint::default();
+        for cid in &expected {
+            crate::stores::replication_feed_reader::xor_in_place(
+                &mut fingerprint,
+                &cid_contribution(cid),
+            );
+        }
+        assert_eq!(
+            reply.reply.reply.fingerprint.as_deref(),
+            Some(fingerprint.hex().as_str()),
+            "snapshot fingerprint matches the replayed inventory"
+        );
+        assert_eq!(
+            feed.store
+                .fingerprint(FEED_TENANT, &scopes)
+                .await
+                .expect("store fingerprint")
+                .hex(),
+            fingerprint.hex()
+        );
+        assert!(reply.reply.reply.head.is_some(), "head is observed");
+    }
+
+    // Covers: ENBOX-SYNC-001
+    #[tokio::test]
+    async fn live_commit_delivers_a_new_tagged_delivery() {
+        let feed = Feed::new().await;
+        seed(&feed).await;
+
+        let events: Arc<Mutex<Vec<SubscriptionMessage>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let listener: SubscriptionListener =
+            Box::new(move |message| sink.lock().expect("events").push(message));
+        let message = subscribe_message(vec![module_filter()], None, None, test_signer()).await;
+        let reply = feed
+            .handler()
+            .handle_subscribe(FEED_TENANT, &message, listener)
+            .await;
+        assert_eq!(reply.reply.status.code, 200);
+
+        let live = feed
+            .put_delivery(
+                crate::encryption::ENCRYPTION_MODULE_WRAPPED_GRANT_KEY_PATH,
+                "2025-01-02T00:00:00.000000Z",
+            )
+            .await;
+        assert!(
+            wait_for(&events, |message| {
+                matches!(message, SubscriptionMessage::Event { message_cid: Some(cid), .. } if cid == &live)
+            })
+            .await,
+            "live commit must reach the subscription"
+        );
+    }
+
+    // Covers: DWN-AUTH-005, ENBOX-SYNC-001
+    #[tokio::test]
+    async fn grant_authorized_subscription_replays_and_stops_after_revocation() {
+        let feed = Feed::new().await;
+        let (mut expected, _) = seed(&feed).await;
+        let (grant_id, grant_cid) = feed
+            .put_grant(
+                serde_json::json!({"interface": "Messages", "method": "Read", "module": APP}),
+                "2025-01-01T00:00:05.000000Z",
+            )
+            .await;
+        // The delegate's own grant is a tagged Permissions record in the app feed.
+        expected.insert(grant_cid);
+
+        let events: Arc<Mutex<Vec<SubscriptionMessage>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let listener: SubscriptionListener =
+            Box::new(move |message| sink.lock().expect("events").push(message));
+        let epoch = feed.store.epoch().await.expect("epoch");
+        let cursor = build_token(FEED_TENANT, &epoch, 0, None);
+        let message = subscribe_message_from(
+            vec![module_filter()],
+            Some(vec![grant_id.clone()]),
+            None,
+            bob_signer(),
+            Some(cursor),
+        )
+        .await;
+        let reply = feed
+            .handler()
+            .handle_subscribe(FEED_TENANT, &message, listener)
+            .await;
+        assert_eq!(
+            reply.reply.status.code, 200,
+            "{}",
+            reply.reply.status.detail
+        );
+        assert!(
+            reply.reply.reply.fingerprint.is_some(),
+            "grant-authorized snapshots still report a canonical fingerprint"
+        );
+        assert_eq!(collected(&events), expected);
+
+        feed.put_revocation(&grant_id, "2025-01-02T00:00:01.000000Z")
+            .await;
+        let blocked = feed
+            .put_delivery(
+                ENCRYPTION_MODULE_GRANT_KEY_PATH,
+                "2025-01-02T00:00:02.000000Z",
+            )
+            .await;
+
+        assert!(
+            wait_for(&events, |message| {
+                matches!(message, SubscriptionMessage::Error { .. })
+            })
+            .await,
+            "delivery authorization failure must terminate the subscription"
+        );
+        assert!(
+            !collected(&events).contains(&blocked),
+            "a revoked grant must not receive new commits"
+        );
+    }
+
+    fn role_module_definition() -> crate::interfaces::messages::modules::Definition {
+        let descriptor: crate::descriptors::ModulesConfigureDescriptor =
+            serde_json::from_value(serde_json::json!({
+                "interface": "Modules",
+                "method": "Configure",
+                "messageTimestamp": "2024-12-31T00:00:00.000000Z",
+                "definition": {
+                    "module": crate::handlers::messages::authorization::tests::MODULE,
+                    "published": false,
+                    "types": {
+                        "thread": {},
+                        "participant": {},
+                        "message": {}
+                    },
+                    "structure": {
+                        "thread": {
+                            "participant": { "$role": true },
+                            "message": {
+                                "$actions": [{ "role": "thread/participant", "can": ["read"] }]
+                            }
+                        }
+                    }
+                }
+            }))
+            .expect("role module descriptor");
+        descriptor.definition
+    }
+
+    // Covers: DWN-AUTH-005
+    #[tokio::test]
+    async fn role_subscription_reports_no_head_and_no_fingerprint() {
+        let feed = Feed::new().await;
+        crate::testing::put_module_definition(
+            FEED_TENANT,
+            &feed.store,
+            role_module_definition(),
+            "2024-12-31T00:00:00.000000Z",
+        )
+        .await;
+        let role: Message<Descriptor> = serde_json::from_value(serde_json::json!({
+            "descriptor": {
+                "interface": "Records",
+                "method": "Write",
+                "messageTimestamp": "2025-01-01T00:00:00.000000Z",
+                "dateCreated": "2025-01-01T00:00:00.000000Z",
+                "dataCid": "bafkreighhqlnlu3xumutodqyjeg6dkd6bhuhqydnemkjgoyn7eveukkfai",
+                "dataSize": 0,
+                "dataFormat": "application/json",
+                "module": crate::handlers::messages::authorization::tests::MODULE,
+                "modulePath": crate::handlers::messages::authorization::tests::ROLE,
+                "recipient": GRANTEE
+            },
+            "recordId": "role-record-1",
+            "contextId": "thread-1"
+        }))
+        .expect("role record");
+        feed.store
+            .put(
+                FEED_TENANT,
+                role,
+                MapValue::from([
+                    (
+                        "interface".to_string(),
+                        Value::String("Records".to_string()),
+                    ),
+                    ("method".to_string(), Value::String("Write".to_string())),
+                    (
+                        "module".to_string(),
+                        Value::String(
+                            crate::handlers::messages::authorization::tests::MODULE.to_string(),
+                        ),
+                    ),
+                    (
+                        "modulePath".to_string(),
+                        Value::String(
+                            crate::handlers::messages::authorization::tests::ROLE.to_string(),
+                        ),
+                    ),
+                    ("recipient".to_string(), Value::String(GRANTEE.to_string())),
+                    (
+                        "contextId".to_string(),
+                        Value::String("thread-1".to_string()),
+                    ),
+                    (
+                        "recordId".to_string(),
+                        Value::String("role-record-1".to_string()),
+                    ),
+                    (
+                        "messageTimestamp".to_string(),
+                        Value::String("2025-01-01T00:00:00.000000Z".to_string()),
+                    ),
+                    ("isLatestBaseState".to_string(), Value::Bool(true)),
+                ]),
+            )
+            .await
+            .expect("role record put");
+
+        let filter =
+            crate::handlers::messages::authorization::tests::exact_filter("thread/message");
+        let message =
+            subscribe_message(vec![filter], None, Some("thread/participant"), bob_signer()).await;
+
+        let events: Arc<Mutex<Vec<SubscriptionMessage>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let listener: SubscriptionListener =
+            Box::new(move |message| sink.lock().expect("events").push(message));
+        let reply = feed
+            .handler()
+            .handle_subscribe(FEED_TENANT, &message, listener)
+            .await;
+
+        assert_eq!(
+            reply.reply.status.code, 200,
+            "{}",
+            reply.reply.status.detail
+        );
+        assert!(reply.reply.reply.role_record_id.is_some());
+        assert!(
+            reply.reply.reply.head.is_none(),
+            "role subscriptions do not observe the feed head"
+        );
+        assert!(reply.reply.reply.fingerprint.is_none());
+    }
+}

@@ -26,6 +26,18 @@ impl PermissionScope {
             })
         )
     }
+
+    /// Whether this scope is narrowed below a whole module by a `modulePath`
+    /// or `contextId` selector.
+    pub fn is_subtree_scope(&self) -> bool {
+        matches!(
+            self,
+            Self::Messages(MessagesScope {
+                selector: Some(_),
+                ..
+            })
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

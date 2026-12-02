@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 use crate::descriptors::{
     Descriptor, Messages, MessagesSubscribeDescriptor, MessagesSyncDescriptor, Records,
 };
+use crate::encryption::ENCRYPTION_MODULE_URI;
 use crate::errors::EventLogError;
 use crate::filters::message_filters::Messages as MessagesFilter;
 use crate::filters::{Filter, FilterKey, Filters};
@@ -87,24 +88,24 @@ pub(crate) fn messages_filter_to_filter_maps(
 
     if include_shadow_filters {
         if let Some(module) = &filter.module {
-            let mut perm_shadow = BTreeMap::new();
-            insert_messages_string_filter(
-                &mut perm_shadow,
-                "module",
-                Some(&PERMISSIONS_MODULE_URI.to_string()),
-            );
-            perm_shadow.insert(
-                FilterKey::Tag("module".to_string()),
-                Filter::Equal(Value::String(module.clone())),
-            );
-            insert_message_range_filter(
-                &mut perm_shadow,
-                "messageTimestamp",
-                filter.message_timestamp.clone().map(Into::into),
-            );
-            result.push(perm_shadow);
-
-            // TODO(#241): add encryption-control record shadow filter for this module.
+            for core_module in [PERMISSIONS_MODULE_URI, ENCRYPTION_MODULE_URI] {
+                let mut shadow = BTreeMap::new();
+                insert_messages_string_filter(
+                    &mut shadow,
+                    "module",
+                    Some(&core_module.to_string()),
+                );
+                shadow.insert(
+                    FilterKey::Index("tag.module".to_string()),
+                    Filter::Equal(Value::String(module.clone())),
+                );
+                insert_message_range_filter(
+                    &mut shadow,
+                    "messageTimestamp",
+                    filter.message_timestamp.clone().map(Into::into),
+                );
+                result.push(shadow);
+            }
 
             let has_path_scope = filter.module_path.is_some()
                 || filter.module_path_prefix.is_some()
@@ -297,4 +298,118 @@ pub(crate) fn state_hash_hex(hash: &StateHash) -> String {
 
 pub(crate) fn store_error_reply<R: Default>(detail: String) -> Response<R> {
     Response::internal_error(detail)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::Bound;
+
+    use super::*;
+    use crate::filters::matches_filters;
+    use crate::MapValue;
+
+    fn module_filter(module: &str) -> MessagesFilter {
+        MessagesFilter {
+            module: Some(module.to_string()),
+            ..Default::default()
+        }
+    }
+
+    fn tagged_shadow<'a>(
+        branches: &'a [BTreeMap<FilterKey, Filter<Value>>],
+        core_module: &str,
+    ) -> &'a BTreeMap<FilterKey, Filter<Value>> {
+        branches
+            .iter()
+            .find(|branch| {
+                branch.get(&FilterKey::Index("module".to_string()))
+                    == Some(&Filter::Equal(Value::String(core_module.to_string())))
+            })
+            .expect("core-module shadow branch")
+    }
+
+    // Covers: DWN-AUTH-005
+    #[test]
+    fn full_access_module_filters_add_tagged_permissions_and_encryption_shadows() {
+        let branches =
+            messages_filter_to_filter_maps(&module_filter("https://example.com/app"), true);
+        assert_eq!(branches.len(), 3, "main plus two core-module shadows");
+
+        for core_module in [PERMISSIONS_MODULE_URI, ENCRYPTION_MODULE_URI] {
+            let shadow = tagged_shadow(&branches, core_module);
+            assert_eq!(
+                shadow.get(&FilterKey::Index("tag.module".to_string())),
+                Some(&Filter::Equal(Value::String(
+                    "https://example.com/app".to_string()
+                ))),
+                "shadow must match the flattened tag index"
+            );
+            assert!(
+                !shadow.contains_key(&FilterKey::Tag("module".to_string())),
+                "shadow must not use the bare tag key"
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_only_module_filters_add_no_shadows() {
+        let branches =
+            messages_filter_to_filter_maps(&module_filter("https://example.com/app"), false);
+        assert_eq!(branches.len(), 1);
+    }
+
+    // Covers: DWN-SYNC-004
+    #[test]
+    fn shadows_carry_the_message_timestamp_range_and_bound_their_rows() {
+        let filter = MessagesFilter {
+            module: Some("https://example.com/app".to_string()),
+            message_timestamp: Some(RangeFilter::Criterion(
+                Bound::Included("2025-01-01T00:00:00.000000Z".to_string()),
+                Bound::Included("2025-01-01T00:00:05.000000Z".to_string()),
+            )),
+            ..Default::default()
+        };
+        let branches = messages_filter_to_filter_maps(&filter, true);
+        let shadow = tagged_shadow(&branches, ENCRYPTION_MODULE_URI);
+        assert_eq!(
+            shadow.get(&FilterKey::Index("messageTimestamp".to_string())),
+            Some(&Filter::Range(RangeFilter::<Value>::Criterion(
+                Bound::Included(Value::String("2025-01-01T00:00:00.000000Z".to_string())),
+                Bound::Included(Value::String("2025-01-01T00:00:05.000000Z".to_string())),
+            )))
+        );
+
+        let filters = Filters::from(vec![shadow.clone()]);
+        let row = |timestamp: &str| {
+            MapValue::from([
+                (
+                    "module".to_string(),
+                    Value::String(ENCRYPTION_MODULE_URI.to_string()),
+                ),
+                (
+                    "tag.module".to_string(),
+                    Value::String("https://example.com/app".to_string()),
+                ),
+                (
+                    "messageTimestamp".to_string(),
+                    Value::String(timestamp.to_string()),
+                ),
+            ])
+        };
+
+        assert!(matches_filters(
+            &row("2025-01-01T00:00:03.000000Z"),
+            Some(&filters)
+        ));
+        assert!(!matches_filters(
+            &row("2025-01-01T00:00:06.000000Z"),
+            Some(&filters)
+        ));
+        let mut other = row("2025-01-01T00:00:03.000000Z");
+        other.insert(
+            "tag.module".to_string(),
+            Value::String("https://example.com/other".to_string()),
+        );
+        assert!(!matches_filters(&other, Some(&filters)));
+    }
 }

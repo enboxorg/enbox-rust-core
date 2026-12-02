@@ -424,7 +424,8 @@ impl SqliteStore {
             let indexes_json = serde_json::to_string(&indexes)
                 .map_err(|err| StoreError::InternalException(err.to_string()))?;
             if let Some(entry) = select_feed_entry(&tx, &tenant, &cid)? {
-                let msg_scopes = fingerprint_scopes_from_indexes(&indexes);
+                let message = stored_message(&tx, &tenant, &cid)?;
+                let msg_scopes = fingerprint_scopes(write_tag_module(&message), &indexes);
                 if !scopes_unchanged(&entry.fingerprint_scopes, &msg_scopes) {
                     return Err(StoreError::InternalException(
                         "MessageStoreFingerprintScopeMutation: replacement indexes change fingerprint scopes"
@@ -496,7 +497,7 @@ impl SqliteStore {
             let indexes_json = serde_json::to_string(&indexes)
                 .map_err(|err| StoreError::InternalException(err.to_string()))?;
             if let Some(entry) = select_feed_entry(&tx, &tenant, &cid)? {
-                let msg_scopes = fingerprint_scopes_from_indexes(&indexes);
+                let msg_scopes = fingerprint_scopes(write_tag_module(&message), &indexes);
                 if !scopes_unchanged(&entry.fingerprint_scopes, &msg_scopes) {
                     return Err(StoreError::InternalException(
                         "MessageStoreFingerprintScopeMutation: replacement indexes change fingerprint scopes"
@@ -519,14 +520,25 @@ impl SqliteStore {
     }
 }
 
-/// Fingerprint scopes derived from replacement indexes without a message.
+/// Loads the stored message a feed entry belongs to.
 ///
-/// `fingerprint_scopes` needs the descriptor tag module, which replacement
-/// indexes may not carry; scope membership for the mutation check comes from
-/// the `module` / `tag.module` indexes, matching how puts compute it for
-/// index-only updates.
-fn fingerprint_scopes_from_indexes(indexes: &KeyValues) -> Vec<String> {
-    fingerprint_scopes(None, indexes)
+/// Scope verification for index-only updates needs the descriptor tag fallback
+/// that the replacement indexes may no longer carry.
+fn stored_message(
+    tx: &Transaction,
+    tenant: &str,
+    message_cid: &str,
+) -> Result<Message<Descriptor>, StoreError> {
+    let message_json: String = tx
+        .query_row(
+            "SELECT message_json FROM messages WHERE tenant = ?1 AND message_cid = ?2",
+            params![tenant, message_cid],
+            |row| row.get(0),
+        )
+        .map_err(sqlite_store_error)?;
+
+    serde_json::from_str(&message_json)
+        .map_err(|err| StoreError::InternalException(err.to_string()))
 }
 
 pub(crate) fn generate_epoch(tx: &Transaction) -> Result<usize, StoreError> {
