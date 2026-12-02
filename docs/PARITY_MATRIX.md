@@ -30,7 +30,7 @@ A PR that changes parity-affecting behaviour (DWN handlers, wire shapes, encrypt
 | Messages Query | parity | `handlers/messages/query.rs` (feed-backed); fixture `dwn/messages/query-replies.json` executed against seeded durable feeds; `stores/replication_feed_conformance.rs`. |
 | Messages Subscribe | partial — #257 | `handlers/messages/subscribe.rs` over the durable wake bus (in-process tests); scope-filtered wakes are open (#257); agent live lifecycle is #192. |
 | Messages Sync / StateIndex | legacy Rust extension — #211 | Upstream removed `MessagesSync`/`StateIndex`/SMT (`25821eda`); Rust retains them only until durable-feed migration (#188) lets #211 delete them. Not parity; fixtures `state-index.operations` and `messages-sync.replies` carry `oracle: "rust-extension"`. |
-| JSON-RPC/HTTP/WS transport | partial — #195 | Done: single-body HTTP framing (`utils/http_rpc_framing.rs`), `rpc.ack`/`rpc.subscribe.close`/`rpc.ping` in `runtime/desktop/ws.rs`, `dwn.processMessage` client. Open: `applyReplicatedMessage`/`inboundMessage` methods, payload-size limits, RPC auth, rate-limit mapping (#195). |
+| JSON-RPC/HTTP/WS transport | partial — #195 | Done: single-body HTTP framing (`utils/http_rpc_framing.rs`), `rpc.ack`/`rpc.subscribe.close`/`rpc.ping` in `runtime/desktop/ws.rs`, `dwn.processMessage` client. Open: `dwn.applyReplicatedMessage` (upstream `inboundMessage` is an admission helper, not an RPC method), payload-size limits, RPC auth, rate-limit mapping (#195). |
 | WebSocket connection flow control and client socket resilience | missing — #390 | No per-socket flow controller (`dwn-server/src/connection/*`) or pooled/parked client sockets (`dwn-clients` `json-rpc-socket.ts`). |
 
 ## RecordsWrite payload, authorization, and admission
