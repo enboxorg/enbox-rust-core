@@ -752,6 +752,45 @@ mod feed_tests {
                     ),
                     ("method".to_string(), Value::String("Write".to_string())),
                     ("module".to_string(), Value::String(APP.to_string())),
+                    ("modulePath".to_string(), Value::String("note".to_string())),
+                    (
+                        "messageTimestamp".to_string(),
+                        Value::String(timestamp.to_string()),
+                    ),
+                    ("isLatestBaseState".to_string(), Value::Bool(true)),
+                ]),
+            )
+            .await
+        }
+
+        async fn put_note_with_data(&self, timestamp: &str) -> String {
+            let data = bytes::Bytes::from_static(b"inline-note");
+            let mut message = signed_write_message(WriteSpec {
+                module: APP.to_string(),
+                module_path: "note".to_string(),
+                published: Some(true),
+                data_cid: generate_dag_pb_cid_from_bytes(&data).to_string(),
+                data_size: data.len() as u64,
+                ..WriteSpec::new(timestamp)
+            })
+            .await;
+            message["encodedData"] =
+                serde_json::json!(base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&data));
+            let record_id = message["recordId"]
+                .as_str()
+                .expect("note record id")
+                .to_string();
+            self.put(
+                message,
+                MapValue::from([
+                    (
+                        "interface".to_string(),
+                        Value::String("Records".to_string()),
+                    ),
+                    ("method".to_string(), Value::String("Write".to_string())),
+                    ("module".to_string(), Value::String(APP.to_string())),
+                    ("modulePath".to_string(), Value::String("note".to_string())),
+                    ("contextId".to_string(), Value::String(record_id)),
                     (
                         "messageTimestamp".to_string(),
                         Value::String(timestamp.to_string()),
@@ -1207,6 +1246,110 @@ mod feed_tests {
         assert!(
             !collected(&events).contains(&blocked),
             "a revoked grant must not receive new commits"
+        );
+    }
+
+    fn subtree_grant_scope() -> serde_json::Value {
+        serde_json::json!({
+            "interface": "Messages",
+            "method": "Read",
+            "module": APP,
+            "modulePath": "note"
+        })
+    }
+
+    // Covers: ENBOX-SYNC-001, DWN-AUTH-005
+    #[tokio::test]
+    async fn subtree_grant_subscription_replays_only_its_subtree_metadata() {
+        let feed = Feed::new().await;
+        let configure = feed.put_configure("2025-01-01T00:00:00.000000Z").await;
+        let note = feed.put_note("2025-01-01T00:00:01.000000Z").await;
+        let data_note = feed.put_note_with_data("2025-01-01T00:00:02.000000Z").await;
+        let (grant_id, _) = feed
+            .put_grant(subtree_grant_scope(), "2025-01-01T00:00:03.000000Z")
+            .await;
+        let grant_key = feed
+            .put_delivery(
+                ENCRYPTION_MODULE_GRANT_KEY_PATH,
+                "2025-01-01T00:00:04.000000Z",
+            )
+            .await;
+        let wrapped = feed
+            .put_delivery(
+                crate::encryption::ENCRYPTION_MODULE_WRAPPED_GRANT_KEY_PATH,
+                "2025-01-01T00:00:05.000000Z",
+            )
+            .await;
+
+        // A subtree grant only authorizes filters narrowed into its subtree;
+        // such filters are not canonical, so no fingerprint is reported.
+        let events: Arc<Mutex<Vec<SubscriptionMessage>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let listener: SubscriptionListener =
+            Box::new(move |message| sink.lock().expect("events").push(message));
+        let epoch = feed.store.epoch().await.expect("epoch");
+        let cursor = build_token(FEED_TENANT, &epoch, 0, None);
+        let message = subscribe_message_from(
+            vec![message_filters::Messages {
+                module: Some(APP.to_string()),
+                module_path: Some("note".to_string()),
+                ..Default::default()
+            }],
+            Some(vec![grant_id]),
+            None,
+            bob_signer(),
+            Some(cursor),
+        )
+        .await;
+        let reply = feed
+            .handler()
+            .handle_subscribe(FEED_TENANT, &message, listener)
+            .await;
+
+        assert_eq!(
+            reply.reply.status.code, 200,
+            "{}",
+            reply.reply.status.detail
+        );
+        assert!(reply.reply.reply.head.is_some(), "head is observed");
+        assert!(
+            reply.reply.reply.fingerprint.is_none(),
+            "narrowed filters are not canonical"
+        );
+
+        let delivered = collected(&events);
+        assert_eq!(
+            delivered,
+            BTreeSet::from([note, data_note.clone()]),
+            "only the grant's subtree records are delivered"
+        );
+        for hidden in [&configure, &grant_key, &wrapped] {
+            assert!(
+                !delivered.contains(hidden),
+                "configure and tagged support rows stay hidden"
+            );
+        }
+
+        let events = events.lock().expect("events");
+        let (event, encoded_data) = events
+            .iter()
+            .find_map(|message| match message {
+                SubscriptionMessage::Event {
+                    message_cid: Some(cid),
+                    event,
+                    encoded_data,
+                    ..
+                } if cid == &data_note => Some((event, encoded_data)),
+                _ => None,
+            })
+            .expect("inline note is replayed");
+        assert!(encoded_data.is_none(), "detached data is stripped");
+        assert!(
+            serde_json::to_value(&event.message)
+                .expect("delivered message")
+                .get("encodedData")
+                .is_none(),
+            "inline data is stripped from the delivered message"
         );
     }
 

@@ -313,6 +313,12 @@ impl ValidatedMessagesGrantSet {
         message: &Message<Descriptor>,
         message_store: &MS,
     ) -> Result<Option<MessagesReadGrantAccess>, PermissionError> {
+        // An unscoped grant covers the full feed, including records in a core
+        // module whose own tags leave them without a resolvable scope target.
+        if self.has_unscoped_grants() {
+            return Ok(Some(MessagesReadGrantAccess::Full));
+        }
+
         let ResolvedMessagesScopeTarget::Match {
             target,
             core_module,
@@ -2434,6 +2440,48 @@ mod tests {
             .is_err());
     }
 
+    // Covers: DWN-AUTH-005
+    #[tokio::test]
+    async fn subtree_grants_inside_a_core_module_cannot_authorize_matching_filters() {
+        let selectors = [
+            (
+                MessagesSelector::ContextId(ContextId("ctx-1".to_string())),
+                MessagesFilter {
+                    context_id_prefix: Some("ctx-1".to_string()),
+                    ..Default::default()
+                },
+            ),
+            (
+                MessagesSelector::ModulePath(ModulePath("grantKey".to_string())),
+                MessagesFilter {
+                    module_path: Some("grantKey".to_string()),
+                    ..Default::default()
+                },
+            ),
+        ];
+
+        for core_module in [PERMISSIONS_MODULE_URI, ENCRYPTION_MODULE_URI] {
+            for (selector, narrowed) in selectors.clone() {
+                let grants = grant_set(vec![messages_grant(
+                    "core-subtree",
+                    Some(core_module),
+                    Some(selector),
+                )]);
+                let filter = MessagesFilter {
+                    module: Some(core_module.to_string()),
+                    ..narrowed
+                };
+
+                // The filter matches the grant's own subtree; only the
+                // core-module guard rejects it.
+                assert!(matches!(
+                    authorize_messages_filter_scope(&grants, &[filter]).await,
+                    Err(PermissionError::InvalidGrant(GrantError::OutsideScope))
+                ));
+            }
+        }
+    }
+
     fn grant_set(grants: Vec<PermissionGrant>) -> ValidatedMessagesGrantSet {
         ValidatedMessagesGrantSet { grants }
     }
@@ -2457,6 +2505,31 @@ mod tests {
             "contextId": "delivery-1"
         }))
         .expect("encryption delivery fixture")
+    }
+
+    fn permission_request(scope: serde_json::Value) -> Message<Descriptor> {
+        let data = serde_json::to_vec(&serde_json::json!({
+            "delegated": false,
+            "scope": scope,
+        }))
+        .expect("request data");
+        serde_json::from_value(serde_json::json!({
+            "descriptor": {
+                "interface": "Records",
+                "method": "Write",
+                "messageTimestamp": "2025-01-01T00:00:00.000000Z",
+                "dateCreated": "2025-01-01T00:00:00.000000Z",
+                "dataCid": "bafkreighhqlnlu3xumutodqyjeg6dkd6bhuhqydnemkjgoyn7eveukkfai",
+                "dataSize": data.len(),
+                "dataFormat": "application/json",
+                "module": PERMISSIONS_MODULE_URI,
+                "modulePath": PERMISSIONS_REQUEST_PATH
+            },
+            "recordId": "request-1",
+            "contextId": "request-1",
+            "encodedData": URL_SAFE_NO_PAD.encode(&data)
+        }))
+        .expect("permission request fixture")
     }
 
     fn modules_configure(module: &str) -> Message<Descriptor> {
@@ -2544,6 +2617,47 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    // Covers: DWN-AUTH-005, ENBOX-SYNC-001
+    #[tokio::test]
+    async fn unscoped_messages_grants_cover_core_records_without_a_scope_target() {
+        let unscoped = grant_set(vec![messages_grant("unscoped", None, None)]);
+        let module_root = grant_set(vec![messages_grant(
+            "module-root",
+            Some("https://example.com/app"),
+            None,
+        )]);
+
+        // An Encryption-module record with no `module` tag and a Permissions
+        // record whose embedded scope has no module are both unresolvable.
+        let untagged_delivery = encryption_delivery(serde_json::json!({
+            "modulePath": "grantKey",
+            "contextId": "ctx-1"
+        }));
+        let unscoped_request = permission_request(serde_json::json!({
+            "interface": "Messages",
+            "method": "Read"
+        }));
+
+        for message in [&untagged_delivery, &unscoped_request] {
+            assert_eq!(
+                unscoped
+                    .covering_access("did:example:alice", message, &NoopMessageStore)
+                    .await
+                    .unwrap(),
+                Some(MessagesReadGrantAccess::Full),
+                "an unscoped grant covers the full feed"
+            );
+            assert_eq!(
+                module_root
+                    .covering_access("did:example:alice", message, &NoopMessageStore)
+                    .await
+                    .unwrap(),
+                None,
+                "a module-scoped grant cannot cover an unresolvable target"
+            );
+        }
     }
 
     // Covers: DWN-AUTH-005
