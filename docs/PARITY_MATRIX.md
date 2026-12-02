@@ -31,6 +31,7 @@ A PR that changes parity-affecting behaviour (DWN handlers, wire shapes, encrypt
 | Messages Subscribe | partial — #257 | `handlers/messages/subscribe.rs` over the durable wake bus (in-process tests); scope-filtered wakes are open (#257); agent live lifecycle is #192. |
 | Messages Sync / StateIndex | legacy Rust extension — #211 | Upstream removed `MessagesSync`/`StateIndex`/SMT (`25821eda`); Rust retains them only until durable-feed migration (#188) lets #211 delete them. Not parity; fixtures `state-index.operations` and `messages-sync.replies` carry `oracle: "rust-extension"`. |
 | JSON-RPC/HTTP/WS transport | partial — #195 | Done: single-body HTTP framing (`utils/http_rpc_framing.rs`), `rpc.ack`/`rpc.subscribe.close`/`rpc.ping` in `runtime/desktop/ws.rs`, `dwn.processMessage` client. Open: `applyReplicatedMessage`/`inboundMessage` methods, payload-size limits, RPC auth, rate-limit mapping (#195). |
+| WebSocket connection flow control and client socket resilience | missing — #390 | No per-socket flow controller (`dwn-server/src/connection/*`) or pooled/parked client sockets (`dwn-clients` `json-rpc-socket.ts`). |
 
 ## RecordsWrite payload, authorization, and admission
 
@@ -92,6 +93,9 @@ See [`DID_RESOLUTION.md`](./DID_RESOLUTION.md).
 | Anonymous DWN access and remote response handling | partial — #313 | Open. |
 | FFI exposure of `dwn-rs-agent` with cross-runtime proof | partial — #314 | Open. |
 | Connect handshake and delegated session lifecycle | partial — #193 | `dwn-rs-agent::auth::connect` retains the legacy grant/key-delivery model; current envelope and approval ceremony open (#193). |
+| Connect `request_uri` relay (server side) | missing — #389 | Upstream `dwn-server/src/connect/connect-server.ts`; Rust serves no relay. |
+| `serviceConfig` module and endpoint-change notices | missing — #388 | Upstream `agent/src/service-config.ts` (enbox#1614); no Rust counterpart. |
+| Role-authorized followed sync and `RecordsRead` `includeReplicationSupport` | missing — #386 | Descriptor field only; no handler reads it, and there is no followed-source store. Upstream `sync-next` parity target pending #387. |
 | Tenant registration, provider auth, proof-of-work, serving-side tenant gate | partial — #196 | `register_tenant` client path in `auth/setup.rs`; proof-of-work and provider-auth plugin model open (#196). |
 | Local-node discovery, pairing, node profile | missing — #198 | Not implemented. |
 | Standard module definitions (`@enbox/modules`) | missing — #200 | No pinned Rust artifacts for `connect`/`profile`/`preferences`/permissions/encryption-control definitions. |
