@@ -1,90 +1,100 @@
-# Parity Matrix — Enbox upstream `c63bf424ac0997583db825e8a5fddf1507d30c40`
+# Parity Matrix — Enbox upstream `1d02b19555f256ecb9f7df5a47048425c549a6d7`
 
-Versioned parity inventory for `enbox-rust-core` against the current upstream baseline.
+Versioned parity inventory for `enbox-rust-core` against the pinned upstream baseline. Tracking issue: #246.
 
-- **Audited upstream:** `enboxorg/enbox@c63bf424ac0997583db825e8a5fddf1507d30c40` (`@enbox/dwn-sdk-js` 0.4.20, `@enbox/agent` 0.8.36, `@enbox/auth` 0.6.82, `@enbox/connect` 0.1.16, `@enbox/dids` 0.1.8, `@enbox/modules` 0.2.102, `@enbox/local-node` 0.0.22, `@enbox/dwn-server` 0.1.35, `@enbox/dwn-clients` 0.4.27).
+- **Audited upstream:** `enboxorg/enbox@1d02b19555f256ecb9f7df5a47048425c549a6d7` (`@enbox/dwn-sdk-js` 0.4.32, `@enbox/agent` 0.8.54, `@enbox/auth` 0.6.101, `@enbox/connect` 0.1.29, `@enbox/dids` 0.1.15, `@enbox/modules` 0.2.124, `@enbox/local-node` 0.0.40, `@enbox/dwn-server` 0.1.48, `@enbox/dwn-clients` 0.4.40, `@enbox/api` 0.6.97, `@enbox/crypto` 0.1.12, `@enbox/dwn-sql-store` 0.0.57).
 - **Pin file:** [`.enbox-version`](../.enbox-version) (enforced by `fixture-provenance` and `schema-drift` CI jobs).
-- **Status values:** `parity` (evidenced against the pinned baseline), `intentional Rust extension` (surface removed upstream; retained with a documented boundary), `partial` (subset implemented; gap issue linked), `missing` (not implemented; gap issue linked).
+- **Vocabulary:** the wire vocabulary is `Modules` (ADR 0010, `enbox-parity`, not normative DWN draft semantics). The DWN draft still says `Protocols`; this is a documented divergence.
+- **Status values:** `parity` (evidenced by a named test or fixture), `partial` (subset implemented), `missing` (not implemented), `legacy Rust extension` (surface removed upstream; retained and being removed). Every non-`parity` row links a currently open owning issue.
 - **Fixture notes:** fixtures tagged `oracle: "rust-extension"` record Rust-native surfaces that upstream removed; they pin `source.commit` to the last upstream commit that contained the surface and are exempt from the `.enbox-version` equality rule.
 
-Rows marked `missing`/`partial` are tracked by the linked issue; closing that issue updates this matrix.
+## Maintenance rule
+
+A PR that changes parity-affecting behaviour (DWN handlers, wire shapes, encryption, resolution, agent/auth surfaces, transport) updates the affected rows of this matrix in the same PR, or states in the PR description why no row changes. A row moves to `parity` only with a cited test or fixture; closing an issue alone never does.
 
 ## DWN interface / method surface
 
-Upstream method set at the pinned baseline (dwn-sdk-js 0.4.20) and Rust status.
-
-| Surface | Rust status | Notes / remaining owner |
+| Surface | Rust status | Evidence / remaining owner |
 | --- | --- | --- |
-| Records Read | parity | Typed `RecordsReadDescriptor` + handler; covered by conformance `descriptor.roundtrip` and loopback interop. |
-| Records Write | parity | Typed `RecordsWriteDescriptor` + handler; convergent latest-state admission, data CID/size integrity, encryption envelope admission (`Encryption::validate`). |
-| Records Query | partial — #190 | Handler-backed; current conformance covers tag filters and permissions-grant queries. Read-time `$recordLimit` visibility, boundary-aware `contextId` subtree, and `validationStateReader`-driven population still align to #190. |
-| Records Count | missing — #190 | Descriptor deserializable; no handler yet. |
-| Records Delete | parity | Typed `DeleteDescriptor` + handler; tombstone/prune semantics. |
-| Records Subscribe | partial — #190 | WebSocket subscribe covered in loopback interop; initial-snapshot population parity with Query tracked in #190. |
-| Protocols Configure | parity | Typed `ConfigureDescriptor` + handler; Enbox directives (`$role`, `$size`, `$tags`, `$recordLimit`, `$immutable`, `$delivery`, `$squash`, `uses`, `$ref`, `crossProtocolRole`) including role-issuance validation (`ProtocolsConfigureInvalidRoleIssuance`). |
-| Protocols Query | parity | Typed `ProtocolQueryDescriptor` + handler. |
-| Messages Read | parity | Typed `MessagesReadDescriptor` + handler. |
-| Messages Query | missing — #187 | `no_handler` (deserializable for spec parity); durable feed + `MessagesQuery` handler tracked in #187. |
-| Messages Subscribe | partial — #187 / #192 | Typed descriptor + handler; live subscription lifecycle on the durable feed tracked in #187/#192. |
-| Messages Sync (legacy) | intentional Rust extension — #188 | Upstream removed `MessagesSync`/`StateIndex`/SMT (`25821eda`); Rust retains a native implementation validated by rust-extension fixtures. Migrating to durable feeds is #188. |
-| JSON-RPC/HTTP/WS transport | partial — #195 | Rust implements `dwn.processMessage`; `applyReplicatedMessage`, `inboundMessage`, subscription `ack`/`close`, `ping`, framing/payload-size, RPC auth, and rate-limit mapping are #195. |
+| Records Read | parity | `handlers/records/read.rs`; fixtures `descriptor.roundtrip`, loopback interop. |
+| Records Write | parity | `handlers/records/write.rs`, `integrity.rs`; `handlers/records/tests/` (convergent latest-state, data CID/size, `Encryption::validate`), `tools/conformance/typescript-permissions-records.test.ts`. Attestation and schema/format admission are separate rows. |
+| Records Query | parity | `handlers/records/query.rs`; fixture `dwn/records/tag-query-filters.json` + `typescript-records-query.test.ts`; read-time `$recordLimit` occupancy in `stores/occupancy.rs`. Attester filter semantics: see attestation row. |
+| Records Count | parity | `handlers/records/count.rs`; `records_write_read_query_and_count_published_inline_data` and count helpers in `handlers/records/tests/mod.rs`; descriptor roundtrip fixture. No TS-adapter fixture for counts. |
+| Records Delete | parity | `handlers/records/delete.rs`; tombstone/prune and retained-ancestry tests; `dwn/records/collection-grant-invocation.json`. |
+| Records Subscribe | partial — #258 | Handler + loopback WebSocket interop; native/WebSocket path skips the tenant gate (#258). |
+| Modules Configure | parity | `handlers/modules/configure.rs`, `tests.rs`; fixtures `dwn/protocols/configure-definitions.json`, `authorization-corpus.json`; wire cutover test `tests/modules_wire_cutover.rs` (ADR 0010). Directives `$role`, `$size`, `$tags`, `$recordLimit`, `$immutable`, `$squash`, `uses`, `$ref`, `crossProtocolRole`; `$delivery` is accepted as a definition field only (see `$delivery` row). |
+| Modules Query | partial — #259 | `handlers/modules/query.rs`; unsigned queries see published modules only. A signed query whose grant scope mismatches returns unauthorized instead of falling back to published-only (#259). |
+| Module inheritance / composition (`uses`, `$ref`) | parity | `handlers/records/tests/composition.rs`, `handlers/modules/tests.rs`, `interfaces/messages/modules/graph.rs`; fixture `authorization-corpus.json`. |
+| Module type schema / dataFormat admission at RecordsWrite | missing — #302 | Definitions carry `dataFormats`/`schema`, but RecordsWrite admission does not enforce them (no check in `handlers/records/integrity.rs` or `policy.rs`). |
+| Messages Read | parity | `handlers/messages/read.rs`; `handlers/messages/tests.rs`; descriptor fixtures. |
+| Messages Query | parity | `handlers/messages/query.rs` (feed-backed); fixture `dwn/messages/query-replies.json` executed against seeded durable feeds; `stores/replication_feed_conformance.rs`. |
+| Messages Subscribe | partial — #257 | `handlers/messages/subscribe.rs` over the durable wake bus (in-process tests); scope-filtered wakes are open (#257); agent live lifecycle is #192. |
+| Messages Sync / StateIndex | legacy Rust extension — #211 | Upstream removed `MessagesSync`/`StateIndex`/SMT (`25821eda`); Rust retains them only until durable-feed migration (#188) lets #211 delete them. Not parity; fixtures `state-index.operations` and `messages-sync.replies` carry `oracle: "rust-extension"`. |
+| JSON-RPC/HTTP/WS transport | partial — #195 | Done: single-body HTTP framing (`utils/http_rpc_framing.rs`), `rpc.ack`/`rpc.subscribe.close`/`rpc.ping` in `runtime/desktop/ws.rs`, `dwn.processMessage` client. Open: `applyReplicatedMessage`/`inboundMessage` methods, payload-size limits, RPC auth, rate-limit mapping (#195). |
+
+## RecordsWrite payload, authorization, and admission
+
+| Surface | Rust status | Evidence / remaining owner |
+| --- | --- | --- |
+| Signature payload fields (`recordId`, `descriptorCid`, `contextId`, `attestationCid`, `encryptionCid`, grant/role fields) | parity | `auth/jws.rs` payload type; fixture `jws.general.payload`; `typescript-permissions-records.test.ts`. |
+| Permission scopes (`Messages.*`, `Modules.*`, `Records.*`) and grant authorization | parity | Fixtures `authorization-corpus.json`, `permissions-grant-query.json`, `grant-key-coverage.json`; `handlers/records/tests/grant_invocation*.rs`. |
+| Records collection reads via author-delegated grants | partial — #261 | Revalidation at subscribe delivery and delegated collection reads are open (#261). |
+| RecordsWrite attestation verification / attester query | partial — #245 | `attestation` signature field and `attester` filter key exist (`filters/message_filters.rs`, `handlers/records/common.rs`); no attestation verification or attester-semantics proof found in handlers. Ambiguous: audit against TS is the content of #245. |
+| Ancestry-only data completion and materialized duplicate replay proofs | missing — #362 | Not ported; ancestry retention itself (ADR 0007) is covered by core tests. |
+| Embedded JSON schemas | parity | `tools/conformance/refresh-upstream-schemas.sh`; `schema-drift` CI job. |
+| Typed error contracts | partial — #251 | Wire codes match upstream; internal stringly codes remain (#251). |
 
 ## Encryption (JWE) model
 
-Current upstream contract: A256CTR content encryption + X25519-HKDF-SHA256+A256KW key agreement, `DwnEncryption` `{algorithm, initializationVector, keyEncryption[]}` envelope.
-
-| Surface | Rust status | Notes / remaining owner |
+| Surface | Rust status | Evidence / remaining owner |
 | --- | --- | --- |
-| A256CTR content encryption | parity | AES-256-CTR, 16-byte counter, no AEAD tag; conformance `jwe.aead`. |
-| X25519-HKDF-SHA256+A256KW key agreement | parity | Shared secret → HKDF-SHA256 (JSON `info` tuple) → AES-KW; conformance `jwe.keywrap`. |
-| `DwnEncryption` envelope + `keyEncryption` entries | parity | Tagged `protocolPath`/`roleAudience` discriminated types; `jwe.envelope`. |
-| Inbound IV/entry admission | parity | `Encryption::validate` (16-byte IV, entry algorithm + OKP/X25519 ephemeral key) runs in RecordsWrite integrity validation with upstream wire codes. |
-| `roleAudience` derivation scheme | parity | Tagged variant with mandatory `protocol`/`rolePath`; conformance `jwe-a256ctr-role-audience`. |
-| Seal key wrapping | parity | Separate `SealKeyWrap` type + `seal_wrap`/`seal_unwrap`; KEK binds `protocol`/`rolePath`/`contextId`/`audienceKeyId`; conformance `jwe-a256ctr-seal`. |
-| Encryption control / grant-key delivery protocol | missing — #191 | Encrypted `grantKey` vs `wrappedGrantKey` envelopes, sealed audience controls, role-audience epochs, and control-record delivery are #191. |
-| Recipient selection from resolved DID key-agreement | missing — #207 | First `keyAgreement` entry from a resolved document, reference/inline VM support; Ed25519→X25519 conversion and X25519-only upstream parity are #207. |
-| Legacy JWE General serialization (`protected/iv/tag/recipients`) | intentional Rust extension | Removed upstream; not presented as current parity. |
-
-## Schema, reply, and authorization shape
-
-| Surface | Rust status | Notes / remaining owner |
-| --- | --- | --- |
-| RecordsWrite signature payload (`recordId`, `descriptorCid`, `contextId`, `attestationCid`, `encryptionCid`, grant/role fields) | partial — #186 | Core fields validated; canonicalized `permissionGrantIds`, payload-form selection, and full wire parity are #186. |
-| Permission scopes (discriminated `Messages.Read`, `Protocols.Configure`/`Query`, `Records.Read`/`Write`/`Delete`) | partial — #186 | Legal scope shapes and selector rules (protocol/protocolPath/contextId) aligned to #186. |
-| Grant authorization evaluation | parity | Conformance `protocol.authorization-corpus` covers scope, publication condition, expiry, revocation, and delegation. |
-| Protocol definition directives | parity | `protocol.authorization-corpus` covers `uses`, `$ref`, `crossProtocolRole`, `$role`, `$size`, `$tags`, `$recordLimit`, `$immutable`, `$delivery`, `$squash`. |
-| Embedded JSON schemas | parity | Refreshable via `tools/conformance/refresh-upstream-schemas.sh`; drift-gated by the `schema-drift` CI job. |
+| A256CTR content encryption, X25519-HKDF-SHA256+A256KW, `DwnEncryption` envelope, seal wrapping, `roleAudience`, inbound admission | parity | Fixtures `jwe.envelope`, `jwe.aead`, `jwe.keywrap`, `jwe.decrypt`, `jwe.seal` (`fixtures/crypto/jwe-encryption.json`); `Encryption::validate` in RecordsWrite. |
+| Protocol-defined encryption policy, control admission/visibility/repair, `roleAudience` resolution, `grantKey`/`wrappedGrantKey` | parity | `handlers/records/control/`, `handlers/records/tests/control/`, `encryption/control.rs`, `permissions/grant_key_coverage.rs`, fixture `grant-key-coverage.json`. |
+| Audience key delivery lifecycle; legacy `delegateKeyDelivery` removal | partial — #275 | Legacy delivery model still present in `dwn-rs-agent::auth::connect` (#275). |
+| Unauthenticated A256CTR hardening (decrypt ordering, (CEK, IV) reuse) | partial — #276 | Same as upstream CTR model; hardening open (#276). |
+| Recipient selection from resolved DID `keyAgreement` | parity | `encryption/resolution.rs` tests; `spec/did/did-key-ed25519-key-agreement.json`, `did-dht-key-agreement.json`. |
+| Encryption-domain contributions to durable-feed fingerprints | parity | `module_fingerprint_scope`/`permission_fingerprint_scope` in `handlers/messages/query.rs`; `stores/durable_event_log/tests`, `stores/replication_feed_conformance.rs`, `dwn-rs-stores/tests/battery/records_convergence.rs`. Rust-test evidence only; no TS fixture. |
+| Legacy JWE General serialization | legacy Rust extension | Removed upstream; not presented as parity. |
 
 ## Store contracts and replication
 
-| Surface | Rust status | Notes / remaining owner |
+| Surface | Rust status | Evidence / remaining owner |
 | --- | --- | --- |
-| MessageStore / DataStore / StateIndex / EventLog / ResumableTaskStore contracts | parity | Rust store traits; SQLite + in-memory backends; conformance `message.process`, `state-index.operations`. |
-| Durable message feed + progress positions | missing — #187 | Feed substrate, `MessagesQuery`, and durable progress are #187. |
-| Reconciliation / replication | intentional Rust extension — #188 | Rust-native `MessagesSync`/SMT reconciliation is retained as an extension; durable-feed reconciliation is #188. |
-| Live agent sync + subscriptions | partial — #192 | Poll/live reconciliation implemented; durable-feed live lifecycle is #192. |
+| MessageStore / DataStore / EventLog / ResumableTaskStore contracts (SQLite + in-memory) | parity | `stores/store_conformance.rs`, `concurrent_conformance.rs`, `dwn-rs-stores/tests/battery/`; fixture `message.process`. |
+| Durable message feed, progress positions, `ReplicationFeedReader` | parity | `stores/durable_event_log/`, `stores/replication_feed_conformance.rs`, `replication_feed_reader.rs`; SQLite `V2__durable_message_feed.sql`. |
+| Migration engine | partial — #263 | Refinery to unified DDL + Rust migration engine (#263). |
+| Reconciliation off `MessagesSync`/SMT | partial — #188 | Durable-feed reconciliation in agent sync; legacy path retained until #188/#211. |
+| Live agent sync + subscriptions | partial — #192 | Poll/live reconciliation exists; current live durable-feed lifecycle is #192. |
+| Sync scope closure for cross-protocol dependencies | missing — #219 | Not implemented. |
+| Agent sync quota and push-result classification | missing — #218 | Not implemented. |
+| Record delivery `$delivery` participant fan-out | missing — #220 | Field is parsed/validated in definitions; no fan-out. |
+| DID service-endpoint discovery, peer forwarding, read proxying | partial — #212 | Endpoint discovery in `dwn-rs-agent/src/agent/did_endpoints.rs` and `sync/endpoint.rs`; peer forwarding and read proxying missing. |
+| Cache endpoint / relay node (dwn-relay) | missing — #222 | Not implemented. |
+| Serving binary | missing — #243 | No runnable `dwn-rs-server` yet. |
 
 ## DID resolution
 
-See [`DID_RESOLUTION.md`](./DID_RESOLUTION.md) and the #185 DID parity-matrix comment.
+See [`DID_RESOLUTION.md`](./DID_RESOLUTION.md).
 
-| Surface | Rust status | Notes / remaining owner |
+| Surface | Rust status | Evidence / remaining owner |
 | --- | --- | --- |
-| `did:jwk`, `did:key` (signature), `did:web`, `did:dht` resolution | parity | Complete SSI document resolution, typed failures, SSRF/redirect policy, BEP44 verification. |
-| Resolver cache + single-flight | missing — #197 | Success-only TTL cache, no negative caching, stale-while-revalidate tracked in #197. |
-| Encryption recipient selection from resolved documents | missing — #207 | First key-agreement method selection; Ed25519→X25519 conversion; #207. |
-| Static public-key fallback | intentional Rust extension | Compatibility for non-DID kids only after unregistered-method dispatch; cannot shadow native methods. |
+| `did:jwk`, `did:key`, `did:web`, `did:dht` resolution | parity | Fixtures `spec/did/*`, `parity/did/did-web-resolve.json`, `did-dht-vector-2.json`, `interop/did-dht-publish.json`; BEP44 verification in `did-dht`. |
+| Resolver cache, single-flight, stale fallback | parity | `auth/resolver/cache.rs` (19 tests). Rust-test evidence only; no TS fixture. |
+| Static public-key fallback | legacy Rust extension | Compatibility only after unregistered-method dispatch; cannot shadow native methods. |
 
-## Agent / auth / connect / protocols / local-node surfaces
+## Agent / auth / connect / local-node
 
-| Surface | Rust status | Notes / remaining owner |
+| Surface | Rust status | Evidence / remaining owner |
 | --- | --- | --- |
-| Agent identity, HD vault, secret store, keys | parity for the #308 vault scope; partial — #199, #309–#314 | Owner: `dwn-rs-agent` (`agent` for identity/vault, `auth` for registration/connect, `SqliteSecretStore` behind `sqlite`); consumes DWN/module/permission types from `dwn-rs-core` and shares the `dwn-rs-stores` SQLite file (`agent_secrets` schema stays in stores). #308 delivers BIP-39/SLIP-0010 derivation, the TS-compatible at-rest JWE set (CEK/DID/status), crash-atomic lifecycle mutations, backup/restore, `VaultBackedSecretStore` envelopes, `did:dht` agent DID construction plus publication/reconciliation, the unified `enbox-ffi` lifecycle surface with one lock truth, and documented Rust divergences (fresh-store restore, blank new password, lock-on-failure, backup DID validation, work-factor surface, stricter locked credential reads). Remaining: DWN-backed stores, read-through/module caches, and session lifecycle are #199; the vault follow-ups are #309–#314. Legacy sync and `runtime::mobile` stay in `dwn-rs-core`, not agent extension points. |
-| Connect kernel (request/response envelope, session grants) | partial — #193 | Owner: `dwn-rs-agent::auth::connect`. Legacy grant/key-delivery model retained; current Connect envelope, approval ceremony, and session lifecycle are #193. |
-| Tenant registration / provider auth / proof-of-work | partial — #196 | Owner: `dwn-rs-agent::auth::setup` (`TenantRegistrationClient`, `ModuleEndpoint` host seams). `register_tenant` client path implemented; proof-of-work solve, provider-auth plugin model, and serving-side tenant gate are #196. Registration tokens are persisted as vault-backed envelopes under `enbox:auth:registrationTokens`; pre-#308 plaintext tokens fail closed (`AgentSecretInvalidEnvelope`) and require `delete_registration_tokens()` plus re-registration. |
-| Local-node discovery / pairing / profile | missing — #198 | Rust serves JSON-RPC + WebSocket; discovery payload, pairing broker/session store, and node profile are #198. |
-| Standard module definitions (`@enbox/modules`) | missing — #200 | No pinned Rust artifacts for `connect`/`profile`/`preferences`/permissions/encryption-control protocols; #200. |
-| JSON-RPC client surface (`dwn-rs-remote`) | partial — #195 | `dwn.processMessage` only; consolidation with the supported transport and the full method set are #195. |
+| HD vault, secret store, backup/restore, did:dht agent DID | parity | Fixtures `interop/vault-*.json`, `did-dht-publish.json` with TS runners `typescript-vault-*.test.ts`; `crates/dwn-rs-agent/tests/vault_*`. |
+| DWN-backed identity/DID/key stores, read-through/module caches, `AgentSession`, permissions API | partial — #199 | `dwn-rs-agent/src/stores/`, `permissions/` (28 tests), `tests/permissions_dwn.rs`; remaining runtime parity under #199. |
+| Headless auth and local identity-session lifecycle | missing — #312 | Not ported. |
+| Anonymous DWN access and remote response handling | partial — #313 | Open. |
+| FFI exposure of `dwn-rs-agent` with cross-runtime proof | partial — #314 | Open. |
+| Connect handshake and delegated session lifecycle | partial — #193 | `dwn-rs-agent::auth::connect` retains the legacy grant/key-delivery model; current envelope and approval ceremony open (#193). |
+| Tenant registration, provider auth, proof-of-work, serving-side tenant gate | partial — #196 | `register_tenant` client path in `auth/setup.rs`; proof-of-work and provider-auth plugin model open (#196). |
+| Local-node discovery, pairing, node profile | missing — #198 | Not implemented. |
+| Standard module definitions (`@enbox/modules`) | missing — #200 | No pinned Rust artifacts for `connect`/`profile`/`preferences`/permissions/encryption-control definitions. |
 
 ## Cross-cutting evidence
 
