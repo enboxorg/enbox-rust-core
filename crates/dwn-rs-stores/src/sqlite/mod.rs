@@ -404,6 +404,115 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn message_store_applies_criterion_and_numeric_range_filters() {
+        use std::ops::Bound;
+
+        use dwn_rs_core::filters::RangeFilter;
+
+        let mut store = SqliteStore::in_memory(None);
+        MessageStore::open(&mut store).await.unwrap();
+
+        let first = message(
+            "2025-01-01T00:00:00.000000Z",
+            "https://example.com/notes",
+            None,
+        );
+        let second = message(
+            "2025-01-01T00:00:01.000000Z",
+            "https://example.com/notes",
+            None,
+        );
+        let third = message(
+            "2025-01-01T00:00:02.000000Z",
+            "https://example.com/notes",
+            None,
+        );
+
+        for message in [&first, &second, &third] {
+            MessageStore::put(
+                &store,
+                "did:example:alice",
+                message.clone(),
+                indexes(message),
+            )
+            .await
+            .unwrap();
+        }
+
+        let ts = |value: &str| Value::String(value.to_string());
+        let query = |range: RangeFilter<Value>| {
+            Filters::from([[(
+                FilterKey::Index("messageTimestamp".to_string()),
+                Filter::Range(range),
+            )]])
+        };
+
+        let result = store
+            .query(
+                "did:example:alice",
+                query(RangeFilter::Criterion(
+                    Bound::Included(ts("2025-01-01T00:00:00.000000Z")),
+                    Bound::Excluded(ts("2025-01-01T00:00:02.000000Z")),
+                )),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let mut cids: Vec<String> = result.messages.iter().map(message_cid).collect();
+        cids.sort();
+        let mut expected = vec![message_cid(&first), message_cid(&second)];
+        expected.sort();
+        assert_eq!(cids, expected, "to is exclusive");
+
+        let cases = [
+            (
+                RangeFilter::Numeric(
+                    Bound::Excluded(ts("2025-01-01T00:00:00.000000Z")),
+                    Bound::Included(ts("2025-01-01T00:00:02.000000Z")),
+                ),
+                2,
+            ),
+            (
+                RangeFilter::Numeric(
+                    Bound::Included(ts("2025-01-01T00:00:00.000000Z")),
+                    Bound::Unbounded,
+                ),
+                3,
+            ),
+            (
+                RangeFilter::Numeric(
+                    Bound::Unbounded,
+                    Bound::Excluded(ts("2025-01-01T00:00:02.000000Z")),
+                ),
+                2,
+            ),
+            (
+                RangeFilter::Numeric(
+                    Bound::Excluded(ts("2025-01-01T00:00:00.000000Z")),
+                    Bound::Excluded(ts("2025-01-01T00:00:02.000000Z")),
+                ),
+                1,
+            ),
+            (
+                RangeFilter::Numeric(
+                    Bound::Included(ts("2025-01-01T00:00:00.000000Z")),
+                    Bound::Included(ts("2025-01-01T00:00:02.000000Z")),
+                ),
+                3,
+            ),
+        ];
+        for (range, expected) in cases {
+            let result = store
+                .query("did:example:alice", query(range.clone()), None, None, None)
+                .await
+                .unwrap();
+            assert_eq!(result.messages.len(), expected, "{range:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn durable_feed_assigns_monotonic_positions_and_updates_existing_cids() {
         let publisher = Arc::new(RecordingPublisher::default());
         let mut store = SqliteStore::new(

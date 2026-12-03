@@ -8,7 +8,7 @@ use crate::value::Value;
 ///
 /// `Numeric` is the `gt`/`gte`/`lt`/`lte` wire form. `Criterion` is the
 /// `from`/`to` wire form: `from` is an inclusive lower bound and `to` is an
-/// exclusive upper bound, matching Enbox `convertRangeCriterion`.
+/// exclusive upper bound.
 #[derive(Copy, Clone, Debug, PartialEq)]
 pub enum RangeFilter<T> {
     Numeric(Bound<T>, Bound<T>),
@@ -38,17 +38,29 @@ impl<T: Serialize> Serialize for RangeFilter<T> {
                 }
             }
             RangeFilter::Criterion(beg, end) => {
-                // `from`/`to` is the canonical form. Any other hand-built bound
-                // keeps its comparison semantics through the equivalent key.
-                match beg {
-                    Bound::Included(v) => map.serialize_entry("from", v)?,
-                    Bound::Excluded(v) => map.serialize_entry("gt", v)?,
-                    Bound::Unbounded => {}
-                }
-                match end {
-                    Bound::Excluded(v) => map.serialize_entry("to", v)?,
-                    Bound::Included(v) => map.serialize_entry("lte", v)?,
-                    Bound::Unbounded => {}
+                // `from` is inclusive and `to` is exclusive. A bound outside
+                // those forms cannot join `from`/`to` on the wire, so the whole
+                // range switches to the comparison keys that express it.
+                let canonical =
+                    !matches!(beg, Bound::Excluded(_)) && !matches!(end, Bound::Included(_));
+                if canonical {
+                    if let Bound::Included(v) = beg {
+                        map.serialize_entry("from", v)?;
+                    }
+                    if let Bound::Excluded(v) = end {
+                        map.serialize_entry("to", v)?;
+                    }
+                } else {
+                    match beg {
+                        Bound::Included(v) => map.serialize_entry("gte", v)?,
+                        Bound::Excluded(v) => map.serialize_entry("gt", v)?,
+                        Bound::Unbounded => {}
+                    }
+                    match end {
+                        Bound::Included(v) => map.serialize_entry("lte", v)?,
+                        Bound::Excluded(v) => map.serialize_entry("lt", v)?,
+                        Bound::Unbounded => {}
+                    }
                 }
             }
         }

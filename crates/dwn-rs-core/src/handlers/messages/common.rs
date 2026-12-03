@@ -365,7 +365,7 @@ mod tests {
             module: Some("https://example.com/app".to_string()),
             message_timestamp: Some(RangeFilter::Criterion(
                 Bound::Included("2025-01-01T00:00:00.000000Z".to_string()),
-                Bound::Included("2025-01-01T00:00:05.000000Z".to_string()),
+                Bound::Excluded("2025-01-01T00:00:05.000000Z".to_string()),
             )),
             ..Default::default()
         };
@@ -375,7 +375,7 @@ mod tests {
             shadow.get(&FilterKey::Index("messageTimestamp".to_string())),
             Some(&Filter::Range(RangeFilter::<Value>::Criterion(
                 Bound::Included(Value::String("2025-01-01T00:00:00.000000Z".to_string())),
-                Bound::Included(Value::String("2025-01-01T00:00:05.000000Z".to_string())),
+                Bound::Excluded(Value::String("2025-01-01T00:00:05.000000Z".to_string())),
             )))
         );
 
@@ -399,6 +399,10 @@ mod tests {
 
         assert!(matches_filters(
             &row("2025-01-01T00:00:03.000000Z"),
+            Some(&filters)
+        ));
+        assert!(!matches_filters(
+            &row("2025-01-01T00:00:05.000000Z"),
             Some(&filters)
         ));
         assert!(!matches_filters(

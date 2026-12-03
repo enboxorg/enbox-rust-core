@@ -132,6 +132,37 @@ fn malformed_range_shapes_are_rejected() {
 }
 
 #[test]
+fn non_canonical_criterion_bounds_serialize_to_comparison_keys() {
+    let included = RangeFilter::Criterion(
+        Bound::Included("a".to_string()),
+        Bound::Included("z".to_string()),
+    );
+    let wire = serde_json::to_value(included).unwrap();
+    assert_eq!(wire, json!({ "gte": "a", "lte": "z" }));
+    assert_eq!(
+        serde_json::from_value::<RangeFilter<String>>(wire.clone()).unwrap(),
+        RangeFilter::Numeric(
+            Bound::Included("a".to_string()),
+            Bound::Included("z".to_string()),
+        )
+    );
+
+    let excluded = RangeFilter::Criterion(
+        Bound::Excluded("a".to_string()),
+        Bound::Excluded("z".to_string()),
+    );
+    let wire = serde_json::to_value(excluded).unwrap();
+    assert_eq!(wire, json!({ "gt": "a", "lt": "z" }));
+    assert_eq!(
+        serde_json::from_value::<RangeFilter<String>>(wire.clone()).unwrap(),
+        RangeFilter::Numeric(
+            Bound::Excluded("a".to_string()),
+            Bound::Excluded("z".to_string()),
+        )
+    );
+}
+
+#[test]
 fn messages_filter_accepts_wire_message_timestamp_ranges() {
     let wire = json!({
         "messageTimestamp": { "from": "2025-01-01T00:00:00.000000Z" },
@@ -204,6 +235,137 @@ fn records_filter_accepts_wire_ranges_for_every_range_property() {
         ))
     );
     assert_eq!(serde_json::to_value(&filter).unwrap(), wire);
+}
+
+#[test]
+fn canonical_wire_ranges_pass_message_admission() {
+    let canonical = [
+        (
+            "messages query",
+            json!({
+                "authorization": { "signature": {} },
+                "descriptor": {
+                    "interface": "Messages",
+                    "method": "Query",
+                    "messageTimestamp": "2025-01-01T00:10:00.000000Z",
+                    "filters": [{
+                        "messageTimestamp": {
+                            "from": "2025-01-01T00:00:00.000000Z",
+                            "to": "2025-01-02T00:00:00.000000Z",
+                        },
+                    }],
+                },
+            }),
+        ),
+        (
+            "messages subscribe",
+            json!({
+                "authorization": { "signature": {} },
+                "descriptor": {
+                    "interface": "Messages",
+                    "method": "Subscribe",
+                    "messageTimestamp": "2025-01-01T00:10:00.000000Z",
+                    "filters": [{
+                        "messageTimestamp": { "from": "2025-01-01T00:00:00.000000Z" },
+                    }],
+                },
+            }),
+        ),
+        (
+            "records query",
+            json!({
+                "descriptor": {
+                    "interface": "Records",
+                    "method": "Query",
+                    "messageTimestamp": "2025-01-01T00:10:00.000000Z",
+                    "filter": {
+                        "dateCreated": {
+                            "from": "2025-01-01T00:00:00.000000Z",
+                            "to": "2025-01-02T00:00:00.000000Z",
+                        },
+                        "dataSize": { "gte": 1, "lt": 1024 },
+                    },
+                },
+            }),
+        ),
+        (
+            "records count",
+            json!({
+                "descriptor": {
+                    "interface": "Records",
+                    "method": "Count",
+                    "messageTimestamp": "2025-01-01T00:10:00.000000Z",
+                    "filter": {
+                        "dateUpdated": { "to": "2025-01-02T00:00:00.000000Z" },
+                        "dataSize": { "gt": 0, "lte": 1024 },
+                    },
+                },
+            }),
+        ),
+    ];
+    for (name, raw) in canonical {
+        dwn_rs_core::dwn::validation::ingest_message(&raw)
+            .unwrap_or_else(|err| panic!("{name} must be admitted: {err:?}"));
+    }
+
+    let malformed = [
+        (
+            "messages mixed family",
+            json!({
+                "authorization": { "signature": {} },
+                "descriptor": {
+                    "interface": "Messages",
+                    "method": "Query",
+                    "messageTimestamp": "2025-01-01T00:10:00.000000Z",
+                    "filters": [{
+                        "messageTimestamp": { "from": "a", "gt": "b" },
+                    }],
+                },
+            }),
+        ),
+        (
+            "messages comparison family",
+            json!({
+                "authorization": { "signature": {} },
+                "descriptor": {
+                    "interface": "Messages",
+                    "method": "Subscribe",
+                    "messageTimestamp": "2025-01-01T00:10:00.000000Z",
+                    "filters": [{
+                        "messageTimestamp": { "gt": "a" },
+                    }],
+                },
+            }),
+        ),
+        (
+            "records date comparison family",
+            json!({
+                "descriptor": {
+                    "interface": "Records",
+                    "method": "Query",
+                    "messageTimestamp": "2025-01-01T00:10:00.000000Z",
+                    "filter": { "dateCreated": { "gt": "a" } },
+                },
+            }),
+        ),
+        (
+            "records number criterion family",
+            json!({
+                "descriptor": {
+                    "interface": "Records",
+                    "method": "Count",
+                    "messageTimestamp": "2025-01-01T00:10:00.000000Z",
+                    "filter": { "dataSize": { "from": 1, "to": 2 } },
+                },
+            }),
+        ),
+    ];
+    for (name, raw) in malformed {
+        assert!(
+            dwn_rs_core::dwn::validation::ingest_message(&raw).is_err(),
+            "{name} must be rejected at admission"
+        );
+    }
 }
 
 #[test]
