@@ -60,6 +60,9 @@ jobs:
       - name: Run workspace tests
         run: cargo test --workspace --features dwn-rs-core/test-utils
 
+      - name: Run example tests
+        run: cargo test -p dwn-rs-stores --examples
+
   rust-tests-gate:
     # Aggregator keeps the branch-protection required check ("Native Rust
     # workspace") stable while lint and tests run in parallel. It succeeds

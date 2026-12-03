@@ -235,12 +235,14 @@ async fn handle_request(
 }
 
 fn filters_from_json(value: &JsonValue) -> Result<Filters, String> {
-    // NOTE: `Filter` deserializes untagged with `Equal` first, so every JSON
-    // value would land as `Equal` (ranges, prefixes, and subtrees included).
-    // Subtree shapes are intercepted here at the raw level; only `contextId`
-    // and `modulePath` carry hierarchical path semantics, matching the
-    // SDK's `assertValidSubtreeFilters`. Other non-equal shapes remain a
-    // known gap of this bridge.
+    // Raw maps are parsed first so subtree shapes can be checked before typed
+    // deserialization: only `contextId` and `modulePath` carry hierarchical
+    // path semantics, and any other subtree index is rejected with a
+    // `SubtreeFilter is not supported for index '<key>'` error. Non-subtree
+    // values go through `Filter<Value>`'s own deserializer, which recognises
+    // equal, range, prefix, one-of, and subtree shapes. Keys are kept verbatim
+    // (including `tag.<name>`) so a filter addresses the same index key the
+    // record was stored under.
     let raw: Vec<BTreeMap<String, JsonValue>> =
         serde_json::from_value(value.clone()).map_err(|err| err.to_string())?;
     let mut sets = Vec::new();
