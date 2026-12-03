@@ -506,7 +506,6 @@ async fn modules_query_with_grant_for_other_module_falls_back_to_published() {
 
     // The grant covers a different module than the one queried, so the private
     // configure for the queried module stays hidden instead of failing the query.
-    // Covers: DWN-AUTH-003
     let reply = query_handler
         .run(
             "did:example:alice",
@@ -543,7 +542,6 @@ async fn modules_query_unfiltered_with_module_grant_returns_published_only() {
 
     // An unfiltered query cannot name the granted module, so a module-scoped
     // grant grants no visibility and the query falls back to published-only.
-    // Covers: DWN-AUTH-003
     let reply = query_handler
         .run(
             "did:example:alice",
@@ -719,6 +717,30 @@ async fn modules_query_with_wrong_interface_grant_returns_unauthorized() {
                 None,
                 test_signer_with_key_id("did:example:bob#key1"),
                 "grant-wrong-interface",
+            )
+            .await,
+            None,
+        )
+        .await;
+    assert_eq!(reply.status.code, 401);
+}
+
+#[tokio::test]
+async fn modules_query_with_missing_grant_returns_unauthorized() {
+    let mut message_store = TestMessageStore::default();
+    message_store.open().await.unwrap();
+    let query_handler = ModulesQueryHandler::new(
+        message_store.clone(),
+        Some(Arc::new(test_resolver_with_bob())),
+    );
+
+    let reply = query_handler
+        .run(
+            "did:example:alice",
+            &signed_query_message_with_grant(
+                None,
+                test_signer_with_key_id("did:example:bob#key1"),
+                "grant-does-not-exist",
             )
             .await,
             None,
