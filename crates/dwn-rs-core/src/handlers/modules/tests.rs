@@ -488,6 +488,246 @@ async fn modules_query_with_permission_grant_returns_private_configure() {
 }
 
 #[tokio::test]
+async fn modules_query_with_grant_for_other_module_falls_back_to_published() {
+    let mut message_store = TestMessageStore::default();
+    message_store.open().await.unwrap();
+    store_published_and_private_configures(&message_store).await;
+    let query_handler = ModulesQueryHandler::new(
+        message_store.clone(),
+        Some(Arc::new(test_resolver_with_bob())),
+    );
+    put_modules_query_grant(
+        "did:example:alice",
+        &message_store,
+        "grant-other-module",
+        Some("http://example.com/granted"),
+    )
+    .await;
+
+    // The grant covers a different module than the one queried, so the private
+    // configure for the queried module stays hidden instead of failing the query.
+    // Covers: DWN-AUTH-003
+    let reply = query_handler
+        .run(
+            "did:example:alice",
+            &signed_query_message_with_grant(
+                Some("http://example.com/private"),
+                test_signer_with_key_id("did:example:bob#key1"),
+                "grant-other-module",
+            )
+            .await,
+            None,
+        )
+        .await;
+    assert_eq!(reply.status.code, 200);
+    let body = serde_json::to_value(&reply.reply).unwrap();
+    assert_eq!(body["entries"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn modules_query_unfiltered_with_module_grant_returns_published_only() {
+    let mut message_store = TestMessageStore::default();
+    message_store.open().await.unwrap();
+    store_published_and_private_configures(&message_store).await;
+    let query_handler = ModulesQueryHandler::new(
+        message_store.clone(),
+        Some(Arc::new(test_resolver_with_bob())),
+    );
+    put_modules_query_grant(
+        "did:example:alice",
+        &message_store,
+        "grant-single-module",
+        Some("http://example.com/granted"),
+    )
+    .await;
+
+    // An unfiltered query cannot name the granted module, so a module-scoped
+    // grant grants no visibility and the query falls back to published-only.
+    // Covers: DWN-AUTH-003
+    let reply = query_handler
+        .run(
+            "did:example:alice",
+            &signed_query_message_with_grant(
+                None,
+                test_signer_with_key_id("did:example:bob#key1"),
+                "grant-single-module",
+            )
+            .await,
+            None,
+        )
+        .await;
+    assert_eq!(reply.status.code, 200);
+    let body = serde_json::to_value(&reply.reply).unwrap();
+    let entries = body["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(
+        entries[0]["descriptor"]["definition"]["module"].as_str(),
+        Some("http://example.com/public")
+    );
+}
+
+#[tokio::test]
+async fn modules_query_with_expired_grant_returns_unauthorized() {
+    let mut message_store = TestMessageStore::default();
+    message_store.open().await.unwrap();
+    let query_handler = ModulesQueryHandler::new(
+        message_store.clone(),
+        Some(Arc::new(test_resolver_with_bob())),
+    );
+    put_permission_grant_message(
+        "did:example:alice",
+        &message_store,
+        "grant-expired",
+        serde_json::json!({ "interface": "Modules", "method": "Query" }),
+        "did:example:bob",
+        "2025-01-01T00:05:00.000000Z",
+    )
+    .await;
+
+    // Query authorization is evaluated at the current signed timestamp.
+    // Covers: DWN-AUTH-005
+    let reply = query_handler
+        .run(
+            "did:example:alice",
+            &signed_query_message_with_grant(
+                None,
+                test_signer_with_key_id("did:example:bob#key1"),
+                "grant-expired",
+            )
+            .await,
+            None,
+        )
+        .await;
+    assert_eq!(reply.status.code, 401);
+}
+
+#[tokio::test]
+async fn modules_query_with_revoked_grant_returns_unauthorized() {
+    let mut message_store = TestMessageStore::default();
+    message_store.open().await.unwrap();
+    let query_handler = ModulesQueryHandler::new(
+        message_store.clone(),
+        Some(Arc::new(test_resolver_with_bob())),
+    );
+    put_modules_query_grant("did:example:alice", &message_store, "grant-revoked", None).await;
+    put_grant_revocation("did:example:alice", &message_store, "grant-revoked").await;
+
+    // Covers: DWN-AUTH-005
+    let reply = query_handler
+        .run(
+            "did:example:alice",
+            &signed_query_message_with_grant(
+                None,
+                test_signer_with_key_id("did:example:bob#key1"),
+                "grant-revoked",
+            )
+            .await,
+            None,
+        )
+        .await;
+    assert_eq!(reply.status.code, 401);
+}
+
+#[tokio::test]
+async fn modules_query_with_grant_for_other_grantee_returns_unauthorized() {
+    let mut message_store = TestMessageStore::default();
+    message_store.open().await.unwrap();
+    let query_handler = ModulesQueryHandler::new(
+        message_store.clone(),
+        Some(Arc::new(test_resolver_with_bob())),
+    );
+    put_permission_grant_message(
+        "did:example:alice",
+        &message_store,
+        "grant-wrong-grantee",
+        serde_json::json!({ "interface": "Modules", "method": "Query" }),
+        "did:example:carol",
+        "2025-02-01T00:00:00.000000Z",
+    )
+    .await;
+
+    let reply = query_handler
+        .run(
+            "did:example:alice",
+            &signed_query_message_with_grant(
+                None,
+                test_signer_with_key_id("did:example:bob#key1"),
+                "grant-wrong-grantee",
+            )
+            .await,
+            None,
+        )
+        .await;
+    assert_eq!(reply.status.code, 401);
+}
+
+#[tokio::test]
+async fn modules_query_with_wrong_method_grant_returns_unauthorized() {
+    let mut message_store = TestMessageStore::default();
+    message_store.open().await.unwrap();
+    let query_handler = ModulesQueryHandler::new(
+        message_store.clone(),
+        Some(Arc::new(test_resolver_with_bob())),
+    );
+    put_permission_grant_message(
+        "did:example:alice",
+        &message_store,
+        "grant-wrong-method",
+        serde_json::json!({ "interface": "Modules", "method": "Configure" }),
+        "did:example:bob",
+        "2025-02-01T00:00:00.000000Z",
+    )
+    .await;
+
+    let reply = query_handler
+        .run(
+            "did:example:alice",
+            &signed_query_message_with_grant(
+                None,
+                test_signer_with_key_id("did:example:bob#key1"),
+                "grant-wrong-method",
+            )
+            .await,
+            None,
+        )
+        .await;
+    assert_eq!(reply.status.code, 401);
+}
+
+#[tokio::test]
+async fn modules_query_with_wrong_interface_grant_returns_unauthorized() {
+    let mut message_store = TestMessageStore::default();
+    message_store.open().await.unwrap();
+    let query_handler = ModulesQueryHandler::new(
+        message_store.clone(),
+        Some(Arc::new(test_resolver_with_bob())),
+    );
+    put_permission_grant_message(
+        "did:example:alice",
+        &message_store,
+        "grant-wrong-interface",
+        serde_json::json!({ "interface": "Records", "method": "Read" }),
+        "did:example:bob",
+        "2025-02-01T00:00:00.000000Z",
+    )
+    .await;
+
+    let reply = query_handler
+        .run(
+            "did:example:alice",
+            &signed_query_message_with_grant(
+                None,
+                test_signer_with_key_id("did:example:bob#key1"),
+                "grant-wrong-interface",
+            )
+            .await,
+            None,
+        )
+        .await;
+    assert_eq!(reply.status.code, 401);
+}
+
+#[tokio::test]
 async fn modules_configure_rejects_tampered_descriptor_cid_as_bad_request() {
     let mut message_store = TestMessageStore::default();
     message_store.open().await.unwrap();
@@ -1029,6 +1269,35 @@ fn query_descriptor(module: Option<&str>) -> ModulesQueryDescriptor {
     }
 }
 
+async fn store_published_and_private_configures(message_store: &TestMessageStore) {
+    let configure_handler =
+        ModulesConfigureHandler::new(message_store.clone(), Some(Arc::new(test_resolver())));
+    configure_handler
+        .run(
+            "did:example:alice",
+            &signed_configure_message(
+                "http://example.com/public",
+                true,
+                "2025-01-01T00:00:00.000000Z",
+            )
+            .await,
+            None,
+        )
+        .await;
+    configure_handler
+        .run(
+            "did:example:alice",
+            &signed_configure_message(
+                "http://example.com/private",
+                false,
+                "2025-01-01T00:00:01.000000Z",
+            )
+            .await,
+            None,
+        )
+        .await;
+}
+
 async fn put_modules_query_grant(
     tenant: &str,
     message_store: &TestMessageStore,
@@ -1046,17 +1315,39 @@ async fn put_modules_query_grant(
             "method": "Query",
         }),
     };
+    put_permission_grant_message(
+        tenant,
+        message_store,
+        grant_id,
+        scope,
+        "did:example:bob",
+        "2025-02-01T00:00:00.000000Z",
+    )
+    .await;
+}
+
+/// Stores a `PermissionsModule` grant record verbatim, bypassing grant
+/// validation so tests can construct grants that admission would reject.
+async fn put_permission_grant_message(
+    tenant: &str,
+    message_store: &TestMessageStore,
+    grant_id: &str,
+    scope: serde_json::Value,
+    grantee: &str,
+    date_expires: &str,
+) {
+    let module = scope["module"].as_str().map(str::to_string);
     let data = serde_json::to_vec(&serde_json::json!({
-        "dateExpires": "2025-02-01T00:00:00.000000Z",
+        "dateExpires": date_expires,
         "scope": scope,
     }))
     .unwrap();
     let descriptor = RecordsWriteDescriptor {
         module: permissions::PERMISSIONS_MODULE_URI.to_string(),
         module_path: permissions::PERMISSIONS_GRANT_PATH.to_string(),
-        recipient: Some("did:example:bob".to_string()),
+        recipient: Some(grantee.to_string()),
         schema: None,
-        tags: module.map(|module| {
+        tags: module.as_deref().map(|module| {
             MapValue::from([("module".to_string(), Value::String(module.to_string()))])
         }),
         parent_id: None,
@@ -1108,11 +1399,80 @@ async fn put_modules_query_grant(
             "modulePath".to_string(),
             Value::String(permissions::PERMISSIONS_GRANT_PATH.to_string()),
         ),
-        (
-            "recipient".to_string(),
-            Value::String("did:example:bob".to_string()),
-        ),
+        ("recipient".to_string(), Value::String(grantee.to_string())),
         ("recordId".to_string(), Value::String(grant_id.to_string())),
+        ("isLatestBaseState".to_string(), Value::Bool(true)),
+        (
+            "messageTimestamp".to_string(),
+            Value::String("2025-01-01T00:00:00.000000Z".to_string()),
+        ),
+    ]);
+    message_store.put(tenant, message, indexes).await.unwrap();
+}
+
+async fn put_grant_revocation(tenant: &str, message_store: &TestMessageStore, grant_id: &str) {
+    let revocation_id = format!("{grant_id}-revocation");
+    let data = serde_json::to_vec(&serde_json::json!({ "description": "revoked" })).unwrap();
+    let descriptor = RecordsWriteDescriptor {
+        module: permissions::PERMISSIONS_MODULE_URI.to_string(),
+        module_path: permissions::PERMISSIONS_REVOCATION_PATH.to_string(),
+        recipient: None,
+        schema: None,
+        tags: None,
+        parent_id: Some(grant_id.to_string()),
+        data_cid: generate_dag_pb_cid_from_bytes(&data).to_string(),
+        data_size: data.len() as u64,
+        date_created: chrono::DateTime::parse_from_rfc3339("2025-01-01T00:00:00.000000Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+        message_timestamp: chrono::DateTime::parse_from_rfc3339("2025-01-01T00:00:00.000000Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc),
+        published: None,
+        date_published: None,
+        data_format: "application/json".to_string(),
+        permission_grant_id: None,
+        squash: None,
+    };
+    let descriptor_json = serde_json::to_value(&descriptor).unwrap();
+    let payload = serde_json::json!({
+        "recordId": revocation_id,
+        "contextId": revocation_id,
+        "descriptorCid": generate_cid_from_json(&descriptor_json).unwrap().to_string(),
+    });
+    let signature = Jws::create(
+        serde_json::to_vec(&payload).unwrap().as_slice(),
+        &[test_signer()],
+    )
+    .await
+    .unwrap();
+    let message: Message<Descriptor> = serde_json::from_value(serde_json::json!({
+        "descriptor": descriptor_json,
+        "recordId": revocation_id,
+        "contextId": revocation_id,
+        "authorization": { "signature": signature },
+        "encodedData": URL_SAFE_NO_PAD.encode(data),
+    }))
+    .unwrap();
+    let indexes = BTreeMap::from([
+        (
+            "interface".to_string(),
+            Value::String("Records".to_string()),
+        ),
+        ("method".to_string(), Value::String("Write".to_string())),
+        (
+            "module".to_string(),
+            Value::String(permissions::PERMISSIONS_MODULE_URI.to_string()),
+        ),
+        (
+            "modulePath".to_string(),
+            Value::String(permissions::PERMISSIONS_REVOCATION_PATH.to_string()),
+        ),
+        ("parentId".to_string(), Value::String(grant_id.to_string())),
+        (
+            "recordId".to_string(),
+            Value::String(revocation_id.to_string()),
+        ),
         ("isLatestBaseState".to_string(), Value::Bool(true)),
         (
             "messageTimestamp".to_string(),
