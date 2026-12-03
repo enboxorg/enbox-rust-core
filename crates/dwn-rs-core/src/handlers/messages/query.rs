@@ -357,6 +357,7 @@ mod tests {
     use crate::errors::{EventLogError, MessageStoreError, StoreError};
     use crate::events::stream::MessageEvent;
     use crate::fields::WriteFields;
+    use crate::filters::{Filter, FilterKey};
     use crate::handlers::messages::authorization::{
         MessagesAuthorization, MessagesRoleAuthorization, QueryAuthorization,
     };
@@ -384,6 +385,7 @@ mod tests {
     struct MockReader {
         reads: Arc<Mutex<VecDeque<Result<EventLogReadResult, EventLogError>>>>,
         fingerprints: Arc<Mutex<VecDeque<Result<Fingerprint, EventLogError>>>>,
+        options: Arc<Mutex<Vec<EventLogReadOptions>>>,
     }
 
     impl MockReader {
@@ -394,11 +396,16 @@ mod tests {
             Self {
                 reads: Arc::new(Mutex::new(VecDeque::from([read]))),
                 fingerprints: Arc::new(Mutex::new(VecDeque::from([fingerprint]))),
+                options: Arc::new(Mutex::new(Vec::new())),
             }
         }
 
         fn with_read(result: Result<EventLogReadResult, EventLogError>) -> Self {
             Self::new(result, Ok(Fingerprint::default()))
+        }
+
+        fn recorded_options(&self) -> Vec<EventLogReadOptions> {
+            self.options.lock().unwrap().clone()
         }
     }
 
@@ -406,8 +413,9 @@ mod tests {
         async fn log_read(
             &self,
             _tenant: &str,
-            _options: EventLogReadOptions,
+            options: EventLogReadOptions,
         ) -> Result<EventLogReadResult, EventLogError> {
+            self.options.lock().unwrap().push(options);
             self.reads
                 .lock()
                 .unwrap()
@@ -633,6 +641,32 @@ mod tests {
             cids_only,
         };
         let descriptor_json = serde_json::to_value(&descriptor).unwrap();
+        let payload = json!({
+            "descriptorCid": generate_cid_from_json(&descriptor_json).unwrap().to_string(),
+        });
+        let signature = Jws::create(
+            serde_json::to_vec(&payload).unwrap().as_slice(),
+            &[test_signer()],
+        )
+        .await
+        .unwrap();
+        json!({
+            "descriptor": descriptor_json,
+            "authorization": { "signature": signature },
+        })
+    }
+
+    /// Builds a query whose `filters` are the raw wire JSON, so deserialization
+    /// of `messageTimestamp` is exercised rather than bypassed by typed values.
+    async fn signed_query_message_with_wire_filters(
+        filters: serde_json::Value,
+    ) -> serde_json::Value {
+        let descriptor_json = json!({
+            "interface": "Messages",
+            "method": "Query",
+            "messageTimestamp": "2025-06-01T00:00:00.000000Z",
+            "filters": filters,
+        });
         let payload = json!({
             "descriptorCid": generate_cid_from_json(&descriptor_json).unwrap().to_string(),
         });
@@ -1004,6 +1038,7 @@ mod tests {
                 Ok(Fingerprint::default()),
                 Ok(Fingerprint::default()),
             ]))),
+            options: Arc::new(Mutex::new(Vec::new())),
         };
         let handler = handler_with_reader(reader);
 
@@ -1016,10 +1051,60 @@ mod tests {
         assert_eq!(second.reply.drained, Some(true));
     }
 
+    #[tokio::test]
+    async fn wire_message_timestamp_ranges_reach_the_feed_filters() {
+        let reader = MockReader::with_read(Ok(EventLogReadResult::default()));
+        let handler = handler_with_reader(reader.clone());
+
+        for wire in [
+            json!([{ "messageTimestamp": { "from": "2025-01-01T00:00:00.000000Z" } }]),
+            json!([{ "messageTimestamp": { "to": "2025-01-02T00:00:00.000000Z" } }]),
+            json!([{ "messageTimestamp": {
+                "from": "2025-01-01T00:00:00.000000Z",
+                "to": "2025-01-02T00:00:00.000000Z",
+            } }]),
+        ] {
+            let msg = signed_query_message_with_wire_filters(wire).await;
+            let reply = handler.run(TENANT, &msg, None).await;
+            assert_eq!(reply.status.code, 200, "{}", reply.status.detail);
+        }
+
+        let options = reader.recorded_options();
+        assert_eq!(options.len(), 3);
+        let expected = [
+            RangeFilter::Criterion(
+                Bound::Included("2025-01-01T00:00:00.000000Z".to_string()),
+                Bound::Unbounded,
+            ),
+            RangeFilter::Criterion(
+                Bound::Unbounded,
+                Bound::Excluded("2025-01-02T00:00:00.000000Z".to_string()),
+            ),
+            RangeFilter::Criterion(
+                Bound::Included("2025-01-01T00:00:00.000000Z".to_string()),
+                Bound::Excluded("2025-01-02T00:00:00.000000Z".to_string()),
+            ),
+        ];
+        for (options, expected) in options.iter().zip(expected) {
+            let mut sets = options
+                .filters
+                .clone()
+                .expect("filters forwarded to the feed")
+                .into_iter()
+                .collect::<Vec<_>>();
+            assert_eq!(sets.len(), 1);
+            let expected = Filter::<Value>::Range(expected.into());
+            assert_eq!(
+                sets.remove(0)
+                    .get(&FilterKey::Index("messageTimestamp".to_string())),
+                Some(&expected),
+            );
+        }
+    }
+
     // =======================================================================
     // cidsOnly
     // =======================================================================
-
     #[tokio::test]
     async fn cids_only_retains_feed_metadata_only() {
         let msg = records_write_message();

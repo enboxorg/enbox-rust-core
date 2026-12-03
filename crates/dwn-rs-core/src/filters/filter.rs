@@ -4,10 +4,145 @@ use serde::{Deserialize, Serialize};
 
 use crate::value::Value;
 
-#[derive(Copy, Serialize, Deserialize, Clone, Debug, PartialEq)]
+/// A DWN range filter.
+///
+/// `Numeric` is the `gt`/`gte`/`lt`/`lte` wire form. `Criterion` is the
+/// `from`/`to` wire form: `from` is an inclusive lower bound and `to` is an
+/// exclusive upper bound, matching Enbox `convertRangeCriterion`.
+#[derive(Copy, Clone, Debug, PartialEq)]
 pub enum RangeFilter<T> {
     Numeric(Bound<T>, Bound<T>),
     Criterion(Bound<T>, Bound<T>),
+}
+
+impl<T: Serialize> Serialize for RangeFilter<T> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeMap;
+
+        let mut map = serializer.serialize_map(Some(2))?;
+
+        match self {
+            RangeFilter::Numeric(beg, end) => {
+                match beg {
+                    Bound::Included(v) => map.serialize_entry("gte", v)?,
+                    Bound::Excluded(v) => map.serialize_entry("gt", v)?,
+                    Bound::Unbounded => {}
+                }
+                match end {
+                    Bound::Included(v) => map.serialize_entry("lte", v)?,
+                    Bound::Excluded(v) => map.serialize_entry("lt", v)?,
+                    Bound::Unbounded => {}
+                }
+            }
+            RangeFilter::Criterion(beg, end) => {
+                // `from`/`to` is the canonical form. Any other hand-built bound
+                // keeps its comparison semantics through the equivalent key.
+                match beg {
+                    Bound::Included(v) => map.serialize_entry("from", v)?,
+                    Bound::Excluded(v) => map.serialize_entry("gt", v)?,
+                    Bound::Unbounded => {}
+                }
+                match end {
+                    Bound::Excluded(v) => map.serialize_entry("to", v)?,
+                    Bound::Included(v) => map.serialize_entry("lte", v)?,
+                    Bound::Unbounded => {}
+                }
+            }
+        }
+
+        map.end()
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for RangeFilter<T> {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct RangeFilterVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for RangeFilterVisitor<T> {
+            type Value = RangeFilter<T>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+                formatter.write_str("a range filter object with from/to or gt/gte/lt/lte bounds")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut lower: Option<Bound<T>> = None;
+                let mut upper: Option<Bound<T>> = None;
+                let mut saw_numeric = false;
+                let mut saw_criterion = false;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    let is_criterion = matches!(key.as_str(), "from" | "to");
+                    let is_numeric = matches!(key.as_str(), "gt" | "gte" | "lt" | "lte");
+
+                    if !is_criterion && !is_numeric {
+                        return Err(serde::de::Error::custom(format!(
+                            "invalid range key: {key}"
+                        )));
+                    }
+                    if (is_criterion && saw_numeric) || (is_numeric && saw_criterion) {
+                        return Err(serde::de::Error::custom(
+                            "cannot mix from/to with gt/gte/lt/lte",
+                        ));
+                    }
+                    if is_criterion {
+                        saw_criterion = true;
+                    } else {
+                        saw_numeric = true;
+                    }
+
+                    match key.as_str() {
+                        "from" | "gt" | "gte" => {
+                            if lower.is_some() {
+                                return Err(serde::de::Error::custom("multiple lower bounds"));
+                            }
+                            let value = map.next_value::<T>()?;
+                            lower = Some(if key == "gt" {
+                                Bound::Excluded(value)
+                            } else {
+                                Bound::Included(value)
+                            });
+                        }
+                        "to" | "lt" | "lte" => {
+                            if upper.is_some() {
+                                return Err(serde::de::Error::custom("multiple upper bounds"));
+                            }
+                            let value = map.next_value::<T>()?;
+                            upper = Some(if key == "lte" {
+                                Bound::Included(value)
+                            } else {
+                                Bound::Excluded(value)
+                            });
+                        }
+                        _ => unreachable!("range key already classified"),
+                    }
+                }
+
+                if lower.is_none() && upper.is_none() {
+                    return Err(serde::de::Error::custom("empty range filter"));
+                }
+                let lower = lower.unwrap_or(Bound::Unbounded);
+                let upper = upper.unwrap_or(Bound::Unbounded);
+
+                Ok(if saw_criterion {
+                    RangeFilter::Criterion(lower, upper)
+                } else {
+                    RangeFilter::Numeric(lower, upper)
+                })
+            }
+        }
+
+        deserializer.deserialize_map(RangeFilterVisitor(std::marker::PhantomData))
+    }
 }
 
 impl From<RangeFilter<String>> for RangeFilter<Value> {
@@ -50,7 +185,6 @@ pub struct SubtreeFilter {
 #[serde(untagged)]
 pub enum Filter<T> {
     Equal(T),
-    #[serde(with = "range_filter_serializer")]
     Range(RangeFilter<T>),
     OneOf(Vec<T>),
     #[serde(with = "prefix_filter_serializer")]
@@ -106,41 +240,14 @@ pub mod prefix_filter_serializer {
 
 pub mod range_filter_serializer {
     use super::*;
-    use serde::ser::{Serialize, SerializeMap, Serializer};
+    use serde::ser::Serializer;
 
     pub fn serialize<S, T>(range_filter: &RangeFilter<T>, serializer: S) -> Result<S::Ok, S::Error>
     where
         S: Serializer,
         T: Serialize,
     {
-        let mut map = serializer.serialize_map(Some(2))?;
-
-        match range_filter {
-            RangeFilter::Numeric(beg, end) => {
-                if let Bound::Included(ref v) = beg {
-                    map.serialize_entry("gte", v)?;
-                } else if let Bound::Excluded(ref v) = beg {
-                    map.serialize_entry("gt", v)?;
-                }
-
-                if let Bound::Included(ref v) = end {
-                    map.serialize_entry("lte", v)?;
-                } else if let Bound::Excluded(ref v) = end {
-                    map.serialize_entry("lt", v)?;
-                }
-            }
-            RangeFilter::Criterion(beg, end) => {
-                if let Bound::Included(ref v) = beg {
-                    map.serialize_entry("from", v)?;
-                }
-
-                if let Bound::Included(ref v) = end {
-                    map.serialize_entry("to", v)?;
-                }
-            }
-        }
-
-        map.end()
+        range_filter.serialize(serializer)
     }
 
     pub fn serialize_optional<S, T>(
@@ -201,7 +308,7 @@ pub mod range_filter_serializer {
                 Test {
                     range_filter: Filter::Range(RangeFilter::Criterion(
                         Bound::Included(1),
-                        Bound::Included(2),
+                        Bound::Excluded(2),
                     )),
                     json: json!({
                         "from": 1,
@@ -211,7 +318,7 @@ pub mod range_filter_serializer {
                 Test {
                     range_filter: Filter::Range(RangeFilter::Criterion(
                         Bound::<i32>::Unbounded,
-                        Bound::Included(2),
+                        Bound::Excluded(2),
                     )),
                     json: json!({
                         "to": 2,
@@ -283,7 +390,7 @@ pub mod range_filter_serializer {
                 Test {
                     range_filter: SomeFilter::MaybeRange(Some(RangeFilter::Criterion(
                         Bound::Included(1),
-                        Bound::Included(2),
+                        Bound::Excluded(2),
                     ))),
                     json: json!({
                         "from": 1,
@@ -293,7 +400,7 @@ pub mod range_filter_serializer {
                 Test {
                     range_filter: SomeFilter::MaybeRange(Some(RangeFilter::Criterion(
                         Bound::<i32>::Unbounded,
-                        Bound::Included(2),
+                        Bound::Excluded(2),
                     ))),
                     json: json!({
                         "to": 2,
@@ -370,7 +477,7 @@ impl<'de> serde::de::Visitor<'de> for FilterVisitor {
                             _ => return Err(serde::de::Error::custom("multiple lower bounds")),
                         },
                         "to" => match range.1 {
-                            Bound::Unbounded => range.1 = Bound::Included(value),
+                            Bound::Unbounded => range.1 = Bound::Excluded(value),
                             _ => return Err(serde::de::Error::custom("multiple upper bounds")),
                         },
                         _ => {} // Already checked by outer match
@@ -602,7 +709,7 @@ mod test {
             Test {
                 filter: Filter::Range(RangeFilter::Criterion(
                     Bound::Included(Value::Number(1)),
-                    Bound::Included(Value::Number(2)),
+                    Bound::Excluded(Value::Number(2)),
                 )),
                 json: json!({
                     "from": 1,
@@ -612,7 +719,7 @@ mod test {
             Test {
                 filter: Filter::Range(RangeFilter::Criterion(
                     Bound::<Value>::Unbounded,
-                    Bound::Included(Value::Number(2)),
+                    Bound::Excluded(Value::Number(2)),
                 )),
                 json: json!({
                     "to": 2,
@@ -692,7 +799,7 @@ mod test {
                 }),
                 filter: Filter::Range(RangeFilter::Criterion(
                     Bound::Included(Value::Number(1)),
-                    Bound::Included(Value::Number(2)),
+                    Bound::Excluded(Value::Number(2)),
                 )),
             },
             Test {
@@ -701,7 +808,7 @@ mod test {
                 }),
                 filter: Filter::Range(RangeFilter::Criterion(
                     Bound::<Value>::Unbounded,
-                    Bound::Included(Value::Number(2)),
+                    Bound::Excluded(Value::Number(2)),
                 )),
             },
             Test {
