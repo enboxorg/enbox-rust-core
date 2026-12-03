@@ -54,7 +54,7 @@ A PR that changes parity-affecting behaviour (DWN handlers, wire shapes, encrypt
 | Audience key delivery lifecycle; legacy `delegateKeyDelivery` removal | partial — #275 | Legacy delivery model still present in `dwn-rs-agent::auth::connect` (#275). |
 | Unauthenticated A256CTR hardening (decrypt ordering, (CEK, IV) reuse) | partial — #276 | Same as upstream CTR model; hardening open (#276). |
 | Recipient selection from resolved DID `keyAgreement` | parity | `encryption/resolution.rs` tests; `spec/did/did-key-ed25519-key-agreement.json`, `did-dht-key-agreement.json`. |
-| Encryption-domain contributions to durable-feed fingerprints | partial — #241 | Global, module and permission (`perm:`) domains are implemented (`module_fingerprint_scope`/`permission_fingerprint_scope` in `handlers/messages/query.rs`, `stores/replication_feed_reader.rs`). Missing: the `enc:<moduleUri>` domain and the encryption-module shadow filter for grantKey/wrappedGrantKey records tagged with `tag.module`, so module-scoped fingerprints and inventories can differ from TS. |
+| Encryption-domain contributions to durable-feed fingerprints | parity | Global, `module:`, `perm:` and `enc:<moduleUri>` domains compose as `module:<M> ^ perm:<M> ^ enc:<M>` (`handlers/messages/common.rs`, `stores/replication_feed_reader.rs`, SQLite `message_store.rs`). Full-access callers get Permissions and Encryption shadow filters on `tag.module`. Covered by `stores/replication_feed_conformance.rs` and `dwn-rs-stores/tests/battery/messages_encryption_domain.rs`. Rust still refuses a fingerprint for an empty-string `module` filter (documented divergence). |
 | Legacy JWE General serialization | legacy Rust extension | Removed upstream; not presented as parity. |
 
 ## Store contracts and replication
