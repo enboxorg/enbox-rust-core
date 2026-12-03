@@ -1469,8 +1469,10 @@ where
         .filter
         .as_ref()
         .and_then(|filter| filter.module.as_deref());
+    // A grant scoped to another module cannot widen visibility of the queried
+    // module, so the query degrades to published-only instead of failing.
     if module_in_grant.is_some() && module_in_message != module_in_grant {
-        return Err(GrantError::OutsideScope.into());
+        return Ok(false);
     }
     Ok(true)
 }
