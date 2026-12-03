@@ -17,6 +17,7 @@ mod native_dwn_integration;
 mod records_context_subtree;
 mod records_convergence;
 mod records_record_limit;
+mod records_subscribe_tenant_gate;
 mod sqlite_aux_persistence;
 mod sqlite_disk_persistence;
 mod store_conformance;

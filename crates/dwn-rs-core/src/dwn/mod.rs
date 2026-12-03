@@ -60,6 +60,15 @@ impl TenantGate for AllowAllTenantGate {
     }
 }
 
+impl TenantGate for Arc<dyn TenantGate> {
+    fn is_active_tenant<'a>(
+        &'a self,
+        tenant: &'a str,
+    ) -> Pin<Box<dyn Future<Output = TenantGateResult> + Send + 'a>> {
+        self.as_ref().is_active_tenant(tenant)
+    }
+}
+
 impl MessageKind {
     /// Recognize the `interface`/`method` pair, the first stage of admission.
     ///
@@ -428,7 +437,10 @@ where
             .await
     }
 
-    async fn validate_tenant(&self, tenant: &str) -> Option<Response<Reply>> {
+    /// The one tenant-admission check every entry point runs before doing any message work.
+    ///
+    /// Returns the `401` reply for an inactive tenant, or `None` when the tenant may proceed.
+    pub async fn validate_tenant(&self, tenant: &str) -> Option<Response<Reply>> {
         let result = self.config.tenant_gate.is_active_tenant(tenant).await;
         if result.is_active_tenant {
             return None;
