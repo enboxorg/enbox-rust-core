@@ -18,7 +18,7 @@ use dwn_rs_core::sync::{
     NativeSyncEngine, SyncError, SyncIdentityOptions, SyncOnceRequest, SyncOnceResult, SyncResult,
     SyncRunStatus,
 };
-use dwn_rs_core::{Reply, Response};
+use dwn_rs_core::{AllowAllTenantGate, Reply, Response, TenantGate};
 use tokio::sync::RwLock;
 
 use crate::{SqliteResumableTaskStore, SqliteStateIndex, SqliteStore, SqliteSyncLedger};
@@ -31,7 +31,7 @@ type NativeDwn = Dwn<
     SqliteResumableTaskStore,
     SqliteStore,
     (),
-    dwn_rs_core::AllowAllTenantGate,
+    Arc<dyn TenantGate>,
 >;
 
 /// SQLite-backed native DWN with durable auxiliary stores.
@@ -52,12 +52,20 @@ impl SqliteNativeDwn {
     pub async fn open_in_memory(
         public_key_resolver: StaticPublicKeyResolver,
     ) -> Result<Self, NativeDwnOpenError> {
+        Self::open_in_memory_with_gate(public_key_resolver, Arc::new(AllowAllTenantGate)).await
+    }
+
+    /// Open an in-memory SQLite native node that enforces `tenant_gate` on every message path.
+    pub async fn open_in_memory_with_gate(
+        public_key_resolver: StaticPublicKeyResolver,
+        tenant_gate: Arc<dyn TenantGate>,
+    ) -> Result<Self, NativeDwnOpenError> {
         let (event_log, store) = DurableEventLog::paired_message_store(
             |publisher| Ok::<_, NativeDwnOpenError>(SqliteStore::in_memory(Some(publisher))),
             None,
         )?;
 
-        Self::open(store, public_key_resolver, event_log).await
+        Self::open(store, public_key_resolver, event_log, tenant_gate).await
     }
 
     /// Open a SQLite native node at `path` with the supplied public-key resolver.
@@ -65,18 +73,28 @@ impl SqliteNativeDwn {
         path: impl AsRef<std::path::Path>,
         public_key_resolver: StaticPublicKeyResolver,
     ) -> Result<Self, NativeDwnOpenError> {
+        Self::open_at_with_gate(path, public_key_resolver, Arc::new(AllowAllTenantGate)).await
+    }
+
+    /// Open a SQLite native node at `path` that enforces `tenant_gate` on every message path.
+    pub async fn open_at_with_gate(
+        path: impl AsRef<std::path::Path>,
+        public_key_resolver: StaticPublicKeyResolver,
+        tenant_gate: Arc<dyn TenantGate>,
+    ) -> Result<Self, NativeDwnOpenError> {
         let (event_log, store) = DurableEventLog::paired_message_store(
             |publisher| Ok::<_, NativeDwnOpenError>(SqliteStore::new(path, publisher)),
             None,
         )?;
 
-        Self::open(store, public_key_resolver, event_log).await
+        Self::open(store, public_key_resolver, event_log, tenant_gate).await
     }
 
     async fn open(
         store: SqliteStore,
         public_key_resolver: StaticPublicKeyResolver,
         event_log: DurableEventLog<SqliteStore, InProcessWakeBus>,
+        tenant_gate: Arc<dyn TenantGate>,
     ) -> Result<Self, NativeDwnOpenError> {
         store
             .connection()
@@ -100,7 +118,7 @@ impl SqliteNativeDwn {
         let dwn = Arc::new(build_native_dwn_with_resolver(
             NativeDwnConfig {
                 stores: stores.clone(),
-                tenant_gate: dwn_rs_core::AllowAllTenantGate,
+                tenant_gate,
             },
             public_key_resolver.clone(),
         ));
@@ -140,12 +158,22 @@ impl SqliteNativeDwn {
     }
 
     /// Subscribe to record updates via the event log (used by WebSocket loopback).
+    ///
+    /// Admission runs first, through the same tenant check as every other message path, so an
+    /// inactive tenant never reaches ingress, authorization, or the event log.
     pub async fn subscribe_records(
         &self,
         tenant: &str,
         message: serde_json::Value,
         listener: SubscriptionListener,
     ) -> RecordsSubscribeReply {
+        if let Some(reply) = self.dwn.validate_tenant(tenant).await {
+            return RecordsSubscribeReply {
+                reply: Response::new(reply.status, Default::default()),
+                subscription: None,
+            };
+        }
+
         self.records_subscribe
             .handle_subscribe(tenant, &message, listener)
             .await
