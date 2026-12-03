@@ -1004,6 +1004,34 @@ mod feed_tests {
         if let Some(grants) = &grants {
             descriptor["permissionGrantIds"] = serde_json::json!(grants);
         }
+        signed_subscribe_message(descriptor, grants, module_role, signer).await
+    }
+
+    /// Builds a subscribe request whose `filters` are raw wire JSON, so
+    /// `messageTimestamp` range deserialization is exercised.
+    async fn subscribe_message_with_wire_filters(
+        filters: serde_json::Value,
+        cursor: Option<crate::ProgressToken>,
+        signer: crate::auth::PrivateJwkSigner,
+    ) -> Message<Descriptor> {
+        let mut descriptor = serde_json::json!({
+            "interface": "Messages",
+            "method": "Subscribe",
+            "messageTimestamp": "2025-01-02T00:00:00.000000Z",
+            "filters": filters,
+        });
+        if let Some(cursor) = &cursor {
+            descriptor["cursor"] = serde_json::to_value(cursor).expect("cursor");
+        }
+        signed_subscribe_message(descriptor, None, None, signer).await
+    }
+
+    async fn signed_subscribe_message(
+        descriptor: serde_json::Value,
+        grants: Option<Vec<String>>,
+        module_role: Option<&str>,
+        signer: crate::auth::PrivateJwkSigner,
+    ) -> Message<Descriptor> {
         let parsed: Descriptor = serde_json::from_value(descriptor).expect("subscribe descriptor");
         let descriptor = serde_json::to_value(&parsed).expect("canonical descriptor");
         let mut payload = serde_json::json!({
@@ -1150,6 +1178,49 @@ mod feed_tests {
             fingerprint.hex()
         );
         assert!(reply.reply.reply.head.is_some(), "head is observed");
+    }
+
+    #[tokio::test]
+    async fn wire_message_timestamp_ranges_filter_the_replay() {
+        let feed = Feed::new().await;
+        let early = feed.put_note("2025-01-01T00:00:01.000000Z").await;
+        let boundary = feed.put_note("2025-01-01T00:00:05.000000Z").await;
+        let late = feed.put_note("2025-01-01T00:00:10.000000Z").await;
+
+        let events: Arc<Mutex<Vec<SubscriptionMessage>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = events.clone();
+        let listener: SubscriptionListener =
+            Box::new(move |message| sink.lock().expect("events").push(message));
+
+        let epoch = feed.store.epoch().await.expect("epoch");
+        let cursor = build_token(FEED_TENANT, &epoch, 0, None);
+        let message = subscribe_message_with_wire_filters(
+            serde_json::json!([{
+                "messageTimestamp": {
+                    "from": "2025-01-01T00:00:00.000000Z",
+                    "to": "2025-01-01T00:00:05.000000Z",
+                },
+            }]),
+            Some(cursor),
+            test_signer(),
+        )
+        .await;
+        let reply = feed
+            .handler()
+            .handle_subscribe(FEED_TENANT, &message, listener)
+            .await;
+
+        assert_eq!(
+            reply.reply.status.code, 200,
+            "{}",
+            reply.reply.status.detail
+        );
+        assert!(reply.subscription.is_some());
+        assert_eq!(
+            collected(&events),
+            BTreeSet::from([early]),
+            "only timestamps inside [from, to) are replayed; boundary {boundary} and {late} stay out"
+        );
     }
 
     // Covers: ENBOX-SYNC-001

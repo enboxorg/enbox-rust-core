@@ -180,6 +180,78 @@ async fn records_write_read_query_and_count_published_inline_data() {
     );
 }
 
+#[tokio::test]
+async fn records_query_and_count_accept_wire_range_filters() {
+    const TIMESTAMP: &str = "2025-01-01T00:00:00.000000Z";
+
+    let mut message_store = TestMessageStore::default();
+    let mut data_store = TestDataStore::default();
+    message_store.open().await.unwrap();
+    data_store.open().await.unwrap();
+    put_notes_module_without_actions(TENANT, &message_store).await;
+
+    let write_handler = RecordsWriteHandler::<_, _>::new(
+        message_store.clone(),
+        data_store.clone(),
+        Some(Arc::new(test_resolver())),
+    );
+    let query_handler = RecordsQueryHandler::new(message_store.clone(), None);
+    let count_handler = RecordsCountHandler::new(message_store.clone(), None);
+
+    for (timestamp, payload) in [
+        (TIMESTAMP, &b"aaa"[..]),
+        ("2025-01-05T00:00:00.000000Z", &b"aaaaaaaaa"[..]),
+    ] {
+        let data = Bytes::copy_from_slice(payload);
+        let write = signed_write_message(WriteSpec {
+            data_cid: generate_dag_pb_cid_from_bytes(&data).to_string(),
+            data_size: data.len() as u64,
+            published: Some(true),
+            ..WriteSpec::new(timestamp)
+        })
+        .await;
+        let reply = write_handler.run(TENANT, &write, Some(data)).await;
+        assert_eq!(reply.status.code, 202, "{}", reply.status.detail);
+    }
+
+    // The test store compares range bounds as strings, so keep sizes
+    // single-digit to exercise numeric bounds faithfully.
+    let replies = [
+        (
+            json!({ "dateCreated": { "from": "2025-01-02T00:00:00.000000Z" } }),
+            1,
+        ),
+        (
+            json!({ "dateCreated": { "to": "2025-01-05T00:00:00.000000Z" } }),
+            1,
+        ),
+        (
+            json!({ "dateCreated": {
+                "from": "2025-01-01T00:00:00.000000Z",
+                "to": "2025-01-05T00:00:00.000000Z",
+            } }),
+            1,
+        ),
+        (json!({ "dataSize": { "gte": 4 } }), 1),
+        (json!({ "dataSize": { "gt": 3, "lte": 9 } }), 1),
+    ];
+    for (filter, expected) in replies {
+        let query = unsigned_query_message(filter.clone());
+        let reply = query_handler.run(TENANT, &query, None).await;
+        assert_eq!(reply.status.code, 200, "{filter}: {}", reply.status.detail);
+        assert_eq!(
+            reply.reply.entries.as_ref().map(Vec::len),
+            Some(expected),
+            "{filter}"
+        );
+
+        let count = unsigned_count_message(filter.clone());
+        let reply = count_handler.run(TENANT, &count, None).await;
+        assert_eq!(reply.status.code, 200, "{filter}: {}", reply.status.detail);
+        assert_eq!(reply.reply.count, Some(expected as u64), "{filter}");
+    }
+}
+
 // Covers: DWN-REC-001
 #[tokio::test]
 async fn typed_write_parameter_authorization_payload_is_admissible() {
