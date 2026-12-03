@@ -214,8 +214,6 @@ async fn records_query_and_count_accept_wire_range_filters() {
         assert_eq!(reply.status.code, 202, "{}", reply.status.detail);
     }
 
-    // The test store compares range bounds as strings, so keep sizes
-    // single-digit to exercise numeric bounds faithfully.
     let replies = [
         (
             json!({ "dateCreated": { "from": "2025-01-02T00:00:00.000000Z" } }),
@@ -246,6 +244,83 @@ async fn records_query_and_count_accept_wire_range_filters() {
         );
 
         let count = unsigned_count_message(filter.clone());
+        let reply = count_handler.run(TENANT, &count, None).await;
+        assert_eq!(reply.status.code, 200, "{filter}: {}", reply.status.detail);
+        assert_eq!(reply.reply.count, Some(expected as u64), "{filter}");
+    }
+}
+
+async fn owner_signed_request(mut message: serde_json::Value) -> serde_json::Value {
+    let descriptor = message["descriptor"].clone();
+    let signature = signature_for_descriptor(&descriptor, json!({}), test_signer()).await;
+    message["authorization"] = json!({ "signature": signature });
+    message
+}
+
+#[tokio::test]
+async fn records_query_and_count_apply_date_published_and_date_updated_wire_ranges() {
+    let mut message_store = TestMessageStore::default();
+    let mut data_store = TestDataStore::default();
+    message_store.open().await.unwrap();
+    data_store.open().await.unwrap();
+    put_notes_module_without_actions(TENANT, &message_store).await;
+
+    let write_handler = RecordsWriteHandler::<_, _>::new(
+        message_store.clone(),
+        data_store.clone(),
+        Some(Arc::new(test_resolver())),
+    );
+    let query_handler = RecordsQueryHandler::new(message_store.clone(), None);
+    let count_handler = RecordsCountHandler::new(message_store.clone(), None);
+
+    for (timestamp, published, payload) in [
+        ("2025-01-01T00:00:00.000000Z", true, &b"a"[..]),
+        ("2025-01-04T00:00:00.000000Z", false, &b"bb"[..]),
+        ("2025-01-05T00:00:00.000000Z", true, &b"ccc"[..]),
+    ] {
+        let data = Bytes::copy_from_slice(payload);
+        let write = signed_write_message(WriteSpec {
+            data_cid: generate_dag_pb_cid_from_bytes(&data).to_string(),
+            data_size: data.len() as u64,
+            published: Some(published),
+            ..WriteSpec::new(timestamp)
+        })
+        .await;
+        let reply = write_handler.run(TENANT, &write, Some(data)).await;
+        assert_eq!(reply.status.code, 202, "{}", reply.status.detail);
+    }
+
+    let cases = [
+        (
+            json!({ "datePublished": {
+                "from": "2025-01-02T00:00:00.000000Z",
+                "to": "2025-01-06T00:00:00.000000Z",
+            } }),
+            1,
+        ),
+        (
+            json!({ "datePublished": { "to": "2025-01-04T00:00:00.000000Z" } }),
+            1,
+        ),
+        (
+            json!({ "dateUpdated": {
+                "from": "2025-01-01T00:00:00.000000Z",
+                "to": "2025-01-05T00:00:00.000000Z",
+            } }),
+            2,
+        ),
+    ];
+    for (filter, expected) in cases {
+        let query = owner_signed_request(unsigned_query_message(filter.clone())).await;
+        let reply = query_handler.run(TENANT, &query, None).await;
+        assert_eq!(reply.status.code, 200, "{filter}: {}", reply.status.detail);
+        assert_eq!(
+            reply.reply.entries.as_ref().map(Vec::len),
+            Some(expected),
+            "{filter}"
+        );
+
+        let count = owner_signed_request(unsigned_count_message(filter.clone())).await;
         let reply = count_handler.run(TENANT, &count, None).await;
         assert_eq!(reply.status.code, 200, "{filter}: {}", reply.status.detail);
         assert_eq!(reply.reply.count, Some(expected as u64), "{filter}");
