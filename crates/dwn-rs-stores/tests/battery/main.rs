@@ -21,4 +21,5 @@ mod sqlite_aux_persistence;
 mod sqlite_disk_persistence;
 mod store_conformance;
 mod sync_ledger_integration;
+mod tag_index_keys;
 mod visibility_parity;
