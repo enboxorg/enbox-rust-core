@@ -265,12 +265,7 @@ fn filters_from_json(value: &JsonValue) -> Result<Filters, String> {
                 serde_json::from_value(filter_value)
                     .map_err(|err: serde_json::Error| err.to_string())?
             };
-            let filter_key = if let Some(tag) = key.strip_prefix("tag.") {
-                FilterKey::Tag(tag.to_string())
-            } else {
-                FilterKey::Index(key)
-            };
-            out.insert(filter_key, filter);
+            out.insert(FilterKey::Index(key), filter);
         }
         sets.push(out);
     }
@@ -289,4 +284,22 @@ fn write_response(
     };
     writeln!(io::stdout(), "{response}")?;
     io::stdout().flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dwn_rs_core::filters::matches_filters;
+    use dwn_rs_core::Value;
+
+    #[test]
+    fn tag_filters_address_the_prefixed_tag_index() {
+        let filters = filters_from_json(&json!([{ "tag.module": "proto" }])).unwrap();
+
+        let tagged = BTreeMap::from([("tag.module".to_string(), Value::String("proto".into()))]);
+        let bare = BTreeMap::from([("module".to_string(), Value::String("proto".into()))]);
+
+        assert!(matches_filters(&tagged, Some(&filters)));
+        assert!(!matches_filters(&bare, Some(&filters)));
+    }
 }
