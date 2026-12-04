@@ -89,9 +89,12 @@ impl EffectivePolicy {
             .record_node(&descriptor.module_path)
             .cloned()
             .ok_or_else(|| {
-                format!(
-                    "ModuleAuthorizationInvalidModulePath: {} is not defined",
-                    descriptor.module_path
+                DwnError::new(
+                    DwnErrorCode::ModuleAuthorizationInvalidType,
+                    format!(
+                        "no local record type defined for modulePath {}",
+                        descriptor.module_path
+                    ),
                 )
             })?;
         if node.kind == ResolvedModuleNodeKind::Ref {

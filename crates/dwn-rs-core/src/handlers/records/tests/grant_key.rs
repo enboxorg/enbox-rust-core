@@ -1121,11 +1121,9 @@ async fn unexpected_path_falls_to_the_generic_gate() {
     )
     .await;
     assert_eq!(reply.status.code, 400, "{}", reply.status.detail);
-    assert!(
-        reply
-            .status
-            .detail
-            .starts_with("ModuleAuthorizationInvalidModulePath:"),
+    assert_eq!(
+        reply.status.error_code.as_deref(),
+        Some("ModuleAuthorizationInvalidType"),
         "generic gate preempts, got: {}",
         reply.status.detail
     );
