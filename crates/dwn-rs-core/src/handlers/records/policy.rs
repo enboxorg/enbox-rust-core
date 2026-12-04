@@ -106,9 +106,8 @@ impl EffectivePolicy {
         }
 
         let module_type = governing_type(&graph, &node)?;
-        // A type's `schema` and `dataFormats` are the only admission gates the
-        // module definition owns for record content. Absent means unconstrained;
-        // present means exact, with no registry fetch.
+        // A type's `schema` and `dataFormats` constrain the record's content
+        // descriptor: absent means unconstrained, present means an exact match.
         if let Some(expected_schema) = module_type.schema.as_deref() {
             if descriptor.schema.as_deref() != Some(expected_schema) {
                 return Err(DwnError::new(

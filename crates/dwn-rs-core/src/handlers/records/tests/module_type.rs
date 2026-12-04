@@ -87,6 +87,44 @@ async fn run(
     handler.run(TENANT, &message, Some(data)).await
 }
 
+async fn seed_note(
+    handler: &RecordsWriteHandler<TestMessageStore, TestDataStore>,
+    schema: Option<&str>,
+    data_format: &str,
+) -> serde_json::Value {
+    let data = Bytes::from_static(b"typed note");
+    let message = signed_write_message(WriteSpec {
+        data_cid: generate_dag_pb_cid_from_bytes(&data).to_string(),
+        data_size: data.len() as u64,
+        ..note_spec(TS, schema, data_format)
+    })
+    .await;
+    let reply = handler.run(TENANT, &message, Some(data)).await;
+    assert_eq!(reply.status.code, 202, "{}", reply.status.detail);
+    message
+}
+
+fn note_update(
+    initial: &serde_json::Value,
+    timestamp: &str,
+    schema: Option<&str>,
+    data_format: &str,
+) -> (WriteSpec, Bytes) {
+    let data = Bytes::from_static(b"updated note");
+    let spec = WriteSpec {
+        record_id: Some(initial["recordId"].as_str().unwrap().to_string()),
+        context_id: Some(initial["contextId"].as_str().unwrap().to_string()),
+        date_created: initial["descriptor"]["dateCreated"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+        data_cid: generate_dag_pb_cid_from_bytes(&data).to_string(),
+        data_size: data.len() as u64,
+        ..note_spec(timestamp, schema, data_format)
+    };
+    (spec, data)
+}
+
 fn assert_rejected(reply: &Response<crate::replies::records::Write>, code: &str) {
     assert_eq!(reply.status.code, 400, "{}", reply.status.detail);
     assert_eq!(reply.status.error_code.as_deref(), Some(code));
@@ -203,40 +241,47 @@ async fn non_tenant_writes_are_checked_before_authorization() {
 async fn updates_are_checked_against_the_governing_type() {
     let (_store, handler) = install(note_type(Some(SCHEMA), None)).await;
 
-    let data = Bytes::from_static(b"typed note");
-    let initial = signed_write_message(WriteSpec {
-        data_cid: generate_dag_pb_cid_from_bytes(&data).to_string(),
-        data_size: data.len() as u64,
-        ..note_spec(TS, Some(SCHEMA), "text/plain")
-    })
-    .await;
-    let initial_reply = handler.run(TENANT, &initial, Some(data)).await;
-    assert_eq!(
-        initial_reply.status.code, 202,
-        "{}",
-        initial_reply.status.detail
+    let initial = seed_note(&handler, Some(SCHEMA), "text/plain").await;
+    let (spec, data) = note_update(
+        &initial,
+        "2025-01-01T00:01:00.000000Z",
+        Some("https://schema.example/other"),
+        "text/plain",
     );
+    let reply = handler
+        .run(TENANT, &signed_write_message(spec).await, Some(data))
+        .await;
+    assert_rejected(&reply, "ModuleAuthorizationInvalidSchema");
+}
 
-    let record_id = initial["recordId"].as_str().unwrap().to_string();
-    let context_id = initial["contextId"].as_str().unwrap().to_string();
-    let update_data = Bytes::from_static(b"updated note");
-    let update = signed_write_message(WriteSpec {
-        record_id: Some(record_id),
-        context_id: Some(context_id),
-        date_created: initial["descriptor"]["dateCreated"]
-            .as_str()
-            .unwrap()
-            .to_string(),
-        data_cid: generate_dag_pb_cid_from_bytes(&update_data).to_string(),
-        data_size: update_data.len() as u64,
-        ..note_spec(
-            "2025-01-01T00:01:00.000000Z",
-            Some("https://schema.example/other"),
-            "text/plain",
-        )
-    })
+// Covers: DWN-PROTO-001, ENBOX-ERR-001
+#[tokio::test]
+async fn update_with_disallowed_data_format_is_rejected() {
+    let (_store, handler) = install(note_type(Some(SCHEMA), Some(&["text/plain"]))).await;
+
+    let initial = seed_note(&handler, Some(SCHEMA), "text/plain").await;
+    let (spec, data) = note_update(
+        &initial,
+        "2025-01-01T00:01:00.000000Z",
+        Some(SCHEMA),
+        "application/json",
+    );
+    let reply = handler
+        .run(TENANT, &signed_write_message(spec).await, Some(data))
+        .await;
+    assert_rejected(&reply, "ModuleAuthorizationIncorrectDataFormat");
+}
+
+// Covers: DWN-PROTO-001, ENBOX-ERR-001
+#[tokio::test]
+async fn schema_mismatch_takes_precedence_over_data_format_mismatch() {
+    let (_store, handler) = install(note_type(Some(SCHEMA), Some(&["text/plain"]))).await;
+
+    let reply = run(
+        &handler,
+        note_spec(TS, Some("https://schema.example/other"), "application/json"),
+    )
     .await;
-    let reply = handler.run(TENANT, &update, Some(update_data)).await;
     assert_rejected(&reply, "ModuleAuthorizationInvalidSchema");
 }
 
