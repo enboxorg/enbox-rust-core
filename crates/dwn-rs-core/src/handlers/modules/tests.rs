@@ -3060,6 +3060,7 @@ async fn write_child(
     writes: &RecordsWriteHandler<MemoryMessageStore, StubDataStore>,
     module: &str,
     module_path: &str,
+    schema: Option<&str>,
     parent: Option<(&str, &str)>,
     timestamp: &str,
 ) -> crate::Response<crate::replies::records::Write> {
@@ -3075,6 +3076,7 @@ async fn write_child(
     let message = signed_write_message(WriteSpec {
         module: module.to_string(),
         module_path: module_path.to_string(),
+        schema: schema.map(str::to_string),
         parent_id,
         parent_context_id,
         data_cid: generate_dag_pb_cid_from_bytes(&data).to_string(),
@@ -3197,7 +3199,15 @@ async fn attachment_removal_with_stored_records_is_rejected() {
     )
     .await;
 
-    let post = write_child(&writes, UPGRADE_PROVIDER, "post", None, UPGRADE_T2).await;
+    let post = write_child(
+        &writes,
+        UPGRADE_PROVIDER,
+        "post",
+        Some("https://schema.example/post"),
+        None,
+        UPGRADE_T2,
+    )
+    .await;
     assert_eq!(post.status.code, 202, "{}", post.status.detail);
     // The parent record id is derived from the signed descriptor; reuse the
     // stored record by reading it back.
@@ -3206,6 +3216,7 @@ async fn attachment_removal_with_stored_records_is_rejected() {
         &writes,
         UPGRADE_COMPOSER,
         "post/comment",
+        None,
         Some((&parent.0, &parent.1)),
         UPGRADE_T2,
     )
@@ -3240,6 +3251,7 @@ async fn newest_provider_post(
     let message = signed_write_message(WriteSpec {
         module: UPGRADE_PROVIDER.to_string(),
         module_path: "post".to_string(),
+        schema: Some("https://schema.example/post".to_string()),
         data_cid: generate_dag_pb_cid_from_bytes(&data).to_string(),
         data_size: data.len() as u64,
         ..WriteSpec::new(UPGRADE_T2)
@@ -3266,7 +3278,15 @@ async fn introducing_an_attachment_over_stored_records_is_rejected() {
     local.uses = None;
     install(&configures, local, UPGRADE_T1).await;
 
-    let post = write_child(&writes, UPGRADE_COMPOSER, "post", None, UPGRADE_T2).await;
+    let post = write_child(
+        &writes,
+        UPGRADE_COMPOSER,
+        "post",
+        Some("https://schema.example/post"),
+        None,
+        UPGRADE_T2,
+    )
+    .await;
     assert_eq!(post.status.code, 202, "{}", post.status.detail);
 
     let reply = run_flip_configure(
