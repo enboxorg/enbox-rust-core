@@ -18,6 +18,9 @@ use dwn_rs_core::auth::PrivateJwkSigner;
 use dwn_rs_core::cid::generate_dag_pb_cid_from_bytes;
 use dwn_rs_core::dwn::builder::{build_native_dwn_with_resolver, NativeDwnConfig, NativeDwnStores};
 use dwn_rs_core::dwn::Dwn;
+use dwn_rs_core::encryption::module::{
+    GRANT_KEY_PAYLOAD_SCHEMA_URI, WRAPPED_GRANT_KEY_ENVELOPE_SCHEMA_URI,
+};
 use dwn_rs_core::encryption::{
     ContentEncryptionAlgorithm, EncryptionEnvelope, KeyAgreementAlgorithm, KeyEncryption,
     ENCRYPTION_MODULE_GRANT_KEY_PATH, ENCRYPTION_MODULE_URI,
@@ -274,7 +277,8 @@ async fn signed_grant_key(
         tags: Some(delivery_tags(grant_id, tagged_module)),
         data_cid: generate_dag_pb_cid_from_bytes(&data).to_string(),
         data_size: data.len() as u64,
-        data_format: "application/octet-stream".to_string(),
+        data_format: "application/json".to_string(),
+        schema: Some(GRANT_KEY_PAYLOAD_SCHEMA_URI.to_string()),
         encryption: Some(grant_key_envelope()),
         ..WriteSpec::new(timestamp)
     })
@@ -309,6 +313,7 @@ async fn signed_wrapped_grant_key(
         data_cid: generate_dag_pb_cid_from_bytes(&data).to_string(),
         data_size: data.len() as u64,
         data_format: "application/json".to_string(),
+        schema: Some(WRAPPED_GRANT_KEY_ENVELOPE_SCHEMA_URI.to_string()),
         ..WriteSpec::new(timestamp)
     })
     .await;

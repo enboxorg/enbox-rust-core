@@ -39,6 +39,8 @@ pub enum DwnErrorCode {
     ModuleAuthorizationNotARole,
     ModuleAuthorizationMissingContextId,
     ModuleAuthorizationInvalidType,
+    ModuleAuthorizationInvalidSchema,
+    ModuleAuthorizationIncorrectDataFormat,
     ModuleAuthorizationEncryptionRequired,
     ModuleAuthorizationTagsInvalidSchema,
     ModuleAuthorizationEncryptionNotAllowed,
@@ -148,6 +150,10 @@ impl DwnErrorCode {
             Self::ModuleAuthorizationNotARole => "ModuleAuthorizationNotARole",
             Self::ModuleAuthorizationMissingContextId => "ModuleAuthorizationMissingContextId",
             Self::ModuleAuthorizationInvalidType => "ModuleAuthorizationInvalidType",
+            Self::ModuleAuthorizationInvalidSchema => "ModuleAuthorizationInvalidSchema",
+            Self::ModuleAuthorizationIncorrectDataFormat => {
+                "ModuleAuthorizationIncorrectDataFormat"
+            }
             Self::ModuleAuthorizationEncryptionRequired => "ModuleAuthorizationEncryptionRequired",
             Self::ModuleAuthorizationTagsInvalidSchema => "ModuleAuthorizationTagsInvalidSchema",
             Self::ModuleAuthorizationEncryptionNotAllowed => {
@@ -372,6 +378,10 @@ impl TryFrom<&str> for DwnErrorCode {
             "ModuleAuthorizationNotARole" => Ok(Self::ModuleAuthorizationNotARole),
             "ModuleAuthorizationMissingContextId" => Ok(Self::ModuleAuthorizationMissingContextId),
             "ModuleAuthorizationInvalidType" => Ok(Self::ModuleAuthorizationInvalidType),
+            "ModuleAuthorizationInvalidSchema" => Ok(Self::ModuleAuthorizationInvalidSchema),
+            "ModuleAuthorizationIncorrectDataFormat" => {
+                Ok(Self::ModuleAuthorizationIncorrectDataFormat)
+            }
             "ModuleAuthorizationEncryptionRequired" => {
                 Ok(Self::ModuleAuthorizationEncryptionRequired)
             }
@@ -685,4 +695,26 @@ pub enum EventStreamError {
 
     #[error("actor error: {0}")]
     ActorError(#[from] xtra::Error),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Covers: ENBOX-ERR-001
+    #[test]
+    fn module_type_error_codes_round_trip() {
+        for code in [
+            DwnErrorCode::ModuleAuthorizationInvalidType,
+            DwnErrorCode::ModuleAuthorizationInvalidSchema,
+            DwnErrorCode::ModuleAuthorizationIncorrectDataFormat,
+        ] {
+            let text = code.as_str();
+            assert_eq!(
+                DwnErrorCode::try_from(text),
+                Ok(code),
+                "{text} must parse back to its variant"
+            );
+        }
+    }
 }
