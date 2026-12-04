@@ -10,6 +10,9 @@ use serde_json::json;
 
 use crate::cid::generate_dag_pb_cid_from_bytes;
 use crate::dwn::Handler;
+use crate::encryption::module::{
+    GRANT_KEY_PAYLOAD_SCHEMA_URI, WRAPPED_GRANT_KEY_ENVELOPE_SCHEMA_URI,
+};
 use crate::encryption::{
     EncryptionEnvelope, ENCRYPTION_MODULE_GRANT_KEY_PATH, ENCRYPTION_MODULE_URI,
     ENCRYPTION_MODULE_WRAPPED_GRANT_KEY_PATH,
@@ -233,6 +236,7 @@ async fn deliver(
         data_cid: generate_dag_pb_cid_from_bytes(&data).to_string(),
         data_size: data.len() as u64,
         data_format: "application/json".to_string(),
+        schema: delivery_schema(path),
         author,
         signer,
         encryption: envelope,
@@ -244,6 +248,18 @@ async fn deliver(
 
 fn grant_key_envelope() -> EncryptionEnvelope {
     super::envelope_with_entries(vec![super::module_path_entry("recipient-kid")])
+}
+
+/// The core encryption module declares one schema URI per delivery path; a
+/// write must declare the same one to pass type admission.
+fn delivery_schema(path: &str) -> Option<String> {
+    match path {
+        ENCRYPTION_MODULE_GRANT_KEY_PATH => Some(GRANT_KEY_PAYLOAD_SCHEMA_URI.to_string()),
+        ENCRYPTION_MODULE_WRAPPED_GRANT_KEY_PATH => {
+            Some(WRAPPED_GRANT_KEY_ENVELOPE_SCHEMA_URI.to_string())
+        }
+        _ => None,
+    }
 }
 
 /// Asserts rejection identity through the typed error code.
@@ -353,6 +369,7 @@ async fn rejects_oversized_wrapped_delivery() {
         data_cid: generate_dag_pb_cid_from_bytes(&big).to_string(),
         data_size: big.len() as u64,
         data_format: "application/json".to_string(),
+        schema: delivery_schema(ENCRYPTION_MODULE_WRAPPED_GRANT_KEY_PATH),
         ..WriteSpec::new(DELIVERY_TIME)
     })
     .await;
@@ -856,6 +873,7 @@ async fn exact_replay_of_an_accepted_delivery_is_duplicate() {
         data_cid: generate_dag_pb_cid_from_bytes(&data).to_string(),
         data_size: data.len() as u64,
         data_format: "application/json".to_string(),
+        schema: delivery_schema(ENCRYPTION_MODULE_GRANT_KEY_PATH),
         encryption: Some(grant_key_envelope()),
         ..WriteSpec::new(DELIVERY_TIME)
     })
@@ -903,6 +921,7 @@ async fn deliver_wrapped(
         data_cid: generate_dag_pb_cid_from_bytes(&data).to_string(),
         data_size: data.len() as u64,
         data_format: "application/json".to_string(),
+        schema: delivery_schema(ENCRYPTION_MODULE_WRAPPED_GRANT_KEY_PATH),
         ..WriteSpec::new(DELIVERY_TIME)
     })
     .await;
@@ -996,6 +1015,7 @@ async fn accepts_wrapped_delivery_without_a_data_stream() {
         data_cid: generate_dag_pb_cid_from_bytes(&empty).to_string(),
         data_size: 0,
         data_format: "application/json".to_string(),
+        schema: delivery_schema(ENCRYPTION_MODULE_WRAPPED_GRANT_KEY_PATH),
         ..WriteSpec::new(DELIVERY_TIME)
     })
     .await;
@@ -1066,6 +1086,7 @@ async fn metadata_precedes_payload_validation() {
         data_cid: generate_dag_pb_cid_from_bytes(&data).to_string(),
         data_size: data.len() as u64,
         data_format: "application/json".to_string(),
+        schema: delivery_schema(ENCRYPTION_MODULE_WRAPPED_GRANT_KEY_PATH),
         ..WriteSpec::new(DELIVERY_TIME)
     })
     .await;
@@ -1178,6 +1199,7 @@ async fn accepts_delegated_author() {
         data_cid: generate_dag_pb_cid_from_bytes(&data).to_string(),
         data_size: data.len() as u64,
         data_format: "application/json".to_string(),
+        schema: delivery_schema(ENCRYPTION_MODULE_GRANT_KEY_PATH),
         author: TENANT.to_string(),
         signer: bob_signer(),
         encryption: Some(grant_key_envelope()),

@@ -79,6 +79,7 @@ mod grant_invocation;
 mod grant_invocation_temporal;
 mod grant_key;
 mod local_roles;
+mod module_type;
 mod typed_construction;
 
 /// Drives a resumable delete the way a resume actually does: through the
@@ -4266,6 +4267,7 @@ async fn subscribe_delivery_expired_delegated_grant_is_terminal() {
     );
 }
 
+use crate::encryption::module::GRANT_KEY_PAYLOAD_SCHEMA_URI;
 use crate::encryption::{
     ContentEncryptionAlgorithm, EncryptionEnvelope, KeyAgreementAlgorithm, KeyEncryption,
     ENCRYPTION_MODULE_GRANT_KEY_PATH, ENCRYPTION_MODULE_URI,
@@ -5160,12 +5162,16 @@ async fn encryption_definition_resolves_without_installation() {
 
     // No tenant ModulesConfigure: the core definition still governs, so a
     // plaintext grantKey fails the encryption-required gate.
-    let bare = enc_module_write(
-        ENCRYPTION_MODULE_URI,
-        ENCRYPTION_MODULE_GRANT_KEY_PATH,
-        "2025-01-03T00:01:00.000000Z",
-        None,
-    )
+    let data = Bytes::from_static(SECRET_DATA);
+    let bare = signed_write_message(WriteSpec {
+        module: ENCRYPTION_MODULE_URI.to_string(),
+        module_path: ENCRYPTION_MODULE_GRANT_KEY_PATH.to_string(),
+        schema: Some(GRANT_KEY_PAYLOAD_SCHEMA_URI.to_string()),
+        data_format: "application/json".to_string(),
+        data_cid: generate_dag_pb_cid_from_bytes(&data).to_string(),
+        data_size: data.len() as u64,
+        ..WriteSpec::new("2025-01-03T00:01:00.000000Z")
+    })
     .await;
     let reply = handler.run("did:example:alice", &bare, write_data()).await;
     assert_eq!(reply.status.code, 400, "{}", reply.status.detail);
