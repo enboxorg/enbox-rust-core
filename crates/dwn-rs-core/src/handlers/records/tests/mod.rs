@@ -395,6 +395,38 @@ async fn typed_write_parameter_authorization_payload_is_admissible() {
     assert_eq!(reply.status.code, 202, "{}", reply.status.detail);
 }
 
+// Covers: ENBOX-ERR-001
+#[tokio::test]
+async fn undeclared_write_module_path_reports_structured_invalid_type() {
+    let mut message_store = TestMessageStore::default();
+    let mut data_store = TestDataStore::default();
+    message_store.open().await.unwrap();
+    data_store.open().await.unwrap();
+    put_notes_module_without_actions(TENANT, &message_store).await;
+    let handler = RecordsWriteHandler::<_, _>::new(
+        message_store,
+        data_store,
+        Some(Arc::new(test_resolver())),
+    );
+
+    let data = Bytes::from_static(b"undeclared path");
+    let write = signed_write_message(WriteSpec {
+        module: "http://example.com/notes".to_string(),
+        module_path: "undeclared".to_string(),
+        data_cid: generate_dag_pb_cid_from_bytes(&data).to_string(),
+        data_size: data.len() as u64,
+        ..WriteSpec::new("2025-01-01T00:00:00.000000Z")
+    })
+    .await;
+
+    let reply = handler.run(TENANT, &write, Some(data)).await;
+    assert_eq!(reply.status.code, 400, "{}", reply.status.detail);
+    assert_eq!(
+        reply.status.error_code.as_deref(),
+        Some("ModuleAuthorizationInvalidType")
+    );
+}
+
 #[tokio::test]
 async fn records_write_update_without_data_copies_previous_inline_data_and_keeps_initial() {
     let mut message_store = TestMessageStore::default();
