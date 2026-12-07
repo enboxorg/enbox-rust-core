@@ -21,9 +21,10 @@ A PR that changes parity-affecting behaviour (DWN handlers, wire shapes, encrypt
 | Records Query | parity | `handlers/records/query.rs`; fixture `dwn/records/tag-query-filters.json` + `typescript-records-query.test.ts`; read-time `$recordLimit` occupancy in `stores/occupancy.rs`. Attester filter semantics: see attestation row. |
 | Records Count | parity | `handlers/records/count.rs`; `records_write_read_query_and_count_published_inline_data` and count helpers in `handlers/records/tests/mod.rs`; descriptor roundtrip fixture. No TS-adapter fixture for counts. |
 | Records Delete | parity | `handlers/records/delete.rs`; tombstone/prune and retained-ancestry tests; `dwn/records/collection-grant-invocation.json`. |
-| Records Subscribe | partial — #258 | Handler + loopback WebSocket interop; native/WebSocket path skips the tenant gate (#258). |
+| Records Subscribe | parity | Handler + loopback WebSocket interop; native/WebSocket path gated on tenant admission (`crates/dwn-rs-stores/tests/battery/records_subscribe_tenant_gate.rs`, PR #396). |
 | Modules Configure | parity | `handlers/modules/configure.rs`, `tests.rs`; fixtures `dwn/protocols/configure-definitions.json`, `authorization-corpus.json`; wire cutover test `tests/modules_wire_cutover.rs` (ADR 0010). Directives `$role`, `$size`, `$tags`, `$recordLimit`, `$immutable`, `$squash`, `uses`, `$ref`, `crossProtocolRole`; `$delivery` is accepted as a definition field only (see `$delivery` row). |
-| Modules Query | partial — #259 | `handlers/modules/query.rs`; unsigned queries see published modules only. A signed query whose grant scope mismatches returns unauthorized instead of falling back to published-only (#259). |
+| ModulesConfigure stored-initial-write revalidation / config-validity reconciliation | missing — #400 | `ModulesConfigure` checks encryption-policy compatibility against stored records but does not revalidate stored initial writes or reconcile config validity when a definition is updated. |
+| Modules Query | parity | `handlers/modules/query.rs`; unsigned queries see published modules only; a signed query whose grant scope mismatches falls back to published-only (`crates/dwn-rs-core/src/handlers/modules/tests.rs`, PR #397). |
 | Module inheritance / composition (`uses`, `$ref`) | parity | `handlers/records/tests/composition.rs`, `handlers/modules/tests.rs`, `interfaces/messages/modules/graph.rs`; fixture `authorization-corpus.json`. |
 | Module type schema / dataFormat admission at RecordsWrite | parity | `handlers/records/policy.rs`; `handlers/records/tests/module_type.rs`. |
 | Messages Read | parity | `handlers/messages/read.rs`; `handlers/messages/tests.rs`; descriptor fixtures. |
@@ -39,11 +40,12 @@ A PR that changes parity-affecting behaviour (DWN handlers, wire shapes, encrypt
 | --- | --- | --- |
 | Signature payload fields (`recordId`, `descriptorCid`, `contextId`, `attestationCid`, `encryptionCid`, grant/role fields) | parity | `auth/jws.rs` payload type; fixture `jws.general.payload`; `typescript-permissions-records.test.ts`. |
 | Permission scopes (`Messages.*`, `Modules.*`, `Records.*`) and grant authorization | parity | Fixtures `authorization-corpus.json`, `permissions-grant-query.json`, `grant-key-coverage.json`; `handlers/records/tests/grant_invocation*.rs`. |
-| Records collection reads via author-delegated grants | partial — #261 | Revalidation at subscribe delivery and delegated collection reads are open (#261). |
+| Records collection reads via author-delegated grants | partial — #261 | Implementation landed in PRs #262/#285 (author-delegated grant evaluation for Read/Query/Count/Subscribe and subscribe-delivery revalidation); only regression test evidence remains open — a non-covering embedded grant rejected with 401, and delegated-grant referential integrity on collection messages. |
 | RecordsWrite attestation verification / attester query | partial — #245 | `attestation` signature field and `attester` filter key exist (`filters/message_filters.rs`, `handlers/records/common.rs`); no attestation verification or attester-semantics proof found in handlers. Ambiguous: audit against TS is the content of #245. |
 | Ancestry-only data completion and materialized duplicate replay proofs | missing — #362 | Not ported; ancestry retention itself (ADR 0007) is covered by core tests. |
 | Embedded JSON schemas | parity | `tools/conformance/refresh-upstream-schemas.sh`; `schema-drift` CI job. |
 | Typed error contracts | partial — #251 | Wire codes match upstream; internal stringly codes remain (#251). |
+| Undeclared write `modulePath` structured error | partial — #399 | RecordsWrite admission returns an unstructured detail for an undeclared `modulePath` instead of structured `ModuleAuthorizationInvalidType` (#399). |
 
 ## Encryption (JWE) model
 
@@ -66,6 +68,7 @@ A PR that changes parity-affecting behaviour (DWN handlers, wire shapes, encrypt
 | Migration engine | partial — #263 | Refinery to unified DDL + Rust migration engine (#263). |
 | Reconciliation off `MessagesSync`/SMT | partial — #188 | Durable-feed reconciliation in agent sync; legacy path retained until #188/#211. |
 | Live agent sync + subscriptions | partial — #192 | Poll/live reconciliation exists; current live durable-feed lifecycle is #192. |
+| `sync-next` replication pipeline | missing — #391 | Upstream page-based `sync-next/` replication pipeline not ported; tracked under #387 alongside the shipping sync engine (#188). |
 | Sync scope closure for cross-protocol dependencies | missing — #219 | Not implemented. |
 | Agent sync quota and push-result classification | missing — #218 | Not implemented. |
 | Record delivery `$delivery` participant fan-out | missing — #220 | Field is parsed/validated in definitions; no fan-out. |
