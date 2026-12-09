@@ -21,9 +21,9 @@ use crate::{Descriptor, Message};
 
 use super::common::{
     authorize_module_query_or_subscribe, filter_includes_published_records,
-    non_owner_records_event_filters, non_owner_records_filters, owner_records_event_filter,
-    owner_records_filter, published_records_event_filter, published_records_filter,
-    should_module_authorize, ModuleAuthorizationError,
+    grant_authorization_error, non_owner_records_event_filters, non_owner_records_filters,
+    owner_records_event_filter, owner_records_filter, published_records_event_filter,
+    published_records_filter, should_module_authorize, ModuleAuthorizationError,
 };
 use super::control;
 use super::RecordsAuthorizationKind;
@@ -88,7 +88,12 @@ where
     if control_only {
         control::authorize_control_read_request(tenant, message, signature, message_store)
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| match error {
+                control::ControlValidationError::Internal(detail) => {
+                    ModuleAuthorizationError::internal(detail)
+                }
+                error => ModuleAuthorizationError::Detail(error.to_string()),
+            })?;
         // The invoked role or grant was just validated above, so it carries
         // the same candidate weight it would on any other request. Discarding
         // it here would leave a legitimately grant-bearing requester with no
@@ -115,7 +120,7 @@ where
             message_store,
         )
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(grant_authorization_error)?;
         permissions::authorize_records_query_or_subscribe_with_grant(
             tenant,
             message,
@@ -124,7 +129,7 @@ where
             message_store,
         )
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(grant_authorization_error)?
     };
     if should_module_authorize(signature) {
         authorize_module_query_or_subscribe(

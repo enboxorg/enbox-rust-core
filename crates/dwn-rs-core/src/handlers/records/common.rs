@@ -975,7 +975,7 @@ where
 /// A grant failure is a denial only for the classified scope, validity, and
 /// authority outcomes; anything else means the grant machinery could not
 /// decide, which says nothing about authority and must propagate.
-fn grant_authorization_error(
+pub(crate) fn grant_authorization_error(
     error: permissions::errors::PermissionError,
 ) -> ModuleAuthorizationError {
     use permissions::errors::{
