@@ -921,6 +921,16 @@ where
 {
     let descriptor = records_write_descriptor(matched_records_write)
         .map_err(|error| ModuleAuthorizationError::internal(error.to_string()))?;
+    if let Some(signature) = signature {
+        permissions::authorize_delegated_records_read(
+            read_message,
+            matched_records_write,
+            signature,
+            message_store,
+        )
+        .await
+        .map_err(grant_authorization_error)?;
+    }
     if signature.map(|signature| signature.author.as_str()) == Some(tenant)
         || descriptor.published == Some(true)
     {

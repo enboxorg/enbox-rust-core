@@ -309,6 +309,28 @@ where
         .map_err(|error| authorize_failed(&error.to_string()));
     }
 
+    match permissions::authorize_delegated_records_query_or_subscribe(
+        &delivery_message,
+        &auth.filter,
+        &auth.auth_ctx,
+        message_store,
+    )
+    .await
+    {
+        Ok(()) => {}
+        Err(PermissionError::InvalidGrant(GrantError::NotActive)) => {
+            return Err(SubscriptionError {
+                code: SubscriptionErrorCode::RecordsDeliveryFailed,
+                detail: "subscription delivery authorization check failed".to_string(),
+            });
+        }
+        Err(_) => {
+            return Err(authorize_failed(
+                "subscription authorization failed during delivery",
+            ));
+        }
+    }
+
     match permissions::authorize_records_query_or_subscribe_with_grant(
         tenant,
         &delivery_message,
