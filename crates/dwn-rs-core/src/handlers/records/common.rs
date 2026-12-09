@@ -1003,6 +1003,17 @@ pub(crate) async fn authorize_records_delete<MessageStore>(
 where
     MessageStore: crate::stores::MessageStore + Sync,
 {
+    permissions::authorize_delegated_records_delete(
+        delete_message,
+        initial_write,
+        signature,
+        message_store,
+    )
+    .await
+    .map_err(grant_authorization_error)?;
+    if signature.author == tenant {
+        return Ok(());
+    }
     if permissions::authorize_records_delete_with_grant(
         tenant,
         delete_message,
@@ -1011,11 +1022,8 @@ where
         message_store,
     )
     .await
-    .map_err(|error| error.to_string())?
+    .map_err(grant_authorization_error)?
     {
-        return Ok(());
-    }
-    if signature.author == tenant {
         return Ok(());
     }
     let prune = records_delete_descriptor(delete_message)?.prune;

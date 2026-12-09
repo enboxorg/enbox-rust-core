@@ -1362,6 +1362,30 @@ where
     Ok(true)
 }
 
+pub async fn authorize_delegated_records_delete<MessageStore>(
+    records_delete_message: &Message<Descriptor>,
+    records_write_to_delete: &Message<Descriptor>,
+    auth: &AuthorizationContext,
+    message_store: &MessageStore,
+) -> Result<(), PermissionError>
+where
+    MessageStore: crate::stores::MessageStore + Sync,
+{
+    let Some(permission_grant) = auth.author_delegated_grant.as_ref() else {
+        return Ok(());
+    };
+    perform_base_validation(
+        records_delete_message,
+        &auth.author,
+        &auth.signer,
+        permission_grant,
+        message_store,
+    )
+    .await?;
+    verify_records_scope(records_write_to_delete, &permission_grant.scope)?;
+    Ok(())
+}
+
 pub async fn authorize_records_delete_with_grant<MessageStore>(
     tenant: &str,
     records_delete_message: &Message<Descriptor>,
@@ -1372,24 +1396,14 @@ pub async fn authorize_records_delete_with_grant<MessageStore>(
 where
     MessageStore: crate::stores::MessageStore + Sync,
 {
-    let grant = if let Some(grant) = auth.author_delegated_grant.as_ref() {
-        Some((grant.clone(), auth.author.as_str(), auth.signer.as_str()))
-    } else if let Some(permission_grant_id) = auth.permission_grant_id() {
-        Some((
-            fetch_grant(tenant, message_store, permission_grant_id).await?,
-            tenant,
-            auth.author.as_str(),
-        ))
-    } else {
-        None
-    };
-    let Some((permission_grant, expected_grantor, expected_grantee)) = grant else {
+    let Some(permission_grant_id) = auth.permission_grant_id() else {
         return Ok(false);
     };
+    let permission_grant = fetch_grant(tenant, message_store, permission_grant_id).await?;
     perform_base_validation(
         records_delete_message,
-        expected_grantor,
-        expected_grantee,
+        tenant,
+        auth.author.as_str(),
         &permission_grant,
         message_store,
     )
