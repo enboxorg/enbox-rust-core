@@ -75,6 +75,7 @@ const TENANT: &str = "did:example:alice";
 
 mod composition;
 mod control;
+mod delegated_delete;
 mod grant_invocation;
 mod grant_invocation_temporal;
 mod grant_key;
