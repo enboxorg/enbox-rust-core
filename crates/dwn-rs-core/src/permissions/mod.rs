@@ -1280,6 +1280,61 @@ where
     Ok(true)
 }
 
+pub async fn authorize_delegated_records_read<MessageStore>(
+    records_read_message: &Message<Descriptor>,
+    records_write_message_to_read: &Message<Descriptor>,
+    auth: &AuthorizationContext,
+    message_store: &MessageStore,
+) -> Result<(), PermissionError>
+where
+    MessageStore: crate::stores::MessageStore + Sync,
+{
+    let Some(permission_grant) = auth.author_delegated_grant.as_ref() else {
+        return Ok(());
+    };
+    perform_base_validation(
+        records_read_message,
+        &auth.author,
+        &auth.signer,
+        permission_grant,
+        message_store,
+    )
+    .await?;
+    verify_records_scope(records_write_message_to_read, &permission_grant.scope)?;
+    Ok(())
+}
+
+pub async fn authorize_delegated_records_query_or_subscribe<MessageStore>(
+    incoming_message: &Message<Descriptor>,
+    filter: &RecordsFilter,
+    auth: &AuthorizationContext,
+    message_store: &MessageStore,
+) -> Result<(), PermissionError>
+where
+    MessageStore: crate::stores::MessageStore + Sync,
+{
+    let Some(permission_grant) = auth.author_delegated_grant.as_ref() else {
+        return Ok(());
+    };
+    perform_base_validation(
+        incoming_message,
+        &auth.author,
+        &auth.signer,
+        permission_grant,
+        message_store,
+    )
+    .await?;
+    let target = ModuleScopeTarget {
+        module: filter.module.as_deref(),
+        module_path: filter.module_path.as_deref(),
+        context_id: filter.context_id.as_deref(),
+    };
+    if !permission_grant.scope.matches_module_target(&target) {
+        return Err(GrantError::OutsideScope.into());
+    }
+    Ok(())
+}
+
 pub async fn authorize_records_read_with_grant<MessageStore>(
     tenant: &str,
     records_read_message: &Message<Descriptor>,
@@ -1290,24 +1345,14 @@ pub async fn authorize_records_read_with_grant<MessageStore>(
 where
     MessageStore: crate::stores::MessageStore + Sync,
 {
-    let grant = if let Some(grant) = auth.author_delegated_grant.as_ref() {
-        Some((grant.clone(), auth.author.as_str(), auth.signer.as_str()))
-    } else if let Some(permission_grant_id) = auth.permission_grant_id() {
-        Some((
-            fetch_grant(tenant, message_store, permission_grant_id).await?,
-            tenant,
-            auth.author.as_str(),
-        ))
-    } else {
-        None
-    };
-    let Some((permission_grant, expected_grantor, expected_grantee)) = grant else {
+    let Some(permission_grant_id) = auth.permission_grant_id() else {
         return Ok(false);
     };
+    let permission_grant = fetch_grant(tenant, message_store, permission_grant_id).await?;
     perform_base_validation(
         records_read_message,
-        expected_grantor,
-        expected_grantee,
+        tenant,
+        auth.author.as_str(),
         &permission_grant,
         message_store,
     )
@@ -1326,24 +1371,14 @@ pub async fn authorize_records_query_or_subscribe_with_grant<MessageStore>(
 where
     MessageStore: crate::stores::MessageStore + Sync,
 {
-    let grant = if let Some(grant) = auth.author_delegated_grant.as_ref() {
-        Some((grant.clone(), auth.author.as_str(), auth.signer.as_str()))
-    } else if let Some(permission_grant_id) = auth.permission_grant_id() {
-        Some((
-            fetch_grant(tenant, message_store, permission_grant_id).await?,
-            tenant,
-            auth.author.as_str(),
-        ))
-    } else {
-        None
-    };
-    let Some((permission_grant, expected_grantor, expected_grantee)) = grant else {
+    let Some(permission_grant_id) = auth.permission_grant_id() else {
         return Ok(false);
     };
+    let permission_grant = fetch_grant(tenant, message_store, permission_grant_id).await?;
     perform_base_validation(
         incoming_message,
-        expected_grantor,
-        expected_grantee,
+        tenant,
+        auth.author.as_str(),
         &permission_grant,
         message_store,
     )
