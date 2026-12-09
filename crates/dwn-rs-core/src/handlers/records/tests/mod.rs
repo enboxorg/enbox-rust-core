@@ -3198,6 +3198,8 @@ struct TestMessageStore {
     fail_prune_query: Arc<AtomicBool>,
     fail_audience_query: Arc<AtomicBool>,
     fail_recipient_query: Arc<AtomicBool>,
+    fail_grant_query: Arc<AtomicBool>,
+    fail_grant_revocation_query: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -3304,6 +3306,8 @@ impl MessageStore for TestMessageStore {
         let fail_prune = self.fail_prune_query.clone();
         let fail_audience = self.fail_audience_query.clone();
         let fail_recipient = self.fail_recipient_query.clone();
+        let fail_grant = self.fail_grant_query.clone();
+        let fail_grant_revocation = self.fail_grant_revocation_query.clone();
         async move {
             if fail_prune.load(Ordering::SeqCst)
                 && filters.set.iter().any(|filter| {
@@ -3334,6 +3338,35 @@ impl MessageStore for TestMessageStore {
             {
                 return Err(test_store_error(
                     "injected recipient query failure".to_string(),
+                ));
+            }
+            // Grant fetch looks up `{recordId, isLatestBaseState}`; the lack
+            // of the `interface` key every collection query carries is what
+            // tells it apart here.
+            if fail_grant.load(Ordering::SeqCst)
+                && filters.set.iter().any(|filter| {
+                    let has_interface = filter
+                        .keys()
+                        .any(|key| matches!(key, FilterKey::Index(name) if name == "interface"));
+                    !has_interface
+                        && filter
+                            .keys()
+                            .any(|key| matches!(key, FilterKey::Index(name) if name == "recordId"))
+                })
+            {
+                return Err(test_store_error("injected grant query failure".to_string()));
+            }
+            // The revocation check looks up `{parentId, modulePath,
+            // isLatestBaseState}`; `parentId` alone names it.
+            if fail_grant_revocation.load(Ordering::SeqCst)
+                && filters.set.iter().any(|filter| {
+                    filter
+                        .keys()
+                        .any(|key| matches!(key, FilterKey::Index(name) if name == "parentId"))
+                })
+            {
+                return Err(test_store_error(
+                    "injected grant revocation query failure".to_string(),
                 ));
             }
             let occupants = match record_limit {

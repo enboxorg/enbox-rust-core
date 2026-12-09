@@ -808,3 +808,221 @@ async fn wire_grant_context_fails_delivery_after_revocation() {
         SubscriptionErrorCode::RecordsDeliveryAuthorizationFailed
     );
 }
+
+// A store failure while resolving the invoked grant says nothing about the
+// requester's authority, so collection authorization must report 500 rather
+// than collapse it into 401.
+#[tokio::test]
+async fn grant_lookup_store_failure_returns_500_on_query_count_and_subscribe() {
+    const BOGUS_GRANT: &str = "bogus-grant-id";
+    let mut message_store = TestMessageStore::default();
+    message_store.open().await.unwrap();
+    message_store.fail_grant_query.store(true, Ordering::SeqCst);
+
+    let reply = RecordsQueryHandler::new(message_store.clone(), None)
+        .run(
+            TENANT,
+            &signed_query(
+                Some(BOGUS_GRANT),
+                Some(BOGUS_GRANT),
+                crate::testing::bob_signer(),
+            )
+            .await,
+            None,
+        )
+        .await;
+    assert_eq!(reply.status.code, 500, "query {}", reply.status.detail);
+    assert!(
+        reply.status.detail.contains("injected grant query failure"),
+        "query must surface the store failure, got: {}",
+        reply.status.detail
+    );
+
+    let reply = RecordsCountHandler::new(message_store.clone(), None)
+        .run(
+            TENANT,
+            &signed_count(
+                Some(BOGUS_GRANT),
+                Some(BOGUS_GRANT),
+                crate::testing::bob_signer(),
+            )
+            .await,
+            None,
+        )
+        .await;
+    assert_eq!(reply.status.code, 500, "count {}", reply.status.detail);
+    assert!(
+        reply.status.detail.contains("injected grant query failure"),
+        "count must surface the store failure, got: {}",
+        reply.status.detail
+    );
+
+    let reply = RecordsSubscribeHandler::new(message_store.clone(), None)
+        .run(
+            TENANT,
+            &signed_subscribe(
+                Some(BOGUS_GRANT),
+                Some(BOGUS_GRANT),
+                crate::testing::bob_signer(),
+            )
+            .await,
+            None,
+        )
+        .await;
+    assert_eq!(reply.status.code, 500, "subscribe {}", reply.status.detail);
+    assert!(
+        reply.status.detail.contains("injected grant query failure"),
+        "subscribe must surface the store failure, got: {}",
+        reply.status.detail
+    );
+}
+
+// The revocation lookup is a second store read on the same path: failing it
+// must also report 500. The fetch succeeds here, so only the revocation
+// failure can be blamed.
+#[tokio::test]
+async fn grant_revocation_lookup_store_failure_returns_500_on_query() {
+    let fixture = collection_fixture().await;
+    let grant_id =
+        issue_collection_grant(&fixture, "Read", GRANTEE, "2030-01-01T00:00:00.000000Z").await;
+    fixture
+        .message_store
+        .fail_grant_revocation_query
+        .store(true, Ordering::SeqCst);
+
+    let reply = RecordsQueryHandler::new(fixture.message_store.clone(), None)
+        .run(
+            TENANT,
+            &signed_query(
+                Some(&grant_id),
+                Some(&grant_id),
+                crate::testing::bob_signer(),
+            )
+            .await,
+            None,
+        )
+        .await;
+    assert_eq!(reply.status.code, 500, "query {}", reply.status.detail);
+    assert!(
+        reply
+            .status
+            .detail
+            .contains("injected grant revocation query failure"),
+        "query must surface the revocation store failure, got: {}",
+        reply.status.detail
+    );
+}
+
+// Classified grant denials stay 401 on every collection surface: an unknown
+// grant id fails the fetch with NotFound, a revoked grant fails validation.
+#[tokio::test]
+async fn unknown_grant_returns_401_on_query_count_and_subscribe() {
+    const BOGUS_GRANT: &str = "bogus-grant-id";
+    let mut message_store = TestMessageStore::default();
+    message_store.open().await.unwrap();
+
+    let reply = RecordsQueryHandler::new(message_store.clone(), None)
+        .run(
+            TENANT,
+            &signed_query(
+                Some(BOGUS_GRANT),
+                Some(BOGUS_GRANT),
+                crate::testing::bob_signer(),
+            )
+            .await,
+            None,
+        )
+        .await;
+    assert_eq!(reply.status.code, 401, "query {}", reply.status.detail);
+    assert!(
+        reply
+            .status
+            .detail
+            .contains("could not find permission grant"),
+        "query must name the missing grant, got: {}",
+        reply.status.detail
+    );
+
+    let reply = RecordsCountHandler::new(message_store.clone(), None)
+        .run(
+            TENANT,
+            &signed_count(
+                Some(BOGUS_GRANT),
+                Some(BOGUS_GRANT),
+                crate::testing::bob_signer(),
+            )
+            .await,
+            None,
+        )
+        .await;
+    assert_eq!(reply.status.code, 401, "count {}", reply.status.detail);
+
+    let reply = RecordsSubscribeHandler::new(message_store.clone(), None)
+        .run(
+            TENANT,
+            &signed_subscribe(
+                Some(BOGUS_GRANT),
+                Some(BOGUS_GRANT),
+                crate::testing::bob_signer(),
+            )
+            .await,
+            None,
+        )
+        .await;
+    assert_eq!(reply.status.code, 401, "subscribe {}", reply.status.detail);
+}
+
+#[tokio::test]
+async fn revoked_grant_returns_401_on_query_count_and_subscribe() {
+    let fixture = collection_fixture().await;
+    let grant_id =
+        issue_collection_grant(&fixture, "Read", GRANTEE, "2030-01-01T00:00:00.000000Z").await;
+    revoke_grant(&fixture, &grant_id, "2025-01-01T00:04:00.000000Z").await;
+
+    let reply = RecordsQueryHandler::new(fixture.message_store.clone(), None)
+        .run(
+            TENANT,
+            &signed_query(
+                Some(&grant_id),
+                Some(&grant_id),
+                crate::testing::bob_signer(),
+            )
+            .await,
+            None,
+        )
+        .await;
+    assert_eq!(reply.status.code, 401, "query {}", reply.status.detail);
+    assert!(
+        reply.status.detail.contains("grant is revoked"),
+        "query must name revocation, got: {}",
+        reply.status.detail
+    );
+
+    let reply = RecordsCountHandler::new(fixture.message_store.clone(), None)
+        .run(
+            TENANT,
+            &signed_count(
+                Some(&grant_id),
+                Some(&grant_id),
+                crate::testing::bob_signer(),
+            )
+            .await,
+            None,
+        )
+        .await;
+    assert_eq!(reply.status.code, 401, "count {}", reply.status.detail);
+
+    let reply = RecordsSubscribeHandler::new(fixture.message_store.clone(), None)
+        .run(
+            TENANT,
+            &signed_subscribe(
+                Some(&grant_id),
+                Some(&grant_id),
+                crate::testing::bob_signer(),
+            )
+            .await,
+            None,
+        )
+        .await;
+    assert_eq!(reply.status.code, 401, "subscribe {}", reply.status.detail);
+}
