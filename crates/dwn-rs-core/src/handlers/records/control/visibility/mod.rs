@@ -1,6 +1,7 @@
 use crate::canonical_rfc3339;
 use crate::permissions::errors::PermissionError;
 
+use super::super::common::{grant_authorization_error, ModuleAuthorizationError};
 use super::*;
 
 mod audience;
@@ -48,6 +49,19 @@ where
     Ok(())
 }
 
+/// A grant failure denies a control read only for the classified scope,
+/// validity, and authority outcomes; anything else means the grant machinery
+/// could not decide, which says nothing about authority and must propagate.
+fn control_grant_error(error: PermissionError) -> ControlValidationError {
+    match grant_authorization_error(error) {
+        ModuleAuthorizationError::Detail(detail) => {
+            control_error(DwnErrorCode::EncryptionControlReadUnauthorized, detail)
+        }
+        ModuleAuthorizationError::Internal(detail) => ControlValidationError::Internal(detail),
+        ModuleAuthorizationError::Code(error) => ControlValidationError::Dwn(error),
+    }
+}
+
 /// At most one: a request either embeds an author-delegated grant or names a
 /// single grant id, and the two are alternatives rather than a set.
 async fn invoked_read_grant<MessageStore>(
@@ -60,12 +74,6 @@ where
     MessageStore: crate::stores::MessageStore + Sync,
 {
     let requester = read_requester(signature);
-    let unauthorized = |error: PermissionError| {
-        control_error(
-            DwnErrorCode::EncryptionControlReadUnauthorized,
-            error.to_string(),
-        )
-    };
 
     if let Some(grant) = &signature.author_delegated_grant {
         perform_base_validation(
@@ -76,7 +84,7 @@ where
             message_store,
         )
         .await
-        .map_err(unauthorized)?;
+        .map_err(control_grant_error)?;
         return Ok(Some(grant.clone()));
     }
 
@@ -85,10 +93,10 @@ where
     };
     let grant = fetch_grant(tenant, message_store, grant_id)
         .await
-        .map_err(unauthorized)?;
+        .map_err(control_grant_error)?;
     perform_base_validation(read_message, tenant, requester, &grant, message_store)
         .await
-        .map_err(unauthorized)?;
+        .map_err(control_grant_error)?;
     Ok(Some(grant))
 }
 
