@@ -107,15 +107,25 @@ where
         });
     }
 
-    let grant_authorized = permissions::authorize_records_query_or_subscribe_with_grant(
-        tenant,
-        message,
-        filter,
-        signature,
-        message_store,
-    )
-    .await
-    .map_err(|error| error.to_string())?;
+    let grant_authorized = {
+        permissions::authorize_delegated_records_query_or_subscribe(
+            message,
+            filter,
+            signature,
+            message_store,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        permissions::authorize_records_query_or_subscribe_with_grant(
+            tenant,
+            message,
+            filter,
+            signature,
+            message_store,
+        )
+        .await
+        .map_err(|error| error.to_string())?
+    };
     if should_module_authorize(signature) {
         authorize_module_query_or_subscribe(
             tenant,
