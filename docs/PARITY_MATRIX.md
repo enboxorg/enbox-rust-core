@@ -1,8 +1,8 @@
-# Parity Matrix — Enbox upstream `1d02b19555f256ecb9f7df5a47048425c549a6d7`
+# Parity Matrix — Enbox upstream `b619c75878b68cd4f21ffa76d60f760d43b0bacd`
 
 Versioned parity inventory for `enbox-rust-core` against the pinned upstream baseline. Tracking issue: #246.
 
-- **Audited upstream:** `enboxorg/enbox@1d02b19555f256ecb9f7df5a47048425c549a6d7` (`@enbox/dwn-sdk-js` 0.4.32, `@enbox/agent` 0.8.54, `@enbox/auth` 0.6.101, `@enbox/connect` 0.1.29, `@enbox/dids` 0.1.15, `@enbox/modules` 0.2.124, `@enbox/local-node` 0.0.40, `@enbox/dwn-server` 0.1.48, `@enbox/dwn-clients` 0.4.40, `@enbox/api` 0.6.97, `@enbox/crypto` 0.1.12, `@enbox/dwn-sql-store` 0.0.57).
+- **Audited upstream:** `enboxorg/enbox@b619c75878b68cd4f21ffa76d60f760d43b0bacd` (`@enbox/dwn-sdk-js` 0.4.34, `@enbox/agent` 0.8.56, `@enbox/auth` 0.6.104, `@enbox/connect` 0.1.31, `@enbox/dids` 0.1.16, `@enbox/modules` 0.2.128, `@enbox/local-node` 0.0.42, `@enbox/dwn-server` 0.1.50, `@enbox/dwn-clients` 0.4.42, `@enbox/api` 0.6.100, `@enbox/crypto` 0.1.13, `@enbox/dwn-sql-store` 0.0.59).
 - **Pin file:** [`.enbox-version`](../.enbox-version) (enforced by `fixture-provenance` and `schema-drift` CI jobs).
 - **Vocabulary:** the wire vocabulary is `Modules` (ADR 0010, `enbox-parity`, not normative DWN draft semantics). The DWN draft still says `Protocols`; this is a documented divergence.
 - **Status values:** `parity` (evidenced by a named test or fixture), `partial` (subset implemented), `missing` (not implemented), `legacy Rust extension` (surface removed upstream; retained and being removed). Every non-`parity` row links a currently open owning issue.
