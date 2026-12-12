@@ -45,7 +45,7 @@ const KEY = {
 // configuration deliberately does not key; `other:reader` is a cross-protocol
 // reference.
 const definition = {
-  protocol: PROTOCOL,
+  module: PROTOCOL,
   published: true,
   types: {
     member: {},
@@ -116,9 +116,9 @@ function grantScopeFor(input: CaseInput) {
   const scope: Record<string, unknown> = {
     interface: 'Records',
     method: input.method,
-    protocol: PROTOCOL,
+    module: PROTOCOL,
   };
-  if (input.grantProtocolPath !== undefined) scope.protocolPath = input.grantProtocolPath;
+  if (input.grantProtocolPath !== undefined) scope.modulePath = input.grantProtocolPath;
   if (input.grantContextId !== undefined) scope.contextId = input.grantContextId;
   return scope;
 }
@@ -129,8 +129,8 @@ const cases = inputs.map((input) => {
   const covers = eligible
     ? grantKeyScopeCoversDeliveredScope({
       grantScope,
-      deliveredScope: { protocol: PROTOCOL, protocolPath: input.deliveredProtocolPath },
-      protocolDefinition: input.withDefinition ? definition : undefined,
+      deliveredScope: { module: PROTOCOL, modulePath: input.deliveredProtocolPath },
+      moduleDefinition: input.withDefinition ? definition : undefined,
     })
     : false;
 
@@ -139,7 +139,7 @@ const cases = inputs.map((input) => {
     rustStatus: 'supported',
     grantKeyCoverage: {
       grantScope,
-      deliveredScope: { protocol: PROTOCOL, protocolPath: input.deliveredProtocolPath },
+      deliveredScope: { module: PROTOCOL, modulePath: input.deliveredProtocolPath },
       // The definition this case is evaluated against, by name, or absent when
       // the case is about staying decidable without one.
       definition: input.withDefinition ? 'threads' : undefined,
@@ -160,7 +160,7 @@ for (const input of ineligible) {
     rustStatus: 'supported',
     grantKeyCoverage: {
       grantScope,
-      deliveredScope: { protocol: PROTOCOL, protocolPath: input.deliveredProtocolPath },
+      deliveredScope: { module: PROTOCOL, modulePath: input.deliveredProtocolPath },
       definition: input.withDefinition ? 'threads' : undefined,
       expectedEligible: isGrantKeyEligibleRecordsScope(grantScope),
       expectedCovers: false,
