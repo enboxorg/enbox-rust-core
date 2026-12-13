@@ -13,7 +13,7 @@ use std::io::{self, BufRead, Write};
 
 use dwn_rs_core::filters::{Filter, FilterKey, Filters, MessageSort, Pagination};
 use dwn_rs_core::interfaces::messages::Descriptor;
-use dwn_rs_core::stores::{KeyValues, MessageStore};
+use dwn_rs_core::stores::{EventLogReadOptions, KeyValues, MessageStore, ReplicationFeedReader};
 use dwn_rs_core::Message;
 use dwn_rs_stores::SqliteStore;
 use serde::Deserialize;
@@ -230,8 +230,54 @@ async fn handle_request(
                 .map(|_| JsonValue::Null)
                 .map_err(|err| err.to_string())
         }
+        "logRead" => {
+            #[derive(Deserialize)]
+            struct LogReadParams {
+                tenant: String,
+                #[serde(default)]
+                options: JsonValue,
+            }
+            let params: LogReadParams =
+                serde_json::from_value(params).map_err(|err| err.to_string())?;
+            let options = log_read_options_from_json(&params.options)?;
+            let result = store
+                .log_read(&params.tenant, options)
+                .await
+                .map_err(|err| err.to_string())?;
+            serde_json::to_value(result).map_err(|err| err.to_string())
+        }
         other => Err(format!("unsupported method: {other}")),
     }
+}
+
+fn log_read_options_from_json(value: &JsonValue) -> Result<EventLogReadOptions, String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Options {
+        cursor: Option<JsonValue>,
+        limit: Option<u64>,
+        filters: Option<JsonValue>,
+    }
+
+    if value.is_null() {
+        return Ok(EventLogReadOptions::default());
+    }
+    let options: Options = serde_json::from_value(value.clone()).map_err(|err| err.to_string())?;
+    let cursor = match options.cursor {
+        None | Some(JsonValue::Null) => None,
+        Some(cursor) => {
+            Some(serde_json::from_value(cursor).map_err(|err| format!("cursor: {err}"))?)
+        }
+    };
+    let filters = match options.filters {
+        None | Some(JsonValue::Null) => None,
+        Some(filters) => Some(filters_from_json(&filters)?),
+    };
+    Ok(EventLogReadOptions {
+        cursor,
+        limit: options.limit,
+        filters,
+    })
 }
 
 fn filters_from_json(value: &JsonValue) -> Result<Filters, String> {

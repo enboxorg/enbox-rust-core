@@ -121,6 +121,22 @@ export function createRustSqliteMessageStore(client: StoreInjectionClient) {
       checkAborted(options);
       await client.call('updateMessageAndIndexes', { tenant, messageCid, message, indexes });
     },
+
+    async logRead(
+      tenant: string,
+      options?: { cursor?: unknown; limit?: number; filters?: Filter[] },
+    ): Promise<{ events: Record<string, unknown>[]; cursor?: unknown; drained: boolean }> {
+      const result = await client.call('logRead', { tenant, options }) as {
+        events?: Record<string, unknown>[];
+        cursor?: unknown;
+        drained?: boolean;
+      };
+      return {
+        events: result.events ?? [],
+        cursor: result.cursor ?? undefined,
+        drained: result.drained ?? false,
+      };
+    },
   };
 }
 
