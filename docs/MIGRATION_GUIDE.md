@@ -11,7 +11,7 @@ As of M5/M6, the Rust core ships everything an app previously got from the in-pr
 - Live subscriptions via the loopback WebSocket transport.
 - Agent identity (`initialize_vault`, `current_agent_identity`, key derivation, durable vault).
 - Tenant registration over HTTP, module install/push, restore flow.
-- DWeb Connect: permission requests, delegate grants, revocations, delegate-key derivation, context-key derivation, persisted key delivery.
+- DWeb Connect: permission requests, delegate grants, revocations.
 
 The `enbox-ffi` facade exposes all of it through UniFFI; the loopback `desktop_server` exposes the same engine over the `@enbox/dwn-server` JSON-RPC contract for any TS clients that aren't ready to switch.
 
@@ -30,11 +30,7 @@ messages, and the host surface is part of the break.
 | `core.push_protocol(...)` | `core.push_module(...)` |
 | `ProtocolInstallResult` / `{ protocol, … }` | `ModuleInstallResult` / `{ module, … }` |
 | `run_restore_flow` field `protocols` | `modules` |
-| `derive_context_key` field `protocol` | `module` |
 | `ConnectPermissionRequest.protocolDefinition` | `moduleDefinition` |
-| `DelegateDecryptionKey.protocol` / `DelegateContextKey.protocol` | `module` |
-| `DelegateDecryptionScope` kinds `protocol` / `protocolPath` | `module` / `modulePath` |
-| `DelegateKeyDerivationResult.multiPartyProtocols` | `multiPartyModules` |
 | `register_sync_identity` field `protocols` | `modules` |
 | Sync scope IDs `protocol:<uri>` | `module:<uri>` |
 
@@ -52,8 +48,8 @@ release cannot read, label, or translate: relabeling them would change their
 signatures, content identities, and potentially their derived keys. Keep old
 data only as a separate backup, then re-initialize the identity vault and
 re-issue module configurations, records, grants, and encryption material.
-Delegate decryption/context keys and the `enbox:auth:*` secret-store envelopes
-must also be re-derived and re-issued across the cutover.
+The `enbox:auth:*` secret-store envelopes must also be re-issued across the
+cutover.
 Previously queued offline writes and sync checkpoints cannot cross this format
 boundary.
 
@@ -157,11 +153,11 @@ const revokeJson  = await core.createGrantRevocation(JSON.stringify(revocation))
 
 Release boundary: the plaintext identity path was never released, so no deployed database holds raw CEK, unlock-salt or private-DID material, and no migration or cleanup step exists. The vault stores only password-wrapped entries. `derive_agent_keys_from_phrase` still returns the vault CEK and unlock salt to the caller; the host must not persist them. The PBES2 work factor defaults to 210 000 and a host can choose it when it opens the core with `open_with_work_factor(database_path, workFactor)` or `open_in_memory_with_work_factor(workFactor)`; a value of 0 is rejected with `AgentVaultError`. Any stored entry opens at any work factor of 1 or more, so a vault written by another host or by the TypeScript agent opens unchanged.
 
-Before persisting registration tokens or delegate keys, call `initialize_vault(request)` once; it returns the recovery phrase and the published `portableDid`. On reopen, call `unlock(password)` or `unlock_with_reason(password, reason)`. A freshly opened core starts locked, and only the identity vault tracks lock state.
+Before persisting registration tokens, call `initialize_vault(request)` once; it returns the recovery phrase and the published `portableDid`. On reopen, call `unlock(password)` or `unlock_with_reason(password, reason)`. A freshly opened core starts locked, and only the identity vault tracks lock state.
 
-Persisted delegate decryption / context keys round-trip through `save_delegate_decryption_keys` / `load_delegate_decryption_keys` (and the corresponding context-key methods). Those methods and registration with `persistTokens: true` require the shared credential vault to be unlocked. `lock()` clears its in-memory key; password-only `unlock(password)` and `unlock_with_reason(password, reason)` are the only ways back in, and `change_password`, `reset_password_with_recovery_phrase`, `backup_vault`, `restore_vault`, and `vault_status` cover the rest of the lifecycle. At most one live `EnboxCore` may be open per database path in a process; a second `open*` on the same file fails with `AgentVaultError` until the first is dropped.
+The delegate-key API (delegate decryption and context key derivation, plus their encrypted persistence) was removed in 0.2.0 with no migration; grant-key delivery replaces it in later work. Registration with `persistTokens: true` requires the shared credential vault to be unlocked. `lock()` clears its in-memory key; password-only `unlock(password)` and `unlock_with_reason(password, reason)` are the only ways back in, and `change_password`, `reset_password_with_recovery_phrase`, `backup_vault`, `restore_vault`, and `vault_status` cover the rest of the lifecycle. At most one live `EnboxCore` may be open per database path in a process; a second `open*` on the same file fails with `AgentVaultError` until the first is dropped.
 
-Rust registration and delegate helpers now accept `CredentialStore`, not the raw `SecretStore`. Construct `VaultBackedSecretStore` with the shared `Arc<IdentityVault>` and raw backend; reuse that credential-store instance across callers. Persisted values are UTF-8 JSON envelopes containing `jwe` and optional `expiresAt`. Credential operations reject reserved `agent:vault:*` keys with `AgentSecretInvalidEnvelope`, so they cannot overwrite or delete vault material. Existing plaintext auth values fail with `AgentSecretInvalidEnvelope`; there is no automatic migration or plaintext fallback. For legacy registration tokens, call `delete_registration_tokens()` (also supported while locked; returns whether an entry existed), unlock the credential vault, then authenticate again to obtain fresh tokens. Delegate entries can be explicitly replaced using their save methods. No generic raw-store access is needed.
+Rust registration helpers now accept `CredentialStore`, not the raw `SecretStore`. Construct `VaultBackedSecretStore` with the shared `Arc<IdentityVault>` and raw backend; reuse that credential-store instance across callers. Persisted values are UTF-8 JSON envelopes containing `jwe` and optional `expiresAt`. Credential operations reject reserved `agent:vault:*` keys with `AgentSecretInvalidEnvelope`, so they cannot overwrite or delete vault material. Existing plaintext auth values fail with `AgentSecretInvalidEnvelope`; there is no automatic migration or plaintext fallback. For legacy registration tokens, call `delete_registration_tokens()` (also supported while locked; returns whether an entry existed), unlock the credential vault, then authenticate again to obtain fresh tokens. No generic raw-store access is needed.
 
 > **Registration-token boundary (#196).** Tenant registration flows now persist the token map (`enbox:auth:registrationTokens`) as a vault-backed envelope. Stores written before the vault work hold that map as plaintext; Rust never reads them back as plaintext and fails them as `AgentSecretInvalidEnvelope`. Such hosts must call `delete_registration_tokens()` and re-register to obtain fresh tokens — deletion removes the row but is not secure erasure, so treat the old token material as compromised where that matters. Registration with `persistTokens: false` is unaffected.
 
