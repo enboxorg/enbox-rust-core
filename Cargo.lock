@@ -1485,7 +1485,7 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "dwn-rs-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -1795,7 +1795,7 @@ dependencies = [
 
 [[package]]
 name = "enbox-ffi"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "base64 0.23.1",
