@@ -12,10 +12,7 @@ use dwn_rs_agent::agent::{
     PortableDid, VaultBackedSecretStore, VaultDerivationVersion, DEFAULT_PBES2_ITERATIONS,
 };
 use dwn_rs_agent::auth::connect::{
-    create_delegate_grant, create_grant_revocation, create_permission_request, derive_context_key,
-    derive_delegate_keys, load_delegate_context_keys, load_delegate_decryption_keys,
-    save_delegate_context_keys, save_delegate_decryption_keys, DelegateContextKey,
-    DelegateDecryptionKey,
+    create_delegate_grant, create_grant_revocation, create_permission_request,
 };
 use dwn_rs_agent::auth::setup::{
     inject_module_encryption, install_module_if_needed, push_module_if_needed,
@@ -38,10 +35,7 @@ use serde::{Deserialize, Serialize};
 pub mod connect;
 pub mod http_registration;
 pub mod setup;
-use connect::{
-    DelegateGrantInput, DeriveContextKeyInput, DeriveDelegateKeysInput, GrantRevocationInput,
-    PermissionRequestInput,
-};
+use connect::{DelegateGrantInput, GrantRevocationInput, PermissionRequestInput};
 use http_registration::HttpTenantRegistrationClient;
 use setup::{signer_from_portable_did, HttpDwnModuleEndpoint, LocalDwnModuleEndpoint};
 use ssi_jwk::Algorithm;
@@ -1254,115 +1248,6 @@ impl EnboxCore {
         })
     }
 
-    /// Derive delegate decryption keys for a batch of connect requests.
-    ///
-    /// Takes `{ownerDid, requests}` where `ownerDid` is a
-    /// `PortableDid` whose private keys will rehydrate a per-call
-    /// `MemoryKeyManager`, and `requests` are the `ConnectPermissionRequest`
-    /// objects the connecting app sent. Returns the JSON-serialized
-    /// `DelegateKeyDerivationResult` (decryption keys + multi-party
-    /// modules that still need context-key delivery).
-    pub fn derive_delegate_keys(&self, request_json: String) -> Result<String, EnboxError> {
-        let input: DeriveDelegateKeysInput =
-            serde_json::from_str(&request_json).map_err(|err| EnboxError::Json {
-                detail: err.to_string(),
-            })?;
-        let key_manager = self.require_key_manager(&input.owner_did)?;
-        let result = self.runtime.block_on(derive_delegate_keys(
-            &key_manager,
-            &input.owner_did,
-            &input.requests,
-        ))?;
-        serde_json::to_string(&result).map_err(|err| EnboxError::Json {
-            detail: err.to_string(),
-        })
-    }
-
-    /// Derive a context-scoped delegate key for multi-party module records.
-    ///
-    /// Takes `{ownerDid, module, contextId}` and returns the
-    /// JSON-serialized `DelegateContextKey`. The owner's private keys
-    /// rehydrate a per-call `MemoryKeyManager`; the derivation path uses
-    /// the `dataFormats` derivation scheme bound to `contextId`.
-    pub fn derive_context_key(&self, request_json: String) -> Result<String, EnboxError> {
-        let input: DeriveContextKeyInput =
-            serde_json::from_str(&request_json).map_err(|err| EnboxError::Json {
-                detail: err.to_string(),
-            })?;
-        let key_manager = self.require_key_manager(&input.owner_did)?;
-        let key = self.runtime.block_on(derive_context_key(
-            &key_manager,
-            &input.owner_did,
-            input.module,
-            input.context_id,
-        ))?;
-        serde_json::to_string(&key).map_err(|err| EnboxError::Json {
-            detail: err.to_string(),
-        })
-    }
-
-    /// Persist the agent's delegate decryption keys to the secret store.
-    ///
-    /// Input is a JSON array of `DelegateDecryptionKey`. The keys are
-    /// encrypted under `enbox:auth:delegateDecryptionKeys` so
-    /// subsequent `load_delegate_decryption_keys` calls return the same
-    /// set. Replaces any previously stored keys.
-    pub fn save_delegate_decryption_keys(&self, keys_json: String) -> Result<(), EnboxError> {
-        let keys: Vec<DelegateDecryptionKey> =
-            serde_json::from_str(&keys_json).map_err(|err| EnboxError::Json {
-                detail: err.to_string(),
-            })?;
-        let secret_store = self.require_credential_store()?;
-        self.runtime
-            .block_on(save_delegate_decryption_keys(&secret_store, &keys))?;
-        Ok(())
-    }
-
-    /// Load the agent's persisted delegate decryption keys.
-    ///
-    /// Returns a JSON-serialized `Vec<DelegateDecryptionKey>`; an empty
-    /// vector is returned when nothing has been stored yet, matching the
-    /// `dwn-rs-core::connect` helper contract.
-    pub fn load_delegate_decryption_keys(&self) -> Result<String, EnboxError> {
-        let secret_store = self.require_credential_store()?;
-        let keys = self
-            .runtime
-            .block_on(load_delegate_decryption_keys(&secret_store))?;
-        serde_json::to_string(&keys).map_err(|err| EnboxError::Json {
-            detail: err.to_string(),
-        })
-    }
-
-    /// Persist the agent's delegate context keys to the secret store.
-    ///
-    /// Input is a JSON array of `DelegateContextKey`. Stored under the
-    /// encrypted `enbox:auth:delegateContextKeys` slot. Replaces any previously
-    /// stored keys.
-    pub fn save_delegate_context_keys(&self, keys_json: String) -> Result<(), EnboxError> {
-        let keys: Vec<DelegateContextKey> =
-            serde_json::from_str(&keys_json).map_err(|err| EnboxError::Json {
-                detail: err.to_string(),
-            })?;
-        let secret_store = self.require_credential_store()?;
-        self.runtime
-            .block_on(save_delegate_context_keys(&secret_store, &keys))?;
-        Ok(())
-    }
-
-    /// Load the agent's persisted delegate context keys.
-    ///
-    /// Returns a JSON-serialized `Vec<DelegateContextKey>`; an empty
-    /// vector is returned when nothing has been stored yet.
-    pub fn load_delegate_context_keys(&self) -> Result<String, EnboxError> {
-        let secret_store = self.require_credential_store()?;
-        let keys = self
-            .runtime
-            .block_on(load_delegate_context_keys(&secret_store))?;
-        serde_json::to_string(&keys).map_err(|err| EnboxError::Json {
-            detail: err.to_string(),
-        })
-    }
-
     /// Return the last sync outcome for the supplied tenant (and optional remote/module filter).
     pub fn sync_status(&self, query_json: String) -> Result<EnboxSyncStatus, EnboxError> {
         let query: FfiSyncStatusQuery =
@@ -1528,8 +1413,7 @@ impl EnboxCore {
     /// Rehydrate a per-call [`MemoryKeyManager`] from the supplied
     /// [`PortableDid`]'s private keys, refusing if the core is locked.
     ///
-    /// Connect operations (derive delegate keys, derive context keys)
-    /// only need a key manager, not the DWN node, so we skip the
+    /// Callers that only need a key manager, not the DWN node, skip the
     /// `state.node.is_some()` check that `require_local_endpoint_components`
     /// imposes.
     fn require_key_manager(
@@ -2658,12 +2542,16 @@ mod tests {
         assert!(!core.vault_status().unwrap().initialized);
     }
 
+    fn register_tokens_request() -> String {
+        serde_json::json!({"dwnEndpoints":[], "agentDid":"did:example:agent", "connectedDid":"did:example:owner", "persistTokens":true}).to_string()
+    }
+
     // Covers: ENBOX-AGENT-003, ENBOX-AGENT-008
     #[test]
     fn vault_never_stores_plaintext_identity_material() {
         use dwn_rs_agent::agent::SecretStore;
         let core = open_unlocked_test_core();
-        core.save_delegate_context_keys("[]".into()).unwrap();
+        core.register_tenant(register_tokens_request()).unwrap();
         let raw = core.require_secret_store().unwrap();
         for key in [
             "agent:vault:portableDid",
@@ -2674,14 +2562,14 @@ mod tests {
         }
         let envelope = core
             .runtime
-            .block_on(raw.get("enbox:auth:delegateContextKeys"))
+            .block_on(raw.get(dwn_rs_agent::auth::setup::REGISTRATION_TOKENS_KEY))
             .unwrap()
             .unwrap();
         assert!(serde_json::from_slice::<serde_json::Value>(&envelope).unwrap()["jwe"].is_string());
         core.lock().expect("lock");
         core.unlock(TEST_PASSWORD.to_string()).expect("unlock");
         assert!(core.current_agent_identity().unwrap().is_some());
-        assert_eq!(core.load_delegate_context_keys().unwrap(), "[]");
+        core.register_tenant(register_tokens_request()).unwrap();
     }
 
     fn stored_vault_work_factor(core: &EnboxCore, password: &str) -> u32 {
@@ -2882,11 +2770,7 @@ mod tests {
             "AgentVaultLocked"
         );
         assert!(matches!(
-            core.load_delegate_context_keys().unwrap_err(),
-            EnboxError::Locked
-        ));
-        assert!(matches!(
-            core.save_delegate_context_keys("[]".into()).unwrap_err(),
+            core.register_tenant(register_tokens_request()).unwrap_err(),
             EnboxError::Locked
         ));
         assert!(matches!(
@@ -3015,7 +2899,7 @@ mod tests {
     fn vault_password_gate_controls_credential_access() {
         let core = EnboxCore::open_in_memory_with_work_factor(1).unwrap();
         assert!(matches!(
-            core.load_delegate_context_keys().unwrap_err(),
+            core.register_tenant(register_tokens_request()).unwrap_err(),
             EnboxError::Locked
         ));
         let init: serde_json::Value = serde_json::from_str(
@@ -3028,16 +2912,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(init["recoveryPhrase"], TEST_RECOVERY_PHRASE);
-        core.save_delegate_context_keys("[]".into()).unwrap();
-        assert_eq!(core.load_delegate_context_keys().unwrap(), "[]");
+        core.register_tenant(register_tokens_request()).unwrap();
         core.lock().unwrap();
         assert!(core.runtime.block_on(core.credential_vault.is_locked()));
         assert!(matches!(
-            core.load_delegate_context_keys().unwrap_err(),
-            EnboxError::Locked
-        ));
-        assert!(matches!(
-            core.save_delegate_context_keys("[]".into()).unwrap_err(),
+            core.register_tenant(register_tokens_request()).unwrap_err(),
             EnboxError::Locked
         ));
         assert_eq!(
@@ -3045,18 +2924,18 @@ mod tests {
             "AgentVaultInvalidPassword"
         );
         assert!(matches!(
-            core.load_delegate_context_keys().unwrap_err(),
+            core.register_tenant(register_tokens_request()).unwrap_err(),
             EnboxError::Locked
         ));
         core.unlock(TEST_PASSWORD.to_string()).unwrap();
-        assert_eq!(core.load_delegate_context_keys().unwrap(), "[]");
+        core.register_tenant(register_tokens_request()).unwrap();
     }
 
     // Covers: ENBOX-AGENT-008
     #[test]
     fn host_credentials_persist_as_envelopes_and_legacy_errors_propagate() {
         use dwn_rs_agent::agent::SecretStore;
-        use dwn_rs_agent::auth::{connect::*, setup::*};
+        use dwn_rs_agent::auth::setup::*;
         let directory = tempfile::tempdir().unwrap();
         let path = directory
             .path()
@@ -3080,65 +2959,38 @@ mod tests {
                 refresh_url: None,
             },
         )]);
-        let decryption;
-        let context;
         {
             let core = EnboxCore::open(path.clone()).unwrap();
             initialize_test_credential_vault(&core);
-            let did = core
-                .runtime
-                .block_on(core.credential_vault.get_did())
-                .unwrap();
-            let derived = serde_json::json!({"rootKeyId":"root", "derivationScheme":"modulePath", "derivedPrivateKey":did.private_keys.as_deref().unwrap_or_default().last().unwrap()});
-            decryption = serde_json::json!([{"module":"https://example.com/module", "scope":{"kind":"module"}, "derivedPrivateKey":derived}]);
-            context = serde_json::json!([{"module":"https://example.com/module", "contextId":"context", "derivedPrivateKey":derived}]);
-            core.save_delegate_decryption_keys(decryption.to_string())
-                .unwrap();
-            core.save_delegate_context_keys(context.to_string())
-                .unwrap();
             core.runtime
                 .block_on(save_registration_tokens(&core.credentials, &tokens))
                 .unwrap();
             core.register_tenant(serde_json::json!({"dwnEndpoints":[], "agentDid":"did:example:agent", "connectedDid":"did:example:owner", "persistTokens":true}).to_string()).unwrap();
             let raw = core.require_secret_store().unwrap();
-            for key in [
-                REGISTRATION_TOKENS_KEY,
-                DELEGATE_DECRYPTION_KEYS_KEY,
-                DELEGATE_CONTEXT_KEYS_KEY,
-            ] {
-                let bytes = core.runtime.block_on(raw.get(key)).unwrap().unwrap();
-                let envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                assert!(envelope["jwe"].is_string());
-                let plaintext = core
-                    .runtime
-                    .block_on(
-                        core.credential_vault
-                            .decrypt_data(envelope["jwe"].as_str().unwrap()),
-                    )
-                    .unwrap();
-                assert_ne!(bytes, plaintext);
-                assert!(!String::from_utf8(bytes).unwrap().contains("private-token"));
-            }
+            let bytes = core
+                .runtime
+                .block_on(raw.get(REGISTRATION_TOKENS_KEY))
+                .unwrap()
+                .unwrap();
+            let envelope: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert!(envelope["jwe"].is_string());
+            let plaintext = core
+                .runtime
+                .block_on(
+                    core.credential_vault
+                        .decrypt_data(envelope["jwe"].as_str().unwrap()),
+                )
+                .unwrap();
+            assert_ne!(bytes, plaintext);
+            assert!(!String::from_utf8(bytes).unwrap().contains("private-token"));
             core.lock().unwrap();
         }
         let core = EnboxCore::open(path).unwrap();
         assert!(matches!(
-            core.load_delegate_context_keys().unwrap_err(),
+            core.register_tenant(register_tokens_request()).unwrap_err(),
             EnboxError::Locked
         ));
         core.unlock(password).unwrap();
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&core.load_delegate_context_keys().unwrap())
-                .unwrap(),
-            context
-        );
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(
-                &core.load_delegate_decryption_keys().unwrap()
-            )
-            .unwrap(),
-            decryption
-        );
         assert_eq!(
             core.runtime
                 .block_on(load_registration_tokens(&core.credentials))
@@ -3146,19 +2998,9 @@ mod tests {
             tokens
         );
         let raw = core.require_secret_store().unwrap();
-        for key in [
-            REGISTRATION_TOKENS_KEY,
-            DELEGATE_DECRYPTION_KEYS_KEY,
-            DELEGATE_CONTEXT_KEYS_KEY,
-        ] {
-            core.runtime.block_on(raw.put(key, b"[]".to_vec())).unwrap();
-        }
-        assert!(
-            matches!(core.load_delegate_context_keys().unwrap_err(), EnboxError::Agent { code, .. } if code == "AgentSecretInvalidEnvelope")
-        );
-        assert!(
-            matches!(core.load_delegate_decryption_keys().unwrap_err(), EnboxError::Agent { code, .. } if code == "AgentSecretInvalidEnvelope")
-        );
+        core.runtime
+            .block_on(raw.put(REGISTRATION_TOKENS_KEY, b"[]".to_vec()))
+            .unwrap();
         let error = core.register_tenant(serde_json::json!({"dwnEndpoints":[], "agentDid":"did:example:agent", "connectedDid":"did:example:owner", "persistTokens":true}).to_string()).unwrap_err();
         assert!(
             matches!(error, EnboxError::Agent { code, .. } if code == "AgentSecretInvalidEnvelope")
@@ -3202,7 +3044,7 @@ mod tests {
     #[test]
     fn lock_and_status_are_safe_from_an_async_caller_context() {
         let core = open_unlocked_test_core();
-        core.save_delegate_context_keys("[]".into()).unwrap();
+        core.register_tenant(register_tokens_request()).unwrap();
         let caller = tokio::runtime::Builder::new_current_thread()
             .build()
             .unwrap();
@@ -3214,11 +3056,11 @@ mod tests {
         assert!(core.credential_lifecycle.lock().is_ok());
         assert!(core.runtime.block_on(core.credential_vault.is_locked()));
         assert!(matches!(
-            core.load_delegate_context_keys().unwrap_err(),
+            core.register_tenant(register_tokens_request()).unwrap_err(),
             EnboxError::Locked
         ));
         core.unlock(TEST_PASSWORD.to_string()).unwrap();
-        assert_eq!(core.load_delegate_context_keys().unwrap(), "[]");
+        core.register_tenant(register_tokens_request()).unwrap();
     }
 
     #[test]
@@ -4095,216 +3937,6 @@ mod tests {
         assert!(revocation["dateRevoked"].as_str().is_some());
     }
 
-    fn encrypted_connect_module_definition() -> serde_json::Value {
-        serde_json::json!({
-            "module": "https://module.example/private-notes",
-            "published": true,
-            "types": {
-                "note": {
-                    "dataFormats": ["text/plain"],
-                    "encryptionRequired": true
-                }
-            },
-            "structure": {
-                "note": {
-                    "$actions": [{ "who": "anyone", "can": ["create"] }]
-                }
-            }
-        })
-    }
-
-    #[test]
-    fn derive_delegate_keys_returns_decryption_key_for_read_scope() {
-        let (core, portable_did) = initialized_core_with_did();
-        let request = serde_json::json!({
-            "ownerDid": portable_did,
-            "requests": [{
-                "moduleDefinition": encrypted_connect_module_definition(),
-                "permissionScopes": [{
-                    "interface": "Records",
-                    "method": "Read",
-                    "module": "https://module.example/private-notes",
-                    "modulePath": "note"
-                }]
-            }]
-        });
-        let raw = core
-            .derive_delegate_keys(request.to_string())
-            .expect("derive delegate keys");
-        let result: serde_json::Value = serde_json::from_str(&raw).expect("derivation json");
-        let keys = result["decryptionKeys"]
-            .as_array()
-            .expect("decryption keys array");
-        assert_eq!(keys.len(), 1, "expected one decryption key: {result:?}");
-        assert_eq!(keys[0]["module"], "https://module.example/private-notes");
-        assert_eq!(
-            keys[0]["derivedPrivateKey"]["derivedPrivateKey"]["crv"],
-            "X25519"
-        );
-        assert!(result["multiPartyModules"]
-            .as_array()
-            .is_some_and(Vec::is_empty));
-    }
-
-    #[test]
-    fn derive_delegate_keys_skips_modules_that_do_not_require_encryption() {
-        let (core, portable_did) = initialized_core_with_did();
-        let request = serde_json::json!({
-            "ownerDid": portable_did,
-            "requests": [{
-                "moduleDefinition": plain_module_definition(),
-                "permissionScopes": [{
-                    "interface": "Records",
-                    "method": "Read",
-                    "module": "https://module.example/notes",
-                    "modulePath": "note"
-                }]
-            }]
-        });
-        let raw = core
-            .derive_delegate_keys(request.to_string())
-            .expect("derive delegate keys");
-        let result: serde_json::Value = serde_json::from_str(&raw).expect("derivation json");
-        assert!(result["decryptionKeys"]
-            .as_array()
-            .is_some_and(Vec::is_empty));
-    }
-
-    #[test]
-    fn derive_context_key_returns_context_scoped_x25519_key() {
-        let (core, portable_did) = initialized_core_with_did();
-        let request = serde_json::json!({
-            "ownerDid": portable_did,
-            "module": "https://module.example/notes",
-            "contextId": "context-abc"
-        });
-        let raw = core
-            .derive_context_key(request.to_string())
-            .expect("derive context key");
-        let key: serde_json::Value = serde_json::from_str(&raw).expect("context key json");
-        assert_eq!(key["module"], "https://module.example/notes");
-        assert_eq!(key["contextId"], "context-abc");
-        assert_eq!(
-            key["derivedPrivateKey"]["derivedPrivateKey"]["crv"],
-            "X25519"
-        );
-    }
-
-    #[test]
-    fn delegate_decryption_keys_roundtrip_through_secret_store() {
-        let (core, portable_did) = initialized_core_with_did();
-        initialize_test_credential_vault(&core);
-        let derived_raw = core
-            .derive_delegate_keys(
-                serde_json::json!({
-                    "ownerDid": portable_did,
-                    "requests": [{
-                        "moduleDefinition": encrypted_connect_module_definition(),
-                        "permissionScopes": [{
-                            "interface": "Records",
-                            "method": "Read",
-                            "module": "https://module.example/private-notes",
-                            "modulePath": "note"
-                        }]
-                    }]
-                })
-                .to_string(),
-            )
-            .expect("derive delegate keys");
-        let derived: serde_json::Value =
-            serde_json::from_str(&derived_raw).expect("derivation json");
-        let keys = derived["decryptionKeys"].clone();
-
-        core.save_delegate_decryption_keys(keys.to_string())
-            .expect("save decryption keys");
-        let loaded_raw = core
-            .load_delegate_decryption_keys()
-            .expect("load decryption keys");
-        let loaded: serde_json::Value = serde_json::from_str(&loaded_raw).expect("loaded json");
-        assert_eq!(loaded, keys);
-    }
-
-    #[test]
-    fn delegate_context_keys_roundtrip_through_secret_store() {
-        let (core, portable_did) = initialized_core_with_did();
-        initialize_test_credential_vault(&core);
-        let derived_raw = core
-            .derive_context_key(
-                serde_json::json!({
-                    "ownerDid": portable_did,
-                    "module": "https://module.example/notes",
-                    "contextId": "context-1"
-                })
-                .to_string(),
-            )
-            .expect("derive context key");
-        let key: serde_json::Value = serde_json::from_str(&derived_raw).expect("key json");
-
-        let payload = serde_json::Value::Array(vec![key.clone()]);
-        core.save_delegate_context_keys(payload.to_string())
-            .expect("save context keys");
-        let loaded_raw = core
-            .load_delegate_context_keys()
-            .expect("load context keys");
-        let loaded: serde_json::Value = serde_json::from_str(&loaded_raw).expect("loaded json");
-        assert_eq!(loaded, payload);
-    }
-
-    #[test]
-    fn load_delegate_decryption_keys_returns_empty_array_when_unset() {
-        let (core, _) = initialized_core_with_did();
-        initialize_test_credential_vault(&core);
-        let raw = core
-            .load_delegate_decryption_keys()
-            .expect("load when unset");
-        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("load json");
-        assert!(parsed.as_array().is_some_and(Vec::is_empty));
-    }
-
-    #[test]
-    fn load_delegate_context_keys_returns_empty_array_when_unset() {
-        let (core, _) = initialized_core_with_did();
-        initialize_test_credential_vault(&core);
-        let raw = core.load_delegate_context_keys().expect("load when unset");
-        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("load json");
-        assert!(parsed.as_array().is_some_and(Vec::is_empty));
-    }
-
-    #[test]
-    fn connect_state_touching_methods_reject_locked_core() {
-        let (core, portable_did) = initialized_core_with_did();
-        core.lock().expect("lock");
-
-        let err = core
-            .derive_delegate_keys(
-                serde_json::json!({ "ownerDid": portable_did, "requests": [] }).to_string(),
-            )
-            .expect_err("derive must fail while locked");
-        assert!(matches!(err, EnboxError::Locked));
-
-        let err = core
-            .derive_context_key(
-                serde_json::json!({
-                    "ownerDid": portable_did,
-                    "module": "p",
-                    "contextId": "c"
-                })
-                .to_string(),
-            )
-            .expect_err("context key must fail while locked");
-        assert!(matches!(err, EnboxError::Locked));
-
-        let err = core
-            .save_delegate_decryption_keys("[]".to_string())
-            .expect_err("save must fail while locked");
-        assert!(matches!(err, EnboxError::Locked));
-
-        let err = core
-            .load_delegate_context_keys()
-            .expect_err("load must fail while locked");
-        assert!(matches!(err, EnboxError::Locked));
-    }
-
     #[test]
     fn pure_connect_constructors_work_while_locked() {
         let core = EnboxCore::open_in_memory_with_work_factor(1).expect("core opens");
@@ -4345,10 +3977,6 @@ mod tests {
         let core = EnboxCore::open_in_memory().expect("core opens");
         let err = core
             .create_permission_request("not-json".to_string())
-            .expect_err("invalid json must fail");
-        assert!(matches!(err, EnboxError::Json { .. }));
-        let err = core
-            .save_delegate_decryption_keys("not-json".to_string())
             .expect_err("invalid json must fail");
         assert!(matches!(err, EnboxError::Json { .. }));
     }
