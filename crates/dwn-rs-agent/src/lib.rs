@@ -77,7 +77,7 @@
 //! - Fallible operations return the typed [`agent::AgentIdentityError`];
 //!   every failure carries a stable code through `code()`.
 //! - Secret-bearing types never print secrets: `Debug` omits private keys,
-//!   content-encryption keys, salts, derived private JWKs, delegate keys,
+//!   content-encryption keys, salts, derived private JWKs,
 //!   and registration/refresh tokens, while serde shapes stay complete.
 //! - No process-global state: independently constructed services in one
 //!   process do not observe each other.

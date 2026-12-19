@@ -31,7 +31,7 @@ impl SecretWrite {
     }
 }
 
-/// Key/value secret backend for vault material (portable DID JSON, content-encryption key, salts, delegate keys).
+/// Key/value secret backend for vault material (portable DID JSON, content-encryption key, salts).
 ///
 /// Unencrypted by itself; durability and at-rest protection are the host's job.
 ///

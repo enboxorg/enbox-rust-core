@@ -52,12 +52,6 @@ pub enum AgentIdentityError {
     HdIdentityVaultRecoveryPhraseMismatch { detail: String },
     #[error("RegistrationTokenStoreInvalid: {detail}")]
     RegistrationTokenStore { detail: String },
-    #[error("DelegateSecretInvalid: {detail}")]
-    DelegateSecret { detail: String },
-    #[error("DelegateKeyMissingKeyAgreement: {detail}")]
-    DelegateKeyAgreement { detail: String },
-    #[error("DelegateKeyMissingX25519: {detail}")]
-    DelegateKeyX25519 { detail: String },
     #[error("ModuleInstallInvalidPath: {detail}")]
     ModulePath { detail: String },
     #[error("ModuleInstallMissingKeyAgreement: {detail}")]
@@ -100,9 +94,6 @@ impl AgentIdentityError {
                 Self::HdIdentityVaultRecoveryPhraseMismatch { detail }
             }
             "RegistrationTokenStoreInvalid" => Self::RegistrationTokenStore { detail },
-            "DelegateSecretInvalid" => Self::DelegateSecret { detail },
-            "DelegateKeyMissingKeyAgreement" => Self::DelegateKeyAgreement { detail },
-            "DelegateKeyMissingX25519" => Self::DelegateKeyX25519 { detail },
             "ModuleInstallInvalidPath" => Self::ModulePath { detail },
             "ModuleInstallMissingKeyAgreement" => Self::ModuleAgreement { detail },
             "ModuleInstallMissingX25519" => Self::ModuleX25519 { detail },
@@ -133,9 +124,6 @@ impl AgentIdentityError {
                 "HD_IDENTITY_VAULT_RECOVERY_PHRASE_MISMATCH"
             }
             Self::RegistrationTokenStore { .. } => "RegistrationTokenStoreInvalid",
-            Self::DelegateSecret { .. } => "DelegateSecretInvalid",
-            Self::DelegateKeyAgreement { .. } => "DelegateKeyMissingKeyAgreement",
-            Self::DelegateKeyX25519 { .. } => "DelegateKeyMissingX25519",
             Self::ModulePath { .. } => "ModuleInstallInvalidPath",
             Self::ModuleAgreement { .. } => "ModuleInstallMissingKeyAgreement",
             Self::ModuleX25519 { .. } => "ModuleInstallMissingX25519",
@@ -164,9 +152,6 @@ impl AgentIdentityError {
             | Self::AgentVaultCorrupt { detail }
             | Self::HdIdentityVaultRecoveryPhraseMismatch { detail }
             | Self::RegistrationTokenStore { detail }
-            | Self::DelegateSecret { detail }
-            | Self::DelegateKeyAgreement { detail }
-            | Self::DelegateKeyX25519 { detail }
             | Self::ModulePath { detail }
             | Self::ModuleAgreement { detail }
             | Self::ModuleX25519 { detail }
@@ -276,24 +261,6 @@ impl AgentIdentityError {
         }
     }
 
-    pub(crate) fn delegate_secret(detail: impl Into<String>) -> Self {
-        Self::DelegateSecret {
-            detail: detail.into(),
-        }
-    }
-
-    pub(crate) fn delegate_key_agreement(detail: impl Into<String>) -> Self {
-        Self::DelegateKeyAgreement {
-            detail: detail.into(),
-        }
-    }
-
-    pub(crate) fn delegate_key_x25519(detail: impl Into<String>) -> Self {
-        Self::DelegateKeyX25519 {
-            detail: detail.into(),
-        }
-    }
-
     pub(crate) fn module_path(detail: impl Into<String>) -> Self {
         Self::ModulePath {
             detail: detail.into(),
@@ -320,7 +287,7 @@ mod tests {
     #[test]
     fn error_codes_are_stable() {
         type ErrorCase = (fn(String) -> AgentIdentityError, &'static str);
-        let cases: [ErrorCase; 23] = [
+        let cases: [ErrorCase; 20] = [
             (
                 AgentIdentityError::invalid_mnemonic,
                 "AgentIdentityInvalidMnemonic",
@@ -373,15 +340,6 @@ mod tests {
             (
                 AgentIdentityError::registration_token_store,
                 "RegistrationTokenStoreInvalid",
-            ),
-            (AgentIdentityError::delegate_secret, "DelegateSecretInvalid"),
-            (
-                AgentIdentityError::delegate_key_agreement,
-                "DelegateKeyMissingKeyAgreement",
-            ),
-            (
-                AgentIdentityError::delegate_key_x25519,
-                "DelegateKeyMissingX25519",
             ),
             (AgentIdentityError::module_path, "ModuleInstallInvalidPath"),
             (
