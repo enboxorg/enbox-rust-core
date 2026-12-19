@@ -117,7 +117,7 @@ Non-fuzz total: **~85** spec files (**~110** including fuzz).
 | `enbox-ffi` sync surface for mobile hosts | `EnboxCore::open`, `sync_once`, `poll_reconcile`, `sync_status` + crate README | done |
 | `enbox-ffi` agent identity surface | one `IdentityVault` over `SqliteSecretStore` with `initialize_vault`, `unlock`/`unlock_with_reason`, `lock`, `change_password`, `reset_password_with_recovery_phrase`, `backup_vault`, `restore_vault`, `vault_status`, `current_agent_identity`, `derive_agent_keys_from_phrase`; covered in `crates/enbox-ffi/src/lib.rs` tests plus the #329 cross-runtime vault fixtures | done |
 | `enbox-ffi` module install / push / restore | `install_module`, `push_module`, `run_restore_flow`, `inject_module_encryption` over `Local`/`HttpDwnModuleEndpoint` with axum mock server tests | done |
-| `enbox-ffi` DWeb Connect surface | `create_permission_request/_delegate_grant/_grant_revocation`, `derive_delegate_keys`, `derive_context_key`, persisted decryption/context keys; covered in `enbox-ffi` tests | done |
+| `enbox-ffi` DWeb Connect surface | `create_permission_request/_delegate_grant/_grant_revocation`; covered in `enbox-ffi` tests | done |
 | `enbox-ffi` HTTP tenant registration | `register_tenant` against axum mock; anonymous, provider-auth-v0, refresh-on-expiry paths | done |
 | `UniversalResolver` DID method coverage | `did:jwk`, `did:key` (Ed25519 + secp256k1), and `did:web`; complete SSI document parsing, SSRF/redirect policy, fallback anti-shadowing, document-ID validation, and end-to-end JWS verification are covered without live network calls | done |
 | `enbox-ffi` mobile runtime status | `initialize_runtime`, `unlock_with_reason`, `lock`, `begin_background_task`, `end_background_task`; covered in `enbox-ffi` tests | done |

@@ -59,7 +59,7 @@ See [`docs/TEST_COVERAGE.md`](docs/TEST_COVERAGE.md) for the full matrix. CI run
 - DWN message dispatch and HTTP sync (M4): `process_message`, `sync_once`, `poll_reconcile`, `sync_status`, `lock`/`unlock`.
 - Agent identity and vault (M5, [#148](https://github.com/enboxorg/enbox-rust-core/pull/148)): `initialize_vault`, `current_agent_identity`, `derive_agent_keys_from_phrase`; durable `SqliteSecretStore`.
 - Module install and encryption (M5, [#149](https://github.com/enboxorg/enbox-rust-core/pull/149)): `install_module`, `inject_module_encryption` against the local `SqliteNativeDwn`.
-- DWeb Connect (M5, [#150](https://github.com/enboxorg/enbox-rust-core/pull/150)): `create_permission_request`, `create_delegate_grant`, `create_grant_revocation`, `derive_delegate_keys`, `derive_context_key`, persisted decryption/context keys.
+- DWeb Connect (M5, [#150](https://github.com/enboxorg/enbox-rust-core/pull/150)): `create_permission_request`, `create_delegate_grant`, `create_grant_revocation`. The delegate-key API (key derivation and persisted decryption/context keys) was removed in 0.2.0; grant-key delivery replaces it in later work.
 - HTTP register / push / restore (M5, [#151](https://github.com/enboxorg/enbox-rust-core/pull/151)): `register_tenant`, `push_module`, `run_restore_flow` against `@enbox/dwn-server`-style endpoints.
 
 See the [FFI README](crates/enbox-ffi/README.md). Android/iOS Nix flake builds were wired in [#142](https://github.com/enboxorg/enbox-rust-core/pull/142).

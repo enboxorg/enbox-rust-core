@@ -31,7 +31,7 @@ open(databasePath)
 
 `unlock_with_reason` records the host's audit label only after a successful password unlock; the reason is cleared on `lock` and on any locking failure. `change_password`, `reset_password_with_recovery_phrase`, `backup_vault`, and `restore_vault` cover the rest of the lifecycle. Any failed reset or restore ends locked with the stored vault unchanged.
 
-Because the same vault backs registration tokens and delegate keys, a mobile host that wants background sync must keep the password available to the app while the vault is unlocked for that work (for example, retrieve it once after biometric success and avoid persisting it outside platform secure storage). There is no shadow unlock flag to fall back on.
+Because the same vault backs registration tokens, a mobile host that wants background sync must keep the password available to the app while the vault is unlocked for that work (for example, retrieve it once after biometric success and avoid persisting it outside platform secure storage). There is no shadow unlock flag to fall back on.
 
 > **Superseded model.** The earlier `#22` design had the host own a lock flag and pass a biometric reason into an `unlock(reason)` callback (the `MobileBiometricVault` seam). It could not keep lock state authoritative once the vault persisted a password-wrapped CEK. The `MobileCore` runtime-status bookkeeping below survives as telemetry only; it no longer gates access and must not be treated as lock state.
 

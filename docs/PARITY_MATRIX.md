@@ -53,7 +53,7 @@ A PR that changes parity-affecting behaviour (DWN handlers, wire shapes, encrypt
 | --- | --- | --- |
 | A256CTR content encryption, X25519-HKDF-SHA256+A256KW, `DwnEncryption` envelope, seal wrapping, `roleAudience`, inbound admission | parity | Fixtures `jwe.envelope`, `jwe.aead`, `jwe.keywrap`, `jwe.decrypt`, `jwe.seal` (`fixtures/crypto/jwe-encryption.json`); `Encryption::validate` in RecordsWrite. |
 | Protocol-defined encryption policy, control admission/visibility/repair, `roleAudience` resolution, `grantKey`/`wrappedGrantKey` | parity | `handlers/records/control/`, `handlers/records/tests/control/`, `encryption/control.rs`, `permissions/grant_key_coverage.rs`, fixture `grant-key-coverage.json`. |
-| Audience key delivery lifecycle; legacy `delegateKeyDelivery` removal | partial — #275 | Legacy delivery model still present in `dwn-rs-agent::auth::connect` (#275). |
+| Audience key delivery lifecycle; legacy `delegateKeyDelivery` removal | partial — #275 | Legacy delegate-key API removed (FFI break, crates 0.2.0); audience and grant-key delivery lifecycle not yet implemented (#275). |
 | Unauthenticated A256CTR hardening (decrypt ordering, (CEK, IV) reuse) | partial — #276 | Same as upstream CTR model; hardening open (#276). |
 | Recipient selection from resolved DID `keyAgreement` | parity | `encryption/resolution.rs` tests; `spec/did/did-key-ed25519-key-agreement.json`, `did-dht-key-agreement.json`. |
 | Encryption-domain contributions to durable-feed fingerprints | parity | Global, `module:`, `perm:` and `enc:<moduleUri>` domains compose as `module:<M> ^ perm:<M> ^ enc:<M>` (`handlers/messages/common.rs`, `stores/replication_feed_reader.rs`, SQLite `message_store.rs`). Full-access callers get Permissions and Encryption shadow filters on `tag.module`. Covered by `stores/replication_feed_conformance.rs` and `dwn-rs-stores/tests/battery/messages_encryption_domain.rs`. Rust still refuses a fingerprint for an empty-string `module` filter (documented divergence). |
@@ -95,7 +95,7 @@ See [`DID_RESOLUTION.md`](./DID_RESOLUTION.md).
 | Headless auth and local identity-session lifecycle | missing — #312 | Not ported. |
 | Anonymous DWN access and remote response handling | partial — #313 | Open. |
 | FFI exposure of `dwn-rs-agent` with cross-runtime proof | partial — #314 | Open. |
-| Connect handshake and delegated session lifecycle | partial — #193 | `dwn-rs-agent::auth::connect` retains the legacy grant/key-delivery model; current envelope and approval ceremony open (#193). |
+| Connect handshake and delegated session lifecycle | partial — #193 | `dwn-rs-agent::auth::connect` retains the legacy grant/revocation helpers only (no key delivery); current envelope and approval ceremony open (#193). |
 | Connect `request_uri` relay (server side) | missing — #389 | Upstream `dwn-server/src/connect/connect-server.ts`; Rust serves no relay. |
 | `serviceConfig` module and endpoint-change notices | missing — #388 | Upstream `agent/src/service-config.ts` (enbox#1614); no Rust counterpart. |
 | Role-authorized followed sync and `RecordsRead` `includeReplicationSupport` | missing — #386 | Descriptor field only; no handler reads it, and there is no followed-source store. Upstream `sync-next` parity target pending #387. |
