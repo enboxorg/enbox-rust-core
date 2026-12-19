@@ -15,11 +15,7 @@ migrations.
 | `push_protocol` | `push_module` |
 | `ProtocolInstallResult` / `{ protocol, … }` | `ModuleInstallResult` / `{ module, … }` |
 | `run_restore_flow` field `protocols` | `modules` |
-| `derive_context_key` field `protocol` | `module` |
 | `ConnectPermissionRequest.protocolDefinition` | `moduleDefinition` |
-| `DelegateDecryptionKey.protocol` / `DelegateContextKey.protocol` | `module` |
-| `DelegateDecryptionScope` kinds `protocol` / `protocolPath` | `module` / `modulePath` |
-| `DelegateKeyDerivationResult.multiPartyProtocols` | `multiPartyModules` |
 | `register_sync_identity` field `protocols` | `modules` |
 | Sync scope IDs `protocol:<uri>` | `module:<uri>` |
 
@@ -31,8 +27,8 @@ Fresh stores are required. A pre-cutover SQLite database holds signed
 translate. Open a new database file, initialize a new identity vault, and
 re-issue module configurations, records, grants, and encryption material. Keep
 old data only as a separate backup; never relabel it as new-format state.
-Delegate decryption/context keys and the `enbox:auth:*` secret-store envelopes
-must also be re-derived and re-issued across the cutover.
+The `enbox:auth:*` secret-store envelopes must also be re-issued across the
+cutover.
 Queued offline writes and sync checkpoints cannot cross the format boundary.
 
 ## API surface
@@ -68,12 +64,6 @@ Queued offline writes and sync checkpoints cannot cross the format boundary.
 | `create_permission_request(request_json)` | Build a `PermissionRequestRecord` for DWeb Connect; pure |
 | `create_delegate_grant(request_json)` | Build a `DelegateGrant` (`{grantor, grantee, scope, dateExpires, description?}`); pure |
 | `create_grant_revocation(request_json)` | Build a `GrantRevocation` for an existing grant; pure |
-| `derive_delegate_keys(request_json)` | Derive `DelegateDecryptionKey` batch for a connect request; key manager rehydrated from `ownerDid` |
-| `derive_context_key(request_json)` | Derive a context-scoped `DelegateContextKey`; key manager rehydrated from `ownerDid` |
-| `save_delegate_decryption_keys(keys_json)` | Encrypt and persist `DelegateDecryptionKey[]`; requires an unlocked credential vault |
-| `load_delegate_decryption_keys()` | Decrypt `DelegateDecryptionKey[]`; requires an unlocked credential vault (empty array when unset) |
-| `save_delegate_context_keys(keys_json)` | Encrypt and persist `DelegateContextKey[]`; requires an unlocked credential vault |
-| `load_delegate_context_keys()` | Decrypt `DelegateContextKey[]`; requires an unlocked credential vault (empty array when unset) |
 
 Typed errors (`EnboxError`) cross the FFI boundary. These methods are synchronous and may wait for an in-flight vault lifecycle operation. Vault lifecycle and status methods (`lock`, `unlock`, `unlock_with_reason`, `vault_status`, `status`, `initialize_vault`, …) are safe to call from an async caller context; the remaining methods must be dispatched to a blocking thread.
 
@@ -85,7 +75,7 @@ The plaintext identity path was never released, so no host database holds raw CE
 
 The PBES2 work factor defaults to 210 000. A host can choose it when it opens the core with `open_with_work_factor(database_path, work_factor)` or `open_in_memory_with_work_factor(work_factor)`; 0 is rejected with `AgentVaultError`. Any stored entry opens at any work factor of 1 or more, so a vault written by another host or by the TypeScript agent opens unchanged.
 
-Initialize the shared vault once with `initialize_vault` (password plus optional recovery phrase and endpoints), and unlock it after reopen with `unlock(password)` or `unlock_with_reason(password, reason)`. Persisted registration and delegate-key methods require that shared vault to be unlocked. If legacy registration bytes cause `AgentSecretInvalidEnvelope`, explicitly call `delete_registration_tokens()` (works while locked), unlock, and obtain fresh credentials; deletion is not secure erasure.
+Initialize the shared vault once with `initialize_vault` (password plus optional recovery phrase and endpoints), and unlock it after reopen with `unlock(password)` or `unlock_with_reason(password, reason)`. Persisted registration methods require that shared vault to be unlocked. If legacy registration bytes cause `AgentSecretInvalidEnvelope`, explicitly call `delete_registration_tokens()` (works while locked), unlock, and obtain fresh credentials; deletion is not secure erasure.
 
 ## Agent identity workflow
 
@@ -175,25 +165,15 @@ For HTTP-backed registration and module push (closes #145), three additional met
 
 ## DWeb Connect workflow
 
+The delegate-key API (delegate decryption and context key derivation, plus their encrypted persistence) was removed in 0.2.0. This is a breaking FFI change with no migration; grant-key delivery replaces it in later work.
+
 The connect FFI mirrors [`dwn_rs_agent::auth::connect`](../dwn-rs-agent/src/auth/connect.rs) so a mobile host can drive a delegate session without a JS runtime:
 
 1. Build a permission request to present in UI: `create_permission_request({ requester, scope, delegated, description? })`.
 2. After the user approves, mint a delegate grant: `create_delegate_grant({ grantor, grantee, scope, dateExpires, description? })`.
-3. Derive decryption keys for the delegate session:
-   ```json
-   derive_delegate_keys({
-     "ownerDid": <portable_did_json>,
-     "requests": [{ "moduleDefinition": <Definition>, "permissionScopes": [<PermissionScope>, ...] }]
-   })
-   ```
-   Returns `DelegateKeyDerivationResult` (`decryptionKeys`, `contextKeys`, `multiPartyModules`).
-4. For multi-party modules, derive a context key per record context: `derive_context_key({ ownerDid, module, contextId })`.
-5. Initialize/unlock the credential vault, then persist the derived keys as encrypted envelopes for re-use across launches:
-   `save_delegate_decryption_keys(keys_json)` / `save_delegate_context_keys(keys_json)`.
-   Re-load them with `load_delegate_decryption_keys()` / `load_delegate_context_keys()` (each returns `[]` when nothing is stored yet).
-6. To revoke a grant later, compose `create_grant_revocation({ grant, revocationGrantId })` and push it through `process_message` once the host has chosen a transport.
+3. To revoke a grant later, compose `create_grant_revocation({ grant, revocationGrantId })` and push it through `process_message` once the host has chosen a transport.
 
-All key-derivation methods rehydrate a per-call `MemoryKeyManager` from the supplied `PortableDid.privateKeys`, so they refuse to run while the core is locked. The pure constructors (`create_permission_request`, `create_delegate_grant`, `create_grant_revocation`) do not touch the vault and remain available even when locked, mirroring `derive_agent_keys_from_phrase`.
+The pure constructors (`create_permission_request`, `create_delegate_grant`, `create_grant_revocation`) do not touch the vault and remain available even when locked, mirroring `derive_agent_keys_from_phrase`.
 
 ## Mobile runtime status
 
