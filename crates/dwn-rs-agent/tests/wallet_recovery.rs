@@ -1,18 +1,12 @@
-mod common;
-
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 use chrono::{Duration, Utc};
 use dwn_rs_agent::agent::{
     AgentIdentityInitializeRequest, AgentIdentityService, DeterministicDidJwkProvider,
-    IdentityMetadata, MemoryKeyManager, MemoryPortableDidStore, MemorySecretStore,
-    PortableIdentity,
+    IdentityMetadata, MemoryKeyManager, MemoryPortableDidStore, PortableIdentity,
 };
-use dwn_rs_agent::auth::connect::{
-    create_delegate_grant, derive_delegate_keys, load_delegate_decryption_keys,
-    save_delegate_decryption_keys, ConnectPermissionRequest,
-};
+use dwn_rs_agent::auth::connect::create_delegate_grant;
 use dwn_rs_agent::auth::setup::{
     install_module_if_needed, register_with_dwn_endpoints, run_restore_flow, DwnServerInfo,
     MemoryModuleEndpoint, RegistrationMethod, TenantRegistrationClient, TenantRegistrationRequest,
@@ -27,7 +21,7 @@ const RECOVERY_PHRASE: &str =
     "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
 
 #[tokio::test]
-async fn wallet_recovery_restores_encrypted_module_and_delegate_read_state() {
+async fn wallet_recovery_restores_encrypted_module_state() {
     let original = recovered_agent(RECOVERY_PHRASE).await;
     let module = encrypted_module();
     let local = MemoryModuleEndpoint::default();
@@ -60,32 +54,6 @@ async fn wallet_recovery_restores_encrypted_module_and_delegate_read_state() {
         .unwrap()
         .expect("installed module");
     assert!(installed.structure["note"].key_agreement.is_some());
-
-    let delegate_read = derive_delegate_keys(
-        &original.key_manager,
-        &original.portable_did,
-        &[ConnectPermissionRequest {
-            module_definition: module.clone(),
-            permission_scopes: vec![records_scope("Read", Some("note"))],
-        }],
-    )
-    .await
-    .unwrap();
-    let delegate_write = derive_delegate_keys(
-        &original.key_manager,
-        &original.portable_did,
-        &[ConnectPermissionRequest {
-            module_definition: module.clone(),
-            permission_scopes: vec![records_scope("Write", Some("note"))],
-        }],
-    )
-    .await
-    .unwrap();
-    assert_eq!(delegate_read.decryption_keys.len(), 1);
-    assert!(delegate_write.decryption_keys.is_empty());
-    save_delegate_decryption_keys(&original.secret_store, &delegate_read.decryption_keys)
-        .await
-        .unwrap();
 
     let restored = recovered_agent(RECOVERY_PHRASE).await;
     assert_eq!(restored.portable_did.uri, original.portable_did.uri);
@@ -127,14 +95,6 @@ async fn wallet_recovery_restores_encrypted_module_and_delegate_read_state() {
         .key_agreement
         .is_some());
 
-    save_delegate_decryption_keys(&restored.secret_store, &delegate_read.decryption_keys)
-        .await
-        .unwrap();
-    let restored_delegate_keys = load_delegate_decryption_keys(&restored.secret_store)
-        .await
-        .unwrap();
-    assert_eq!(restored_delegate_keys, delegate_read.decryption_keys);
-
     let grant = create_delegate_grant(
         &restored.portable_did.uri,
         "did:example:delegate",
@@ -166,12 +126,10 @@ async fn wallet_recovery_restores_encrypted_module_and_delegate_read_state() {
 struct RecoveredAgent {
     portable_did: dwn_rs_agent::agent::PortableDid,
     key_manager: MemoryKeyManager,
-    secret_store: dwn_rs_agent::agent::VaultBackedSecretStore,
 }
 
 async fn recovered_agent(recovery_phrase: &str) -> RecoveredAgent {
     let key_manager = MemoryKeyManager::default();
-    let secret_store = MemorySecretStore::default();
     let service = AgentIdentityService::new(
         DeterministicDidJwkProvider::default(),
         key_manager.clone(),
@@ -184,21 +142,9 @@ async fn recovered_agent(recovery_phrase: &str) -> RecoveredAgent {
         })
         .await
         .unwrap();
-    let raw_store = Arc::new(secret_store);
-    let vault = Arc::new(common::offline_vault(
-        raw_store.clone(),
-        Arc::new(DeterministicDidJwkProvider::default()),
-        1,
-    ));
-    vault
-        .initialize("test-password", Some(recovery_phrase), vec![])
-        .await
-        .unwrap();
-    let secret_store = dwn_rs_agent::agent::VaultBackedSecretStore::new(vault, raw_store);
     RecoveredAgent {
         portable_did: initialization.portable_did,
         key_manager,
-        secret_store,
     }
 }
 

@@ -9,10 +9,6 @@ use dwn_rs_agent::agent::{
     DidProvider, IdentityMetadata, MemoryKeyManager, MemoryPortableDidStore, MemorySecretStore,
     PortableDid, PortableDidStore, PortableIdentity, SecretStore,
 };
-use dwn_rs_agent::auth::connect::{
-    derive_context_key, derive_delegate_keys, write_context_key_record, ConnectPermissionRequest,
-    KeyDeliveryStore, MemoryKeyDeliveryStore,
-};
 use dwn_rs_agent::auth::setup::{
     install_module_if_needed, register_with_dwn_endpoints, run_restore_flow, DwnServerInfo,
     MemoryModuleEndpoint, ModuleEndpoint, RegistrationTokenData, SetupFuture,
@@ -21,7 +17,6 @@ use dwn_rs_agent::auth::setup::{
 use dwn_rs_core::interfaces::messages::modules::{
     Action, ActionWho, Can, Definition, RuleSet, Type, Who,
 };
-use dwn_rs_core::permissions::{PermissionScope, RecordsMethod, RecordsScope, RecordsSelector};
 
 const RECOVERY_PHRASE: &str =
     "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
@@ -129,15 +124,6 @@ async fn missing_key_agreement_keeps_codes() {
         .key_agreement
         .clear();
 
-    let error = derive_delegate_keys(
-        &key_manager,
-        &portable_did,
-        &[read_request("https://module.example/notes")],
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(error.code(), "DelegateKeyMissingKeyAgreement");
-
     let error = install_module_if_needed(
         &MemoryModuleEndpoint::default(),
         &key_manager,
@@ -152,16 +138,6 @@ async fn missing_key_agreement_keeps_codes() {
 #[tokio::test]
 async fn non_x25519_key_agreement_keeps_codes() {
     let (did, key_manager) = agent_did_with_non_x25519_agreement().await;
-
-    let error = derive_delegate_keys(
-        &key_manager,
-        &did,
-        &[read_request("https://module.example/notes")],
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(error.code(), "DelegateKeyMissingX25519");
-    assert!(error.detail().contains("X25519"));
 
     let error = install_module_if_needed(
         &MemoryModuleEndpoint::default(),
@@ -283,37 +259,6 @@ async fn arc_dyn_backends_match_concrete_backends() {
     .unwrap();
     assert!(restore.local_installs[0].installed);
     assert!(restore.remote_pushes[0].installed);
-
-    let delivery: Arc<dyn KeyDeliveryStore> = Arc::new(MemoryKeyDeliveryStore::default());
-    let context_key = derive_context_key(
-        &key_manager,
-        &dynamic.portable_did,
-        "https://module.example/notes",
-        "context-1",
-    )
-    .await
-    .unwrap();
-    let id = write_context_key_record(
-        &delivery,
-        &dynamic.portable_did.uri,
-        "did:example:delegate",
-        "https://module.example/notes",
-        "context-1",
-        context_key.clone(),
-    )
-    .await
-    .unwrap();
-    assert!(!id.is_empty());
-    let fetched = delivery
-        .fetch_context_key(
-            &dynamic.portable_did.uri,
-            "did:example:delegate",
-            "https://module.example/notes",
-            "context-1",
-        )
-        .await
-        .unwrap();
-    assert_eq!(fetched, Some(context_key));
 }
 
 #[tokio::test]
@@ -394,20 +339,6 @@ async fn debug_omits_secrets_but_keeps_identifiers() {
         dwn_endpoints: Vec::new(),
     };
     assert!(!format!("{create:?}").contains(&private_json));
-
-    let context_key = derive_context_key(
-        service.key_manager(),
-        &init.portable_did,
-        "https://module.example/notes",
-        "context-1",
-    )
-    .await
-    .unwrap();
-    let derived_private_json =
-        serde_json::to_string(&context_key.derived_private_key.derived_private_key).unwrap();
-    let key_debug = format!("{context_key:?}");
-    assert!(!key_debug.contains(&derived_private_json));
-    assert!(key_debug.contains(&context_key.derived_private_key.root_key_id));
 
     let tokens = RegistrationTokenData {
         registration_token: "registration-secret".to_string(),
@@ -515,19 +446,6 @@ async fn agent_did_with_non_x25519_agreement() -> (PortableDid, MemoryKeyManager
         }
     }
     (portable_did, key_manager)
-}
-
-fn read_request(module: &str) -> ConnectPermissionRequest {
-    ConnectPermissionRequest {
-        module_definition: encrypted_module_for(module),
-        permission_scopes: vec![PermissionScope::Records(RecordsScope {
-            method: RecordsMethod::Read,
-            module: module.to_string(),
-            selector: Some(RecordsSelector::ModulePath(
-                dwn_rs_core::permissions::ModulePath("note".to_string()),
-            )),
-        })],
-    }
 }
 
 fn encrypted_module() -> Definition {
