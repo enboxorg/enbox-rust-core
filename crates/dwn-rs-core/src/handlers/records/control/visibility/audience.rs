@@ -98,8 +98,9 @@ pub(in crate::handlers::records::control) fn pins_audience_key(
     pins_audience_scope(filter, id) && pinned_tag(filter, "keyId") == Some(id.key_id.as_str())
 }
 
-/// Broad audience visibility: a read grant covering the role, or the authority
-/// to create that role in the first place.
+/// Broad audience visibility: a read grant held by the author covering the
+/// role, or the author's authority to create that role in the first place.
+/// A delegated grant must cover the role path but never authorizes on its own.
 ///
 /// Someone who could mint the role's keys can hardly be kept from reading them,
 /// which is why create authority is sufficient here.
@@ -107,22 +108,39 @@ pub(super) async fn can_enumerate_audience<MessageStore>(
     tenant: &str,
     read_message: &Message<Descriptor>,
     signature: &AuthorizationContext,
-    requester: &str,
+    grants: &super::ControlReadGrants,
     id: &AudienceId,
-    grant: Option<&PermissionGrant>,
     message_store: &MessageStore,
 ) -> Result<bool, ControlValidationError>
 where
     MessageStore: crate::stores::MessageStore + Sync,
 {
-    if grant.is_some_and(|grant| grant_covers_role(&grant.scope, id, RecordsMethod::Read)) {
+    // A delegated grant only proves who signed for the author: it must cover
+    // the role path, while authority to enumerate is evaluated for the author.
+    if grants
+        .delegated_grant
+        .as_ref()
+        .is_some_and(|grant| !grant_covers_role(&grant.scope, id, RecordsMethod::Read))
+    {
+        return Ok(false);
+    }
+
+    if grants.author == tenant {
+        return Ok(true);
+    }
+
+    if grants
+        .tenant_grant
+        .as_ref()
+        .is_some_and(|grant| grant_covers_role(&grant.scope, id, RecordsMethod::Read))
+    {
         return Ok(true);
     }
 
     let timestamp = request_timestamp(read_message)?;
     let role = resolve_role_audience_definition(tenant, id, &timestamp, message_store).await?;
     let actor = ControlActor {
-        did: requester.to_string(),
+        did: grants.author.clone(),
         grant: None,
     };
     actor_can_create_role(tenant, &actor, id, &role, signature, message_store).await
