@@ -4,14 +4,17 @@
 //! lifetime, identity selection, and persisted session bindings. Private keys
 //! and portable identities returned here are always key-free.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use zeroize::Zeroizing;
 
-use crate::agent::{normalize_dwn_endpoints, AgentIdentityError, IdentityMetadata, IdentityVault};
+use crate::agent::{
+    normalize_dwn_endpoints, system_clock, AgentClock, AgentIdentityError, IdentityMetadata,
+    IdentityVault,
+};
 use crate::session::{
     AgentSession, AgentSessionIdentity, AgentSessionOwner, AgentSessionParams, SessionEndReason,
     SessionError, SessionRuntime,
@@ -34,14 +37,29 @@ use super::recovery::{
     RestoreFromPhraseOptions, RestoreFromPhraseOutcome, RestoreSessionOptions,
     RestoreSessionOutcome, RestoreStatus,
 };
-use super::session_state::{
-    has_session_binding, parse_revocation_retry_entries, persist_session_binding,
-    read_persisted_session, read_revocation_retry_entries, stage_revocation_retry_entry,
-    PendingSyncAction, PersistedSession, RetryEntry, SessionStateError,
+use super::registration::{
+    load_validated_registration_tokens, normalize_registration_dids,
+    normalize_registration_endpoints, persist_registration_tokens,
+    resolve_provider_registration_token, validate_registration_tokens_map,
+    DwnTenantRegistrationFailure, DwnTenantRegistrationOptions, DwnTenantRegistrationPair,
+    DwnTenantRegistrationResult, TenantRegistrationOptions,
 };
+use super::remote_grants::{
+    collect_added_modules, derive_sync_scope_from_grants, extract_session_revocations,
+    EnsureIdentityOptionsRequest, RemoteGrantFetchRequest, RemoteGrantImportRequest,
+    RemoteGrantSource, SyncRemoteGrantsOptions, SyncRemoteGrantsResult, SyncScopeController,
+};
+use super::session_state::{
+    has_session_binding, merge_persisted_session_revocations, parse_revocation_retry_entries,
+    persist_session_binding, read_persisted_session, read_revocation_retry_entries,
+    stage_revocation_retry_entry, PendingSyncAction, PersistedSession, RetryEntry,
+    SessionStateError,
+};
+use super::setup::{RegistrationTokenData, TenantRegistrationClient};
 use super::storage::{
     StorageAdapter, StorageError, STORAGE_KEY_REVOCATION_RETRY_CONTEXT, STORAGE_KEY_SESSION,
 };
+use tokio::sync::watch;
 
 /// Auth lifecycle state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,6 +94,12 @@ pub enum AuthEvent {
         paired: bool,
     },
     LocalDwnUnavailable,
+    GrantsUpdated {
+        connected_did: String,
+        delegate_did: String,
+        imported_count: usize,
+        added_modules: Vec<String>,
+    },
 }
 
 /// Auth manager failure with a stable machine-readable code.
@@ -104,6 +128,20 @@ pub enum AuthManagerError {
     InvalidOptions { detail: String },
     #[error("AuthManagerSessionIdentityMismatch: {detail}")]
     SessionIdentityMismatch { detail: String },
+    #[error("RegistrationOwnerError: DWN tenant registration requires a locally managed owner DID: '{did}'.")]
+    RegistrationOwner { did: String },
+    #[error("RegistrationTokenStorageError: {detail}")]
+    RegistrationPersistence { detail: String },
+    #[error("DwnTenantRegistrationError: {result}")]
+    TenantRegistration {
+        result: Box<DwnTenantRegistrationResult>,
+    },
+    #[error("AuthManagerRegistrationUnavailable: {detail}")]
+    RegistrationUnavailable { detail: String },
+    #[error(transparent)]
+    RemoteGrants(AgentIdentityError),
+    #[error("AuthManagerRemoteGrantsUnavailable: {detail}")]
+    RemoteGrantsUnavailable { detail: String },
     #[error(transparent)]
     Session(#[from] SessionError),
     #[error(transparent)]
@@ -134,6 +172,12 @@ impl AuthManagerError {
             Self::LifecycleChanged { .. } => "AuthManagerLifecycleChanged",
             Self::InvalidOptions { .. } => "AuthManagerInvalidOptions",
             Self::SessionIdentityMismatch { .. } => "AuthManagerSessionIdentityMismatch",
+            Self::RegistrationOwner { .. } => "RegistrationOwnerError",
+            Self::RegistrationPersistence { .. } => "RegistrationTokenStorageError",
+            Self::TenantRegistration { .. } => "DwnTenantRegistrationError",
+            Self::RegistrationUnavailable { .. } => "AuthManagerRegistrationUnavailable",
+            Self::RemoteGrants(error) => error.code(),
+            Self::RemoteGrantsUnavailable { .. } => "AuthManagerRemoteGrantsUnavailable",
             Self::Session(error) => error.code(),
             Self::Vault(error) => error.code(),
             Self::Storage(error) => error.code(),
@@ -229,6 +273,10 @@ pub struct AuthManagerOptions {
     pub default_password: Option<String>,
     pub delegate_key_cleaner: Option<Arc<dyn DelegateKeyCleaner>>,
     pub remote_identity_pull: Option<Arc<dyn RemoteIdentityPull>>,
+    pub registration_client: Option<Arc<dyn TenantRegistrationClient>>,
+    pub remote_grant_source: Option<Arc<dyn RemoteGrantSource>>,
+    pub sync_scope_controller: Option<Arc<dyn SyncScopeController>>,
+    pub clock: Option<AgentClock>,
     pub local_dwn_transport: Option<Arc<dyn LocalDwnTransport>>,
     pub local_dwn_endpoint_sink: Option<Arc<dyn LocalDwnEndpointSink>>,
     pub local_dwn_probe_timeout_ms: Option<u64>,
@@ -249,6 +297,10 @@ impl AuthManagerOptions {
             default_password: None,
             delegate_key_cleaner: None,
             remote_identity_pull: None,
+            registration_client: None,
+            remote_grant_source: None,
+            sync_scope_controller: None,
+            clock: None,
             local_dwn_transport: None,
             local_dwn_endpoint_sink: None,
             local_dwn_probe_timeout_ms: None,
@@ -275,6 +327,19 @@ impl fmt::Debug for AuthManagerOptions {
                 &self.remote_identity_pull.is_some(),
             )
             .field(
+                "has_registration_client",
+                &self.registration_client.is_some(),
+            )
+            .field(
+                "has_remote_grant_source",
+                &self.remote_grant_source.is_some(),
+            )
+            .field(
+                "has_sync_scope_controller",
+                &self.sync_scope_controller.is_some(),
+            )
+            .field("has_custom_clock", &self.clock.is_some())
+            .field(
                 "has_local_dwn_transport",
                 &self.local_dwn_transport.is_some(),
             )
@@ -299,6 +364,41 @@ struct ManagerState {
     shut_down: bool,
 }
 
+type RemoteGrantSyncOutcome = Result<SyncRemoteGrantsResult, AuthManagerError>;
+
+struct RemoteGrantFlight {
+    outcome: watch::Sender<Option<RemoteGrantSyncOutcome>>,
+}
+
+impl RemoteGrantFlight {
+    fn new() -> Self {
+        let (outcome, _receiver) = watch::channel(None);
+        Self { outcome }
+    }
+
+    fn publish(&self, result: RemoteGrantSyncOutcome) {
+        let _ = self.outcome.send(Some(result));
+    }
+
+    async fn wait(&self) -> RemoteGrantSyncOutcome {
+        let mut receiver = self.outcome.subscribe();
+        loop {
+            if let Some(result) = receiver.borrow().clone() {
+                return result;
+            }
+            if receiver.changed().await.is_err() {
+                return Ok(SyncRemoteGrantsResult::default());
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct RemoteGrantSyncState {
+    in_flight: Option<(u64, Arc<RemoteGrantFlight>)>,
+    last: Option<(u64, i64)>,
+}
+
 /// Headless auth manager.
 pub struct AuthManager {
     vault: Arc<IdentityVault>,
@@ -310,9 +410,15 @@ pub struct AuthManager {
     session_runtime: SessionRuntime,
     delegate_key_cleaner: Arc<dyn DelegateKeyCleaner>,
     remote_identity_pull: Option<Arc<dyn RemoteIdentityPull>>,
+    registration_client: Option<Arc<dyn TenantRegistrationClient>>,
+    remote_grant_source: Option<Arc<dyn RemoteGrantSource>>,
+    sync_scope_controller: Option<Arc<dyn SyncScopeController>>,
+    clock: AgentClock,
     local_dwn_transport: Option<Arc<dyn LocalDwnTransport>>,
     local_dwn_endpoint_sink: Option<Arc<dyn LocalDwnEndpointSink>>,
     local_dwn_probe_timeout_ms: Option<u64>,
+    registration_tokens: Mutex<BTreeMap<String, RegistrationTokenData>>,
+    remote_grant_sync: Arc<Mutex<RemoteGrantSyncState>>,
     inner: Mutex<ManagerState>,
     generation: AtomicU64,
     operations: tokio::sync::Mutex<()>,
@@ -415,9 +521,15 @@ impl AuthManager {
             session_runtime: options.session_runtime,
             delegate_key_cleaner,
             remote_identity_pull: options.remote_identity_pull,
+            registration_client: options.registration_client,
+            remote_grant_source: options.remote_grant_source,
+            sync_scope_controller: options.sync_scope_controller,
+            clock: options.clock.unwrap_or_else(system_clock),
             local_dwn_transport: options.local_dwn_transport,
             local_dwn_endpoint_sink: options.local_dwn_endpoint_sink,
             local_dwn_probe_timeout_ms: options.local_dwn_probe_timeout_ms,
+            registration_tokens: Mutex::new(BTreeMap::new()),
+            remote_grant_sync: Arc::new(Mutex::new(RemoteGrantSyncState::default())),
             inner: Mutex::new(ManagerState {
                 auth_state,
                 session: None,
@@ -1109,6 +1221,437 @@ impl AuthManager {
         Ok(exported)
     }
 
+    /// Registers exactly the requested managed owner DIDs at the requested
+    /// DWN endpoints.
+    pub async fn register_dwn_tenants(
+        &self,
+        request: DwnTenantRegistrationOptions,
+        registration: TenantRegistrationOptions,
+    ) -> Result<DwnTenantRegistrationResult, AuthManagerError> {
+        self.guard_shutdown()?;
+        let dids = normalize_registration_dids(&request.dids)
+            .map_err(|detail| AuthManagerError::InvalidOptions { detail })?;
+        let endpoints = normalize_registration_endpoints(&request.dwn_endpoints)
+            .map_err(|detail| AuthManagerError::InvalidOptions { detail })?;
+        let _operations = self.operations.lock().await;
+        self.guard_shutdown()?;
+        self.ensure_vault_unlocked().await?;
+        let tenant = self.vault.get_did().await?.uri;
+        for did in &dids {
+            if did == &tenant {
+                continue;
+            }
+            let identity = self.identity_discovery.get(&tenant, did).await?;
+            let is_owner = identity
+                .is_some_and(|identity| identity.uri == *did && identity.connected_did.is_none());
+            if !is_owner {
+                return Err(AuthManagerError::RegistrationOwner { did: did.clone() });
+            }
+        }
+        let client = self.registration_client.clone().ok_or_else(|| {
+            AuthManagerError::RegistrationUnavailable {
+                detail: "tenant registration client is not configured".to_string(),
+            }
+        })?;
+        let credential_store = self.session_runtime.credentials.clone();
+        let mut tokens: BTreeMap<String, RegistrationTokenData> = if registration.persist_tokens {
+            if let Some(store) = credential_store.as_deref() {
+                load_validated_registration_tokens(store)
+                    .await
+                    .map_err(|error| AuthManagerError::RegistrationPersistence {
+                        detail: error.to_string(),
+                    })?
+            } else {
+                lock_unpoisoned(&self.registration_tokens).clone()
+            }
+        } else {
+            let mut tokens = lock_unpoisoned(&self.registration_tokens).clone();
+            let seeds = validate_registration_tokens_map(&registration.registration_tokens)
+                .map_err(|error| AuthManagerError::RegistrationPersistence {
+                    detail: error.to_string(),
+                })?;
+            for (endpoint, token) in seeds {
+                tokens.entry(endpoint).or_insert(token);
+            }
+            tokens
+        };
+
+        let now_ms = (self.clock)().timestamp_millis();
+        let mut result = DwnTenantRegistrationResult::default();
+        for endpoint in &endpoints {
+            let server_info = match client.server_info(endpoint).await {
+                Ok(server_info) => server_info,
+                Err(error) => {
+                    for did in &dids {
+                        result.failed.push(DwnTenantRegistrationFailure {
+                            did: did.clone(),
+                            endpoint: endpoint.clone(),
+                            code: error.code().to_string(),
+                            detail: error.detail().to_string(),
+                        });
+                    }
+                    continue;
+                }
+            };
+            if server_info.registration_requirements.is_empty() {
+                for did in &dids {
+                    result.registered.push(DwnTenantRegistrationPair {
+                        did: did.clone(),
+                        endpoint: endpoint.clone(),
+                    });
+                }
+                continue;
+            }
+            let has_provider_auth = server_info
+                .registration_requirements
+                .iter()
+                .any(|requirement| requirement == "provider-auth-v0")
+                && server_info.provider_auth.is_some();
+            let has_proof_of_work = server_info
+                .registration_requirements
+                .iter()
+                .any(|requirement| requirement == "proof-of-work-sha256-v0");
+            if !has_provider_auth && !has_proof_of_work {
+                let error = AgentIdentityError::new(
+                    "UnsupportedRegistrationMethod",
+                    format!("DWN '{endpoint}' advertises no supported tenant registration method."),
+                );
+                for did in &dids {
+                    result.failed.push(DwnTenantRegistrationFailure {
+                        did: did.clone(),
+                        endpoint: endpoint.clone(),
+                        code: error.code().to_string(),
+                        detail: error.detail().to_string(),
+                    });
+                }
+                continue;
+            }
+            let existing_token = tokens.get(endpoint).cloned();
+            let token = match resolve_provider_registration_token(
+                client.as_ref(),
+                endpoint,
+                &server_info,
+                existing_token.as_ref(),
+                &registration,
+                now_ms,
+            )
+            .await
+            {
+                Ok(token) => token,
+                Err(error) => {
+                    for did in &dids {
+                        result.failed.push(DwnTenantRegistrationFailure {
+                            did: did.clone(),
+                            endpoint: endpoint.clone(),
+                            code: error.code().to_string(),
+                            detail: error.detail().to_string(),
+                        });
+                    }
+                    continue;
+                }
+            };
+            if let Some(token) = &token {
+                tokens.insert(endpoint.clone(), token.clone());
+            }
+            for did in &dids {
+                let outcome = if let Some(token) = &token {
+                    client
+                        .register_tenant_with_token(endpoint, did, &token.registration_token)
+                        .await
+                } else {
+                    client.register_tenant(endpoint, did).await
+                };
+                match outcome {
+                    Ok(()) => result.registered.push(DwnTenantRegistrationPair {
+                        did: did.clone(),
+                        endpoint: endpoint.clone(),
+                    }),
+                    Err(error) => result.failed.push(DwnTenantRegistrationFailure {
+                        did: did.clone(),
+                        endpoint: endpoint.clone(),
+                        code: error.code().to_string(),
+                        detail: error.detail().to_string(),
+                    }),
+                }
+            }
+        }
+
+        *lock_unpoisoned(&self.registration_tokens) = tokens.clone();
+        if registration.persist_tokens {
+            if let Some(store) = credential_store.as_deref() {
+                persist_registration_tokens(store, &tokens)
+                    .await
+                    .map_err(|error| AuthManagerError::RegistrationPersistence {
+                        detail: error.to_string(),
+                    })?;
+            }
+        }
+        if let Some(callback) = &registration.on_registration_tokens {
+            callback(tokens)
+                .await
+                .map_err(|error| AuthManagerError::RegistrationPersistence {
+                    detail: error.to_string(),
+                })?;
+        }
+        if !result.failed.is_empty() {
+            return Err(AuthManagerError::TenantRegistration {
+                result: Box::new(result),
+            });
+        }
+        Ok(result)
+    }
+
+    /// Synchronizes out-of-band remote grants for the active delegated session.
+    pub async fn sync_remote_grants(
+        &self,
+        options: SyncRemoteGrantsOptions,
+    ) -> Result<SyncRemoteGrantsResult, AuthManagerError> {
+        self.guard_shutdown()?;
+        let Some(session) = self.current_session() else {
+            return Ok(SyncRemoteGrantsResult::default());
+        };
+        let (Some(connected), Some(delegate)) = (
+            Some(session.did().to_string()),
+            session.delegate_did().map(str::to_string),
+        ) else {
+            return Ok(SyncRemoteGrantsResult::default());
+        };
+        if session.lifecycle().is_ended() {
+            return Ok(SyncRemoteGrantsResult::default());
+        }
+        let generation = session.generation();
+        let flight = 'sync: loop {
+            let existing = {
+                let state = lock_unpoisoned(&self.remote_grant_sync);
+                state
+                    .in_flight
+                    .as_ref()
+                    .filter(|(generation, _)| *generation == session.generation())
+                    .map(|(_, flight)| flight.clone())
+            };
+            if let Some(existing) = existing {
+                if !options.force {
+                    return existing.wait().await;
+                }
+                let _ = existing.wait().await;
+                if !self.is_session_current(&session) {
+                    return Ok(SyncRemoteGrantsResult::default());
+                }
+                let next = {
+                    let state = lock_unpoisoned(&self.remote_grant_sync);
+                    state
+                        .in_flight
+                        .as_ref()
+                        .filter(|(generation, _)| *generation == session.generation())
+                        .map(|(_, flight)| flight.clone())
+                };
+                if let Some(next) = next {
+                    return next.wait().await;
+                }
+                continue 'sync;
+            }
+            if !options.force && options.cooldown_ms > 0 {
+                let now_ms = (self.clock)().timestamp_millis();
+                let cooldown_ms = i64::try_from(options.cooldown_ms).unwrap_or(i64::MAX);
+                let throttled = {
+                    let state = lock_unpoisoned(&self.remote_grant_sync);
+                    state.last.is_some_and(|(last_generation, at)| {
+                        last_generation == generation && now_ms.saturating_sub(at) < cooldown_ms
+                    })
+                };
+                if throttled {
+                    return Ok(SyncRemoteGrantsResult::default());
+                }
+            }
+            let (existing, new_flight) = {
+                let mut state = lock_unpoisoned(&self.remote_grant_sync);
+                if let Some(existing) = state
+                    .in_flight
+                    .as_ref()
+                    .filter(|(in_flight_generation, _)| *in_flight_generation == generation)
+                    .map(|(_, flight)| flight.clone())
+                {
+                    (Some(existing), None)
+                } else {
+                    let flight = Arc::new(RemoteGrantFlight::new());
+                    state.in_flight = Some((generation, flight.clone()));
+                    (None, Some(flight))
+                }
+            };
+            if let Some(existing) = existing {
+                if !options.force {
+                    return existing.wait().await;
+                }
+                continue 'sync;
+            }
+            break 'sync new_flight.unwrap();
+        };
+
+        let result = self
+            .run_remote_grant_sync(&session, &connected, &delegate)
+            .await;
+        flight.publish(result.clone());
+        {
+            let mut state = lock_unpoisoned(&self.remote_grant_sync);
+            if state
+                .in_flight
+                .as_ref()
+                .is_some_and(|(in_flight_generation, in_flight)| {
+                    *in_flight_generation == generation && Arc::ptr_eq(in_flight, &flight)
+                })
+            {
+                state.in_flight = None;
+            }
+        }
+        let mut event = None;
+        if let Ok(result) = &result {
+            if self.is_session_current(&session) {
+                let now_ms = (self.clock)().timestamp_millis();
+                lock_unpoisoned(&self.remote_grant_sync).last = Some((generation, now_ms));
+                if result.imported_count > 0 {
+                    event = Some(AuthEvent::GrantsUpdated {
+                        connected_did: connected,
+                        delegate_did: delegate,
+                        imported_count: result.imported_count,
+                        added_modules: result.added_modules.clone(),
+                    });
+                }
+            }
+        }
+        if let Some(event) = event {
+            self.emit(event);
+        }
+        result
+    }
+
+    fn is_session_current(&self, session: &AgentSession) -> bool {
+        let inner = lock_unpoisoned(&self.inner);
+        if inner.shutting_down || inner.shut_down || session.lifecycle().is_ended() {
+            return false;
+        }
+        inner.session.as_ref().is_some_and(|current| {
+            current.generation() == session.generation()
+                && current.did() == session.did()
+                && current.delegate_did() == session.delegate_did()
+        })
+    }
+
+    async fn run_remote_grant_sync(
+        &self,
+        session: &AgentSession,
+        connected: &str,
+        delegate: &str,
+    ) -> Result<SyncRemoteGrantsResult, AuthManagerError> {
+        let source = self.remote_grant_source.clone().ok_or_else(|| {
+            AuthManagerError::RemoteGrantsUnavailable {
+                detail: "remote grant source is not configured".to_string(),
+            }
+        })?;
+        let fetch_request = RemoteGrantFetchRequest {
+            connected_did: connected.to_string(),
+            delegate_did: delegate.to_string(),
+        };
+        let remote_entries = source
+            .fetch_remote_grants(fetch_request.clone())
+            .await
+            .map_err(AuthManagerError::RemoteGrants)?;
+        if remote_entries.is_empty() {
+            return Ok(SyncRemoteGrantsResult::default());
+        }
+        let local_entries = source
+            .fetch_local_grants(fetch_request.clone())
+            .await
+            .map_err(AuthManagerError::RemoteGrants)?;
+        let local_grant_ids: BTreeSet<String> = local_entries
+            .iter()
+            .map(|entry| entry.grant.id.clone())
+            .collect();
+        let now_ms = (self.clock)().timestamp_millis();
+        let mut seen_remote_ids = BTreeSet::new();
+        let mut candidates = Vec::new();
+        for entry in remote_entries {
+            if local_grant_ids.contains(&entry.grant.id)
+                || !seen_remote_ids.insert(entry.grant.id.clone())
+            {
+                continue;
+            }
+            if entry.grant.grantor != connected || entry.grant.grantee != delegate {
+                continue;
+            }
+            if entry.grant.date_expires.timestamp_millis() <= now_ms {
+                continue;
+            }
+            if !entry
+                .message
+                .encoded_data()
+                .is_some_and(|data| !data.is_empty())
+            {
+                continue;
+            }
+            candidates.push(entry);
+        }
+        if candidates.is_empty() {
+            return Ok(SyncRemoteGrantsResult::default());
+        }
+
+        let _operations = self.operations.lock().await;
+        if !self.is_session_current(session) {
+            return Ok(SyncRemoteGrantsResult::default());
+        }
+        let imported = source
+            .import_grants(RemoteGrantImportRequest {
+                connected_did: connected.to_string(),
+                delegate_did: delegate.to_string(),
+                grants: candidates,
+            })
+            .await
+            .map_err(AuthManagerError::RemoteGrants)?;
+        if imported.is_empty() {
+            return Ok(SyncRemoteGrantsResult::default());
+        }
+        if let Some(permissions) = &self.session_runtime.permissions {
+            permissions.clear();
+        }
+        let mut known_grant_ids = local_grant_ids;
+        for entry in &imported {
+            known_grant_ids.insert(entry.grant.id.clone());
+        }
+        let revocations = extract_session_revocations(&imported, &known_grant_ids);
+        let added_revocations = merge_persisted_session_revocations(
+            self.storage.as_ref(),
+            connected,
+            delegate,
+            &revocations,
+        )
+        .await?;
+        let active_entries = source
+            .fetch_local_grants(fetch_request)
+            .await
+            .map_err(AuthManagerError::RemoteGrants)?;
+        let now_ms = (self.clock)().timestamp_millis();
+        let scope =
+            derive_sync_scope_from_grants(active_entries.iter().map(|entry| &entry.grant), now_ms);
+        let mut sync_scope_updated = false;
+        if !scope.is_empty() {
+            if let Some(controller) = &self.sync_scope_controller {
+                sync_scope_updated = controller
+                    .ensure_identity_options(EnsureIdentityOptionsRequest {
+                        connected_did: connected.to_string(),
+                        delegate_did: delegate.to_string(),
+                        modules: scope,
+                    })
+                    .await
+                    .map_err(AuthManagerError::RemoteGrants)?;
+            }
+        }
+        Ok(SyncRemoteGrantsResult {
+            imported_count: imported.len(),
+            added_modules: collect_added_modules(&imported),
+            added_revocations,
+            sync_scope_updated,
+        })
+    }
+
     fn guard_shutdown(&self) -> Result<(), AuthManagerError> {
         let inner = lock_unpoisoned(&self.inner);
         if inner.shutting_down || inner.shut_down {
@@ -1501,22 +2044,35 @@ mod tests {
     use super::*;
     use crate::agent::test_support::offline_vault;
     use crate::agent::{
-        DeterministicDidJwkProvider, DidMetadata, MemorySecretStore, PortableDid, PortableIdentity,
+        AgentClock, AgentIdentityFuture, CredentialStore, DeterministicDidJwkProvider, DidMetadata,
+        MemorySecretStore, PortableDid, PortableIdentity,
+    };
+    use crate::auth::setup::{
+        DwnServerInfo, ProviderAuthConfig, RegistrationTokenData, SetupFuture,
+        TenantRegistrationClient, REGISTRATION_TOKENS_KEY,
     };
     use crate::auth::{
-        persist_local_dwn_ejection_record, persist_local_dwn_pairing_record,
+        load_validated_registration_tokens, persist_local_dwn_ejection_record,
+        persist_local_dwn_pairing_record, persist_registration_tokens,
         read_local_dwn_pairing_record, LocalDwnEjectionRecord, LocalDwnEndpointSink,
         LocalDwnEndpointSinkFuture, LocalDwnGetRequest, LocalDwnHttpResponse,
         LocalDwnPairingRecord, LocalDwnTransport, LocalDwnTransportError, LocalDwnTransportFuture,
-        MemoryStorage, StorageAdapter, StorageFuture,
+        MemoryStorage, ProviderAuthCallback, ProviderAuthResult, RegistrationTokensCallback,
+        RemoteGrantsFuture, StorageAdapter, StorageFuture, SyncScopeFuture, SyncScopeModules,
     };
+    use crate::permissions::{DataEncodedRecord, PermissionGrantEntry};
     use crate::stores::{
         AgentDataStore, InMemoryDidStore, InMemoryIdentityStore, InMemoryKeyStore, SetOptions,
         KEY_URI_PREFIX_JWK,
     };
     use base64::prelude::{Engine, BASE64_URL_SAFE_NO_PAD as base64url};
+    use chrono::{DateTime, Utc};
+    use dwn_rs_core::permissions::{
+        ContextId, MessagesScope, PermissionGrant, PermissionScope, RecordsMethod, RecordsScope,
+        RecordsSelector, PERMISSIONS_MODULE_URI,
+    };
     use serde_json::json;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicI64, AtomicUsize};
     use std::sync::Arc;
     use tokio::sync::Notify;
 
@@ -3061,6 +3617,1183 @@ mod tests {
         assert_eq!(fixture.manager.state(), AuthState::Uninitialized);
         assert!(fixture.vault.is_locked().await);
         assert!(fixture.manager.session().is_none());
+    }
+
+    fn options_for(fixture: &Fixture) -> AuthManagerOptions {
+        AuthManagerOptions::new(
+            fixture.vault.clone(),
+            fixture.storage.clone(),
+            IdentityDiscovery::new(
+                fixture.identities.clone(),
+                fixture.dids.clone(),
+                fixture.keys.clone(),
+            ),
+        )
+    }
+
+    fn at_millis(millis: i64) -> DateTime<Utc> {
+        DateTime::<Utc>::from_timestamp(
+            millis.div_euclid(1_000),
+            (millis.rem_euclid(1_000) as u32) * 1_000_000,
+        )
+        .unwrap()
+    }
+
+    fn fixed_clock(millis: i64) -> (AgentClock, Arc<AtomicI64>) {
+        let now = Arc::new(AtomicI64::new(millis));
+        let read = now.clone();
+        let clock: AgentClock = Arc::new(move || at_millis(read.load(Ordering::SeqCst)));
+        (clock, now)
+    }
+
+    #[derive(Clone, Default)]
+    struct MemoryCredentialStore {
+        values: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    }
+
+    impl CredentialStore for MemoryCredentialStore {
+        fn put<'a>(
+            &'a self,
+            key: &'a str,
+            value: Vec<u8>,
+            _expires_at: Option<String>,
+        ) -> AgentIdentityFuture<'a, ()> {
+            Box::pin(async move {
+                self.values.lock().unwrap().insert(key.to_string(), value);
+                Ok(())
+            })
+        }
+
+        fn get<'a>(&'a self, key: &'a str) -> AgentIdentityFuture<'a, Option<Vec<u8>>> {
+            Box::pin(async move { Ok(self.values.lock().unwrap().get(key).cloned()) })
+        }
+
+        fn delete<'a>(&'a self, key: &'a str) -> AgentIdentityFuture<'a, bool> {
+            Box::pin(async move { Ok(self.values.lock().unwrap().remove(key).is_some()) })
+        }
+    }
+
+    #[derive(Default)]
+    struct RegistrationClientState {
+        server_info: BTreeMap<String, DwnServerInfo>,
+        failed_server_info: BTreeSet<String>,
+        anonymous: Vec<(String, String)>,
+        token_registrations: Vec<(String, String, String)>,
+        failed_pairs: BTreeSet<(String, String)>,
+        refresh_calls: Vec<(String, String)>,
+        refresh_result: Option<RegistrationTokenData>,
+        exchange_calls: Vec<(String, String, String)>,
+        exchange_result: Option<RegistrationTokenData>,
+        server_info_calls: usize,
+    }
+
+    #[derive(Clone, Default)]
+    struct RegistrationClientMock {
+        state: Arc<Mutex<RegistrationClientState>>,
+    }
+
+    impl RegistrationClientMock {
+        fn set_server_info(&self, endpoint: &str, info: DwnServerInfo) {
+            self.state
+                .lock()
+                .unwrap()
+                .server_info
+                .insert(endpoint.to_string(), info);
+        }
+
+        fn fail_pair(&self, endpoint: &str, did: &str) {
+            self.state
+                .lock()
+                .unwrap()
+                .failed_pairs
+                .insert((endpoint.to_string(), did.to_string()));
+        }
+
+        fn set_exchange_result(&self, token: RegistrationTokenData) {
+            self.state.lock().unwrap().exchange_result = Some(token);
+        }
+
+        fn set_refresh_result(&self, token: RegistrationTokenData) {
+            self.state.lock().unwrap().refresh_result = Some(token);
+        }
+
+        fn server_info_calls(&self) -> usize {
+            self.state.lock().unwrap().server_info_calls
+        }
+
+        fn exchange_calls(&self) -> Vec<(String, String, String)> {
+            self.state.lock().unwrap().exchange_calls.clone()
+        }
+
+        fn refresh_calls(&self) -> Vec<(String, String)> {
+            self.state.lock().unwrap().refresh_calls.clone()
+        }
+
+        fn anonymous(&self) -> Vec<(String, String)> {
+            self.state.lock().unwrap().anonymous.clone()
+        }
+
+        fn token_registrations(&self) -> Vec<(String, String, String)> {
+            self.state.lock().unwrap().token_registrations.clone()
+        }
+    }
+
+    impl TenantRegistrationClient for RegistrationClientMock {
+        fn server_info<'a>(&'a self, endpoint: &'a str) -> SetupFuture<'a, DwnServerInfo> {
+            Box::pin(async move {
+                let mut state = self.state.lock().unwrap();
+                state.server_info_calls += 1;
+                if state.failed_server_info.contains(endpoint) {
+                    return Err(AgentIdentityError::new(
+                        "ServerInfoFailed",
+                        format!("server info failed for {endpoint}"),
+                    ));
+                }
+                Ok(state.server_info.get(endpoint).cloned().unwrap_or_default())
+            })
+        }
+
+        fn register_tenant<'a>(&'a self, endpoint: &'a str, did: &'a str) -> SetupFuture<'a, ()> {
+            Box::pin(async move {
+                let mut state = self.state.lock().unwrap();
+                if state
+                    .failed_pairs
+                    .contains(&(endpoint.to_string(), did.to_string()))
+                {
+                    return Err(AgentIdentityError::new("RegisterFailed", "register failed"));
+                }
+                state
+                    .anonymous
+                    .push((endpoint.to_string(), did.to_string()));
+                Ok(())
+            })
+        }
+
+        fn register_tenant_with_token<'a>(
+            &'a self,
+            endpoint: &'a str,
+            did: &'a str,
+            registration_token: &'a str,
+        ) -> SetupFuture<'a, ()> {
+            Box::pin(async move {
+                let mut state = self.state.lock().unwrap();
+                if state
+                    .failed_pairs
+                    .contains(&(endpoint.to_string(), did.to_string()))
+                {
+                    return Err(AgentIdentityError::new("RegisterFailed", "register failed"));
+                }
+                state.token_registrations.push((
+                    endpoint.to_string(),
+                    did.to_string(),
+                    registration_token.to_string(),
+                ));
+                Ok(())
+            })
+        }
+
+        fn refresh_registration_token<'a>(
+            &'a self,
+            refresh_url: &'a str,
+            refresh_token: &'a str,
+        ) -> SetupFuture<'a, RegistrationTokenData> {
+            Box::pin(async move {
+                let mut state = self.state.lock().unwrap();
+                state
+                    .refresh_calls
+                    .push((refresh_url.to_string(), refresh_token.to_string()));
+                state.refresh_result.clone().ok_or_else(|| {
+                    AgentIdentityError::new("RefreshFailed", "missing refresh result")
+                })
+            })
+        }
+
+        fn exchange_auth_code<'a>(
+            &'a self,
+            token_url: &'a str,
+            code: &'a str,
+            dwn_endpoint: &'a str,
+        ) -> SetupFuture<'a, RegistrationTokenData> {
+            Box::pin(async move {
+                let mut state = self.state.lock().unwrap();
+                state.exchange_calls.push((
+                    token_url.to_string(),
+                    code.to_string(),
+                    dwn_endpoint.to_string(),
+                ));
+                state.exchange_result.clone().ok_or_else(|| {
+                    AgentIdentityError::new("ExchangeFailed", "missing exchange result")
+                })
+            })
+        }
+    }
+
+    fn provider_server_info() -> DwnServerInfo {
+        DwnServerInfo {
+            registration_requirements: vec!["provider-auth-v0".to_string()],
+            provider_auth: Some(ProviderAuthConfig {
+                authorize_url: "https://auth.example/authorize".to_string(),
+                token_url: "https://auth.example/token".to_string(),
+                refresh_url: Some("https://auth.example/refresh".to_string()),
+            }),
+        }
+    }
+
+    fn registration_token(
+        registration_token: &str,
+        expires_at: Option<i64>,
+        refresh_token: Option<&str>,
+    ) -> RegistrationTokenData {
+        RegistrationTokenData {
+            registration_token: registration_token.to_string(),
+            refresh_token: refresh_token.map(str::to_string),
+            expires_at,
+            token_url: String::new(),
+            refresh_url: None,
+        }
+    }
+
+    async fn registration_manager(
+        fixture: &Fixture,
+        client: Arc<RegistrationClientMock>,
+        credentials: Option<Arc<MemoryCredentialStore>>,
+    ) -> AuthManager {
+        let mut options = options_for(fixture);
+        options.registration_client = Some(client);
+        options.session_runtime.credentials =
+            credentials.map(|store| store as Arc<dyn CredentialStore>);
+        AuthManager::create(options).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn register_dwn_tenants_validates_options_and_rejects_non_owner_dids() {
+        let fixture = fixture_with_vault(true).await;
+        fixture
+            .add_identity(
+                "did:example:delegate",
+                "Delegate",
+                Some("did:example:owner"),
+                2,
+            )
+            .await;
+        fixture
+            .add_identity("did:example:local", "Local", None, 1)
+            .await;
+        let client = Arc::new(RegistrationClientMock::default());
+        let manager = registration_manager(&fixture, client.clone(), None).await;
+
+        let error = manager
+            .register_dwn_tenants(
+                DwnTenantRegistrationOptions::new(
+                    Vec::new(),
+                    vec!["https://dwn.example".to_string()],
+                ),
+                TenantRegistrationOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "AuthManagerInvalidOptions");
+        let error = manager
+            .register_dwn_tenants(
+                DwnTenantRegistrationOptions::new(
+                    vec![fixture.tenant.clone()],
+                    vec!["ftp://bad.example".to_string()],
+                ),
+                TenantRegistrationOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "AuthManagerInvalidOptions");
+        let error = manager
+            .register_dwn_tenants(
+                DwnTenantRegistrationOptions::new(
+                    vec!["did:example:delegate".to_string()],
+                    vec!["https://dwn.example".to_string()],
+                ),
+                TenantRegistrationOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "RegistrationOwnerError");
+        let error = manager
+            .register_dwn_tenants(
+                DwnTenantRegistrationOptions::new(
+                    vec!["did:example:missing".to_string()],
+                    vec!["https://dwn.example".to_string()],
+                ),
+                TenantRegistrationOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "RegistrationOwnerError");
+        assert_eq!(client.server_info_calls(), 0);
+
+        let manager = AuthManager::create(options_for(&fixture)).await.unwrap();
+        let error = manager
+            .register_dwn_tenants(
+                DwnTenantRegistrationOptions::new(
+                    vec![fixture.tenant.clone()],
+                    vec!["https://dwn.example".to_string()],
+                ),
+                TenantRegistrationOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "AuthManagerRegistrationUnavailable");
+    }
+
+    #[tokio::test]
+    async fn register_dwn_tenants_runs_provider_auth_and_persists_rotated_tokens() {
+        let fixture = fixture_with_vault(true).await;
+        fixture
+            .add_identity("did:example:local", "Local", None, 1)
+            .await;
+        let endpoint = "https://dwn.example".to_string();
+        let client = Arc::new(RegistrationClientMock::default());
+        client.set_server_info(&endpoint, provider_server_info());
+        client.set_exchange_result(registration_token(
+            "token-1",
+            Some(Utc::now().timestamp_millis() + 60_000),
+            Some("refresh-1"),
+        ));
+        let store = Arc::new(MemoryCredentialStore::default());
+        let manager = registration_manager(&fixture, client.clone(), Some(store.clone())).await;
+
+        let auth_params = Arc::new(Mutex::new(Vec::new()));
+        let captured_params = auth_params.clone();
+        let provider_callback: ProviderAuthCallback = Arc::new(move |params| {
+            captured_params.lock().unwrap().push(params.clone());
+            let state = params.state;
+            Box::pin(async move {
+                Ok(ProviderAuthResult {
+                    code: "auth-code".to_string(),
+                    state,
+                })
+            })
+        });
+        let received_tokens = Arc::new(Mutex::new(Vec::new()));
+        let captured_tokens = received_tokens.clone();
+        let tokens_callback: RegistrationTokensCallback = Arc::new(move |tokens| {
+            captured_tokens.lock().unwrap().push(tokens);
+            Box::pin(async { Ok(()) })
+        });
+        let options = TenantRegistrationOptions {
+            on_provider_auth_required: Some(provider_callback),
+            on_registration_tokens: Some(tokens_callback),
+            ..Default::default()
+        };
+        let dids = vec![fixture.tenant.clone(), "did:example:local".to_string()];
+        let result = manager
+            .register_dwn_tenants(
+                DwnTenantRegistrationOptions::new(dids.clone(), vec![endpoint.clone()]),
+                options,
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.registered.len(), 2);
+        assert!(result.failed.is_empty());
+        assert_eq!(client.exchange_calls().len(), 1);
+        assert_eq!(client.exchange_calls()[0].0, "https://auth.example/token");
+        assert_eq!(client.exchange_calls()[0].1, "auth-code");
+        assert_eq!(client.token_registrations().len(), 2);
+        assert!(client
+            .token_registrations()
+            .iter()
+            .all(|(_, _, token)| token == "token-1"));
+        let params = auth_params.lock().unwrap().clone();
+        assert_eq!(params.len(), 1);
+        assert_eq!(params[0].dwn_endpoint, endpoint);
+        let url = url::Url::parse(&params[0].authorize_url).unwrap();
+        let query: BTreeMap<String, String> = url.query_pairs().into_owned().collect();
+        assert_eq!(query.get("state"), Some(&params[0].state));
+        assert_eq!(query.get("redirect_uri"), Some(&endpoint));
+        let stored = load_validated_registration_tokens(store.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(stored[&endpoint].registration_token, "token-1");
+        assert_eq!(
+            stored[&endpoint].refresh_token.as_deref(),
+            Some("refresh-1")
+        );
+        assert_eq!(stored[&endpoint].token_url, "https://auth.example/token");
+        assert_eq!(
+            received_tokens.lock().unwrap()[0][&endpoint].registration_token,
+            "token-1"
+        );
+
+        let result = manager
+            .register_dwn_tenants(
+                DwnTenantRegistrationOptions::new(dids, vec![endpoint]),
+                TenantRegistrationOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.registered.len(), 2);
+        assert_eq!(client.exchange_calls().len(), 1);
+        assert_eq!(client.token_registrations().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn register_dwn_tenants_reports_partial_failure_and_persists_tokens_first() {
+        let fixture = fixture_with_vault(true).await;
+        fixture
+            .add_identity("did:example:local", "Local", None, 1)
+            .await;
+        let endpoint = "https://dwn.example".to_string();
+        let client = Arc::new(RegistrationClientMock::default());
+        client.set_server_info(&endpoint, provider_server_info());
+        client.set_exchange_result(registration_token(
+            "token-partial",
+            Some(Utc::now().timestamp_millis() + 60_000),
+            None,
+        ));
+        client.fail_pair(&endpoint, "did:example:local");
+        let store = Arc::new(MemoryCredentialStore::default());
+        let manager = registration_manager(&fixture, client.clone(), Some(store.clone())).await;
+        let received = Arc::new(AtomicUsize::new(0));
+        let counter = received.clone();
+        let tokens_callback: RegistrationTokensCallback = Arc::new(move |_tokens| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        });
+        let provider_callback: ProviderAuthCallback = Arc::new(|params| {
+            let state = params.state;
+            Box::pin(async move {
+                Ok(ProviderAuthResult {
+                    code: "code".to_string(),
+                    state,
+                })
+            })
+        });
+        let error = manager
+            .register_dwn_tenants(
+                DwnTenantRegistrationOptions::new(
+                    vec![fixture.tenant.clone(), "did:example:local".to_string()],
+                    vec![endpoint.clone()],
+                ),
+                TenantRegistrationOptions {
+                    on_provider_auth_required: Some(provider_callback),
+                    on_registration_tokens: Some(tokens_callback),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "DwnTenantRegistrationError");
+        let AuthManagerError::TenantRegistration { result } = error else {
+            panic!("expected tenant registration partial failure");
+        };
+        assert_eq!(result.registered.len(), 1);
+        assert_eq!(result.registered[0].did, fixture.tenant);
+        assert_eq!(result.failed.len(), 1);
+        assert_eq!(result.failed[0].did, "did:example:local");
+        assert_eq!(result.failed[0].code, "RegisterFailed");
+        assert_eq!(received.load(Ordering::SeqCst), 1);
+        let stored = load_validated_registration_tokens(store.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(stored[&endpoint].registration_token, "token-partial");
+    }
+
+    #[tokio::test]
+    async fn register_dwn_tenants_rejects_state_mismatch_and_unsupported_requirements() {
+        let fixture = fixture_with_vault(true).await;
+        let endpoint = "https://dwn.example".to_string();
+        let client = Arc::new(RegistrationClientMock::default());
+        client.set_server_info(&endpoint, provider_server_info());
+        let manager = registration_manager(&fixture, client.clone(), None).await;
+        let provider_callback: ProviderAuthCallback = Arc::new(|params| {
+            let _state = params.state;
+            Box::pin(async move {
+                Ok(ProviderAuthResult {
+                    code: "code".to_string(),
+                    state: "wrong-state".to_string(),
+                })
+            })
+        });
+        let error = manager
+            .register_dwn_tenants(
+                DwnTenantRegistrationOptions::new(
+                    vec![fixture.tenant.clone()],
+                    vec![endpoint.clone()],
+                ),
+                TenantRegistrationOptions {
+                    on_provider_auth_required: Some(provider_callback),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        let AuthManagerError::TenantRegistration { result } = error else {
+            panic!("expected tenant registration failure");
+        };
+        assert_eq!(result.failed.len(), 1);
+        assert_eq!(result.failed[0].code, "ProviderAuthStateMismatch");
+        assert!(client.exchange_calls().is_empty());
+
+        let unknown = "https://unknown.example".to_string();
+        let client = Arc::new(RegistrationClientMock::default());
+        client.set_server_info(
+            &unknown,
+            DwnServerInfo {
+                registration_requirements: vec!["mystery-v0".to_string()],
+                provider_auth: None,
+            },
+        );
+        let manager = registration_manager(&fixture, client, None).await;
+        let error = manager
+            .register_dwn_tenants(
+                DwnTenantRegistrationOptions::new(vec![fixture.tenant.clone()], vec![unknown]),
+                TenantRegistrationOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        let AuthManagerError::TenantRegistration { result } = error else {
+            panic!("expected tenant registration failure");
+        };
+        assert_eq!(result.failed[0].code, "UnsupportedRegistrationMethod");
+    }
+
+    #[tokio::test]
+    async fn register_dwn_tenants_refreshes_expired_tokens_and_uses_pow_when_available() {
+        let fixture = fixture_with_vault(true).await;
+        let endpoint = "https://dwn.example".to_string();
+        let store = Arc::new(MemoryCredentialStore::default());
+        persist_registration_tokens(
+            store.as_ref(),
+            &BTreeMap::from([(
+                endpoint.clone(),
+                RegistrationTokenData {
+                    registration_token: "expired-token".to_string(),
+                    refresh_token: Some("old-refresh".to_string()),
+                    expires_at: Some(1),
+                    token_url: "https://auth.example/token".to_string(),
+                    refresh_url: Some("https://auth.example/refresh".to_string()),
+                },
+            )]),
+        )
+        .await
+        .unwrap();
+        let client = Arc::new(RegistrationClientMock::default());
+        client.set_server_info(&endpoint, provider_server_info());
+        client.set_refresh_result(registration_token(
+            "fresh-token",
+            Some(Utc::now().timestamp_millis() + 60_000),
+            Some("fresh-refresh"),
+        ));
+        let manager = registration_manager(&fixture, client.clone(), Some(store.clone())).await;
+        let result = manager
+            .register_dwn_tenants(
+                DwnTenantRegistrationOptions::new(
+                    vec![fixture.tenant.clone()],
+                    vec![endpoint.clone()],
+                ),
+                TenantRegistrationOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.registered.len(), 1);
+        assert_eq!(
+            client.refresh_calls(),
+            vec![(
+                "https://auth.example/refresh".to_string(),
+                "old-refresh".to_string()
+            )]
+        );
+        assert_eq!(
+            client.token_registrations(),
+            vec![(
+                endpoint.clone(),
+                fixture.tenant.clone(),
+                "fresh-token".to_string()
+            )]
+        );
+        let stored = load_validated_registration_tokens(store.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(stored[&endpoint].registration_token, "fresh-token");
+        assert_eq!(stored[&endpoint].token_url, "https://auth.example/token");
+        assert_eq!(
+            stored[&endpoint].refresh_url.as_deref(),
+            Some("https://auth.example/refresh")
+        );
+
+        let pow_endpoint = "https://pow.example".to_string();
+        let client = Arc::new(RegistrationClientMock::default());
+        client.set_server_info(
+            &pow_endpoint,
+            DwnServerInfo {
+                registration_requirements: vec![
+                    "provider-auth-v0".to_string(),
+                    "proof-of-work-sha256-v0".to_string(),
+                ],
+                provider_auth: Some(ProviderAuthConfig {
+                    authorize_url: "https://auth.example/authorize".to_string(),
+                    token_url: "https://auth.example/token".to_string(),
+                    refresh_url: None,
+                }),
+            },
+        );
+        let manager = registration_manager(&fixture, client.clone(), None).await;
+        manager
+            .register_dwn_tenants(
+                DwnTenantRegistrationOptions::new(
+                    vec![fixture.tenant.clone()],
+                    vec![pow_endpoint.clone()],
+                ),
+                TenantRegistrationOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            client.anonymous(),
+            vec![(pow_endpoint, fixture.tenant.clone())]
+        );
+        assert!(client.token_registrations().is_empty());
+        assert!(client.exchange_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn register_dwn_tenants_caller_owned_tokens_skip_store_and_cache_rotations() {
+        let fixture = fixture_with_vault(true).await;
+        let endpoint = "https://dwn.example".to_string();
+        let store = Arc::new(MemoryCredentialStore::default());
+        let client = Arc::new(RegistrationClientMock::default());
+        client.set_server_info(&endpoint, provider_server_info());
+        let manager = registration_manager(&fixture, client.clone(), Some(store.clone())).await;
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let captured = received.clone();
+        let tokens_callback: RegistrationTokensCallback = Arc::new(move |tokens| {
+            captured.lock().unwrap().push(tokens);
+            Box::pin(async { Ok(()) })
+        });
+        let seed = RegistrationTokenData {
+            registration_token: "seed-token".to_string(),
+            refresh_token: None,
+            expires_at: Some(Utc::now().timestamp_millis() + 60_000),
+            token_url: "https://auth.example/token".to_string(),
+            refresh_url: Some("https://auth.example/refresh".to_string()),
+        };
+        manager
+            .register_dwn_tenants(
+                DwnTenantRegistrationOptions::new(
+                    vec![fixture.tenant.clone()],
+                    vec![endpoint.clone()],
+                ),
+                TenantRegistrationOptions {
+                    persist_tokens: false,
+                    registration_tokens: BTreeMap::from([(endpoint.clone(), seed)]),
+                    on_registration_tokens: Some(tokens_callback.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            client.token_registrations(),
+            vec![(
+                endpoint.clone(),
+                fixture.tenant.clone(),
+                "seed-token".to_string()
+            )]
+        );
+        assert_eq!(store.get(REGISTRATION_TOKENS_KEY).await.unwrap(), None);
+        assert_eq!(received.lock().unwrap().len(), 1);
+        assert_eq!(
+            received.lock().unwrap()[0][&endpoint].registration_token,
+            "seed-token"
+        );
+        manager
+            .register_dwn_tenants(
+                DwnTenantRegistrationOptions::new(
+                    vec![fixture.tenant.clone()],
+                    vec![endpoint.clone()],
+                ),
+                TenantRegistrationOptions {
+                    persist_tokens: false,
+                    on_registration_tokens: Some(tokens_callback),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(client.token_registrations().len(), 2);
+        assert_eq!(client.token_registrations()[1].2, "seed-token".to_string());
+        assert_eq!(store.get(REGISTRATION_TOKENS_KEY).await.unwrap(), None);
+    }
+
+    fn test_scope(module: Option<&str>) -> PermissionScope {
+        PermissionScope::Messages(MessagesScope {
+            module: module.map(str::to_string),
+            selector: None,
+        })
+    }
+
+    fn test_revocation_scope(grant_id: &str) -> PermissionScope {
+        PermissionScope::Records(RecordsScope {
+            method: RecordsMethod::Write,
+            module: PERMISSIONS_MODULE_URI.to_string(),
+            selector: Some(RecordsSelector::ContextId(ContextId(grant_id.to_string()))),
+        })
+    }
+
+    fn test_grant(
+        id: &str,
+        grantor: &str,
+        grantee: &str,
+        scope: PermissionScope,
+        expires: DateTime<Utc>,
+        encoded_data: Option<&str>,
+    ) -> PermissionGrantEntry {
+        PermissionGrantEntry {
+            grant: PermissionGrant {
+                id: id.to_string(),
+                grantor: grantor.to_string(),
+                grantee: grantee.to_string(),
+                date_granted: Utc::now(),
+                date_expires: expires,
+                delegated: Some(true),
+                scope,
+                conditions: None,
+                description: None,
+                request_id: None,
+                connect_session: None,
+            },
+            message: DataEncodedRecord {
+                record_id: id.to_string(),
+                message: match encoded_data {
+                    Some(data) => json!({"encodedData": data}),
+                    None => json!({}),
+                },
+            },
+        }
+    }
+
+    #[derive(Default)]
+    struct MockGrantSourceState {
+        remote: Vec<PermissionGrantEntry>,
+        local: Vec<PermissionGrantEntry>,
+        fetch_remote_calls: usize,
+        fetch_local_calls: usize,
+        import_calls: usize,
+        block_next: bool,
+    }
+
+    #[derive(Clone)]
+    struct MockGrantSource {
+        state: Arc<Mutex<MockGrantSourceState>>,
+        entered: Option<Arc<Notify>>,
+        release: Option<Arc<Notify>>,
+    }
+
+    impl MockGrantSource {
+        fn new(remote: Vec<PermissionGrantEntry>, local: Vec<PermissionGrantEntry>) -> Self {
+            Self {
+                state: Arc::new(Mutex::new(MockGrantSourceState {
+                    remote,
+                    local,
+                    ..Default::default()
+                })),
+                entered: None,
+                release: None,
+            }
+        }
+
+        fn gated(
+            remote: Vec<PermissionGrantEntry>,
+            local: Vec<PermissionGrantEntry>,
+        ) -> (Self, Arc<Notify>, Arc<Notify>) {
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            let source = Self {
+                state: Arc::new(Mutex::new(MockGrantSourceState {
+                    remote,
+                    local,
+                    block_next: true,
+                    ..Default::default()
+                })),
+                entered: Some(entered.clone()),
+                release: Some(release.clone()),
+            };
+            (source, entered, release)
+        }
+
+        fn set_remote(&self, remote: Vec<PermissionGrantEntry>) {
+            self.state.lock().unwrap().remote = remote;
+        }
+
+        fn fetch_remote_calls(&self) -> usize {
+            self.state.lock().unwrap().fetch_remote_calls
+        }
+
+        fn import_calls(&self) -> usize {
+            self.state.lock().unwrap().import_calls
+        }
+    }
+
+    impl RemoteGrantSource for MockGrantSource {
+        fn fetch_remote_grants<'a>(
+            &'a self,
+            _request: RemoteGrantFetchRequest,
+        ) -> RemoteGrantsFuture<'a, Vec<PermissionGrantEntry>> {
+            let state = self.state.clone();
+            let entered = self.entered.clone();
+            let release = self.release.clone();
+            Box::pin(async move {
+                let (remote, gate) = {
+                    let mut state = lock_unpoisoned(&state);
+                    state.fetch_remote_calls += 1;
+                    let remote = state.remote.clone();
+                    let gate = if state.block_next {
+                        state.block_next = false;
+                        Some((entered, release))
+                    } else {
+                        None
+                    };
+                    (remote, gate)
+                };
+                if let Some((Some(entered), Some(release))) = gate {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                Ok(remote)
+            })
+        }
+
+        fn fetch_local_grants<'a>(
+            &'a self,
+            _request: RemoteGrantFetchRequest,
+        ) -> RemoteGrantsFuture<'a, Vec<PermissionGrantEntry>> {
+            Box::pin(async move {
+                let mut state = lock_unpoisoned(&self.state);
+                state.fetch_local_calls += 1;
+                Ok(state.local.clone())
+            })
+        }
+
+        fn import_grants<'a>(
+            &'a self,
+            request: RemoteGrantImportRequest,
+        ) -> RemoteGrantsFuture<'a, Vec<PermissionGrantEntry>> {
+            Box::pin(async move {
+                let mut state = lock_unpoisoned(&self.state);
+                state.import_calls += 1;
+                state.local.extend(request.grants.clone());
+                Ok(request.grants)
+            })
+        }
+    }
+
+    #[derive(Default)]
+    struct RecordingSyncScope {
+        calls: Mutex<Vec<EnsureIdentityOptionsRequest>>,
+        updated: bool,
+    }
+
+    impl RecordingSyncScope {
+        fn new(updated: bool) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                updated,
+            }
+        }
+
+        fn take_calls(&self) -> Vec<EnsureIdentityOptionsRequest> {
+            std::mem::take(&mut lock_unpoisoned(&self.calls))
+        }
+    }
+
+    impl SyncScopeController for RecordingSyncScope {
+        fn ensure_identity_options<'a>(
+            &'a self,
+            request: EnsureIdentityOptionsRequest,
+        ) -> SyncScopeFuture<'a, bool> {
+            Box::pin(async move {
+                lock_unpoisoned(&self.calls).push(request);
+                Ok(self.updated)
+            })
+        }
+    }
+
+    async fn delegated_manager(
+        fixture: &Fixture,
+        source: Option<Arc<MockGrantSource>>,
+        scope: Option<Arc<RecordingSyncScope>>,
+        clock: AgentClock,
+    ) -> AuthManager {
+        let mut options = options_for(fixture);
+        options.remote_grant_source = source.map(|source| source as Arc<dyn RemoteGrantSource>);
+        options.sync_scope_controller = scope.map(|scope| scope as Arc<dyn SyncScopeController>);
+        options.clock = Some(clock);
+        let manager = AuthManager::create(options).await.unwrap();
+        manager
+            .connect_headless(HeadlessConnectOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        manager
+    }
+
+    async fn add_delegate_identity(fixture: &Fixture) {
+        fixture
+            .add_identity(
+                "did:example:delegate",
+                "Delegate",
+                Some("did:example:owner"),
+                2,
+            )
+            .await;
+    }
+
+    #[tokio::test]
+    async fn sync_remote_grants_imports_candidates_persists_revocations_expands_scope_and_emits() {
+        let fixture = fixture_with_vault(true).await;
+        add_delegate_identity(&fixture).await;
+        let (clock, _time) = fixed_clock(1_700_000_000_000);
+        let future = at_millis(1_700_000_060_000);
+        let past = at_millis(1_699_999_940_000);
+        let local_grant = test_grant(
+            "local-grant",
+            "did:example:owner",
+            "did:example:delegate",
+            test_scope(Some("https://module.example/local")),
+            future,
+            Some("e30"),
+        );
+        let remote = vec![
+            test_grant(
+                "grant-a",
+                "did:example:owner",
+                "did:example:delegate",
+                test_scope(Some("https://module.example/notes")),
+                future,
+                Some("e30"),
+            ),
+            test_grant(
+                "revocation-r",
+                "did:example:owner",
+                "did:example:delegate",
+                test_revocation_scope("grant-a"),
+                future,
+                Some("e30"),
+            ),
+            test_grant(
+                "local-grant",
+                "did:example:owner",
+                "did:example:delegate",
+                test_scope(Some("https://module.example/other")),
+                future,
+                Some("e30"),
+            ),
+            test_grant(
+                "wrong-grantee",
+                "did:example:owner",
+                "did:example:someone-else",
+                test_scope(Some("https://module.example/wrong")),
+                future,
+                Some("e30"),
+            ),
+            test_grant(
+                "expired",
+                "did:example:owner",
+                "did:example:delegate",
+                test_scope(Some("https://module.example/expired")),
+                past,
+                Some("e30"),
+            ),
+            test_grant(
+                "no-data",
+                "did:example:owner",
+                "did:example:delegate",
+                test_scope(Some("https://module.example/no-data")),
+                future,
+                None,
+            ),
+        ];
+        let source = Arc::new(MockGrantSource::new(remote, vec![local_grant]));
+        let scope = Arc::new(RecordingSyncScope::new(true));
+        let manager =
+            delegated_manager(&fixture, Some(source.clone()), Some(scope.clone()), clock).await;
+        persist_session_binding(
+            fixture.storage.as_ref(),
+            "did:example:owner",
+            Some("did:example:delegate"),
+            Some(Vec::new()),
+        )
+        .await
+        .unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let subscription = manager.on(move |event| captured.lock().unwrap().push(event.clone()));
+        let result = manager
+            .sync_remote_grants(SyncRemoteGrantsOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(result.imported_count, 2);
+        assert_eq!(result.added_modules, vec!["https://module.example/notes"]);
+        assert_eq!(result.added_revocations, 1);
+        assert!(result.sync_scope_updated);
+        assert_eq!(source.import_calls(), 1);
+        assert_eq!(source.fetch_remote_calls(), 1);
+        let calls = scope.take_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].connected_did, "did:example:owner");
+        assert_eq!(calls[0].delegate_did, "did:example:delegate");
+        assert_eq!(
+            calls[0].modules,
+            SyncScopeModules::Modules(vec![
+                "https://module.example/local".to_string(),
+                "https://module.example/notes".to_string(),
+            ])
+        );
+        let persisted = read_persisted_session(fixture.storage.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            persisted.revocations,
+            vec![crate::auth::RevocationEntry {
+                grant_id: "grant-a".to_string(),
+                revocation_grant_id: "revocation-r".to_string(),
+            }]
+        );
+        assert!(events.lock().unwrap().contains(&AuthEvent::GrantsUpdated {
+            connected_did: "did:example:owner".to_string(),
+            delegate_did: "did:example:delegate".to_string(),
+            imported_count: 2,
+            added_modules: vec!["https://module.example/notes".to_string()],
+        }));
+        drop(subscription);
+    }
+
+    #[tokio::test]
+    async fn sync_remote_grants_is_single_flight_and_throttles_by_cooldown_unless_forced() {
+        let fixture = fixture_with_vault(true).await;
+        add_delegate_identity(&fixture).await;
+        let (clock, time) = fixed_clock(1_700_000_000_000);
+        let future = at_millis(1_700_000_060_000);
+        let grant_a = test_grant(
+            "grant-a",
+            "did:example:owner",
+            "did:example:delegate",
+            test_scope(Some("https://module.example/notes")),
+            future,
+            Some("e30"),
+        );
+        let (source, entered, release) = MockGrantSource::gated(vec![grant_a.clone()], Vec::new());
+        let source = Arc::new(source);
+        let scope = Arc::new(RecordingSyncScope::new(true));
+        let manager =
+            Arc::new(delegated_manager(&fixture, Some(source.clone()), Some(scope), clock).await);
+        let first = {
+            let manager = manager.clone();
+            tokio::spawn(async move {
+                manager
+                    .sync_remote_grants(SyncRemoteGrantsOptions::default())
+                    .await
+            })
+        };
+        entered.notified().await;
+        let second = {
+            let manager = manager.clone();
+            tokio::spawn(async move {
+                manager
+                    .sync_remote_grants(SyncRemoteGrantsOptions::default())
+                    .await
+            })
+        };
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        release.notify_one();
+        let first = first.await.unwrap().unwrap();
+        let second = second.await.unwrap().unwrap();
+        assert_eq!(first.imported_count, 1);
+        assert_eq!(second, first);
+        assert_eq!(source.fetch_remote_calls(), 1);
+        assert_eq!(source.import_calls(), 1);
+
+        time.store(1_700_000_001_000, Ordering::SeqCst);
+        let throttled = manager
+            .sync_remote_grants(SyncRemoteGrantsOptions {
+                cooldown_ms: 5_000,
+                force: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(throttled, SyncRemoteGrantsResult::default());
+        assert_eq!(source.fetch_remote_calls(), 1);
+
+        time.store(1_700_000_008_000, Ordering::SeqCst);
+        manager
+            .sync_remote_grants(SyncRemoteGrantsOptions {
+                cooldown_ms: 5_000,
+                force: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(source.fetch_remote_calls(), 2);
+
+        source.set_remote(vec![test_grant(
+            "grant-e",
+            "did:example:owner",
+            "did:example:delegate",
+            test_scope(Some("https://module.example/notes")),
+            future,
+            Some("e30"),
+        )]);
+        let forced = manager
+            .sync_remote_grants(SyncRemoteGrantsOptions {
+                cooldown_ms: u64::MAX,
+                force: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(forced.imported_count, 1);
+        assert_eq!(source.fetch_remote_calls(), 3);
+        assert_eq!(source.import_calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn sync_remote_grants_skips_scope_update_without_controller() {
+        let fixture = fixture_with_vault(true).await;
+        add_delegate_identity(&fixture).await;
+        let (clock, _time) = fixed_clock(1_700_000_000_000);
+        let future = at_millis(1_700_000_060_000);
+        let remote = vec![test_grant(
+            "grant-a",
+            "did:example:owner",
+            "did:example:delegate",
+            test_scope(Some("https://module.example/notes")),
+            future,
+            Some("e30"),
+        )];
+        let source = Arc::new(MockGrantSource::new(remote, Vec::new()));
+        let manager = delegated_manager(&fixture, Some(source), None, clock).await;
+        let result = manager
+            .sync_remote_grants(SyncRemoteGrantsOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(result.imported_count, 1);
+        assert!(!result.sync_scope_updated);
+    }
+
+    #[tokio::test]
+    async fn sync_remote_grants_without_delegated_session_is_a_no_op() {
+        let fixture = fixture_with_vault(true).await;
+        fixture
+            .add_identity("did:example:local", "Local", None, 1)
+            .await;
+        fixture.manager.lock().await.unwrap();
+        fixture
+            .manager
+            .connect_headless(HeadlessConnectOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        let result = fixture
+            .manager
+            .sync_remote_grants(SyncRemoteGrantsOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(result, SyncRemoteGrantsResult::default());
     }
 
     struct RestorableDwnTransport {
