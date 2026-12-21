@@ -363,24 +363,7 @@ pub struct RecordsWriteRequest {
     pub encryption: Option<EncryptionEnvelope>,
 }
 
-/// Ciphertext plus the envelope that describes it.
-#[derive(Clone)]
-pub struct EncryptedPayload {
-    /// Ciphertext bytes.
-    pub data: Vec<u8>,
-    /// Encryption envelope.
-    pub encryption: EncryptionEnvelope,
-}
-
-impl fmt::Debug for EncryptedPayload {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("EncryptedPayload")
-            .field("ciphertext_len", &self.data.len())
-            .field("encryption", &self.encryption)
-            .finish()
-    }
-}
+pub use crate::record_encryption::EncryptedPayload;
 
 /// Narrow host seam for the DWN operations the stores need.
 ///

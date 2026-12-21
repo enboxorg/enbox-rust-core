@@ -86,6 +86,7 @@ pub mod agent;
 pub mod auth;
 pub mod dwn;
 pub mod permissions;
+pub(crate) mod record_encryption;
 #[cfg(feature = "sqlite")]
 mod secrets_store;
 pub mod session;
