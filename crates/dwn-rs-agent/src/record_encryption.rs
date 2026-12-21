@@ -147,9 +147,10 @@ pub fn encrypt_record<'a>(
 
 /// Decrypts `ciphertext` with the first matching key from `source`.
 ///
-/// Each candidate is matched to an envelope `keyEncryption` entry by its
+/// Each candidate is matched to envelope `keyEncryption` entries by its
 /// `keyId` and `modulePath` derivation scheme; entries not named by a
-/// candidate, or carrying another derivation scheme, are never tried.
+/// candidate, or carrying another derivation scheme, are never tried. Every
+/// matching entry is tried in order until one decrypts.
 pub fn decrypt_record<'a>(
     source: &'a dyn RecordKeySource,
     module: &'a str,
@@ -165,17 +166,21 @@ pub fn decrypt_record<'a>(
         let mut matched = false;
         let mut last_error = None;
         for candidate in &candidates {
-            let Some(index) = encryption.key_encryption.iter().position(|entry| {
-                entry.key_id() == candidate.key_id
-                    && entry.derivation_scheme() == DerivationScheme::ModulePath
-            }) else {
-                continue;
-            };
-            matched = true;
-            match encryption.decrypt_with_key_encryption(index, &candidate.private_key, ciphertext)
-            {
-                Ok(plaintext) => return Ok(plaintext),
-                Err(error) => last_error = Some(error),
+            for (index, entry) in encryption.key_encryption.iter().enumerate() {
+                if entry.key_id() != candidate.key_id
+                    || entry.derivation_scheme() != DerivationScheme::ModulePath
+                {
+                    continue;
+                }
+                matched = true;
+                match encryption.decrypt_with_key_encryption(
+                    index,
+                    &candidate.private_key,
+                    ciphertext,
+                ) {
+                    Ok(plaintext) => return Ok(plaintext),
+                    Err(error) => last_error = Some(error),
+                }
             }
         }
         if !matched {
@@ -354,6 +359,36 @@ mod tests {
             !debug.contains(&BASE64_STANDARD.encode(&bytes)),
             "base64 private key leaked: {debug}"
         );
+    }
+
+    #[tokio::test]
+    async fn decrypt_record_tries_later_matching_entry_after_corrupt_one() {
+        let (target_private, target_public, target_id) = keypair(1);
+        let (_, other_public, _) = keypair(2);
+        let cek = [7_u8; 32];
+        let iv = [9_u8; 16];
+        let plaintext = b"valid module path entry".to_vec();
+        let mut encryption = envelope(&cek, &iv, vec![(target_id.clone(), target_public)]);
+        let corrupt_envelope = envelope(&[8_u8; 32], &iv, vec![(target_id.clone(), other_public)]);
+        let valid_entry = encryption.key_encryption.remove(0);
+        encryption
+            .key_encryption
+            .push(corrupt_envelope.key_encryption[0].clone());
+        encryption.key_encryption.push(valid_entry);
+        assert_eq!(encryption.key_encryption[0].key_id(), target_id);
+        assert_eq!(encryption.key_encryption[1].key_id(), target_id);
+
+        let ciphertext = EncryptionEnvelope::ctr_encrypt(&cek, &iv, &plaintext).expect("encrypt");
+        let source = StaticSource {
+            candidates: vec![RecordDecryptionKey {
+                key_id: target_id,
+                private_key: target_private,
+            }],
+        };
+        let decrypted = decrypt_record(&source, MODULE, MODULE_PATH, &encryption, &ciphertext)
+            .await
+            .expect("later matching modulePath entry must decrypt");
+        assert_eq!(decrypted, plaintext);
     }
 
     #[tokio::test]
