@@ -1863,6 +1863,15 @@ mod tests {
         }
 
         async fn delivery_entry(&self, payload: &GrantKeyPayload, kind: DeliveryKind) -> JsonValue {
+            self.delivery_entry_authored_by(payload, kind, OWNER).await
+        }
+
+        async fn delivery_entry_authored_by(
+            &self,
+            payload: &GrantKeyPayload,
+            kind: DeliveryKind,
+            author: &str,
+        ) -> JsonValue {
             let payload_bytes = payload_to_json(payload);
             let (data_bytes, encryption) = match kind {
                 DeliveryKind::Encrypted => {
@@ -1981,7 +1990,7 @@ mod tests {
                 permission_grant_id: None,
                 squash: None,
             };
-            let (mut message, _) = write_message(OWNER, descriptor, encryption.as_ref()).await;
+            let (mut message, _) = write_message(author, descriptor, encryption.as_ref()).await;
             message["encodedData"] = json!(base64url.encode(&data_bytes));
             message
         }
@@ -2739,5 +2748,34 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code(), "DelegateDecryptFailed");
+    }
+
+    // Covers: ENBOX-ENC-002
+    #[tokio::test]
+    async fn non_grantor_authored_grant_keys_are_rejected_and_not_cached() {
+        for (seed, kind) in [
+            (28_u8, DeliveryKind::Encrypted),
+            (29_u8, DeliveryKind::Wrapped),
+        ] {
+            let start: DateTime<Utc> = "2025-01-01T00:00:00Z".parse().unwrap();
+            let env =
+                TestEnv::new(start, start + chrono::Duration::hours(1), Some(GRANT_PATH)).await;
+            let payload = env.payload(Some(GRANT_PATH), seed).await;
+            let entry = env
+                .delivery_entry_authored_by(&payload, kind, "did:example:impostor")
+                .await;
+            env.state.lock().unwrap().delivery_entries = vec![entry];
+            let service = env.service();
+            let error = service
+                .resolve_key(GRANTEE, OWNER, MODULE, Some("team/doc"))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), "DelegateKeyDeliveryInvalid");
+            assert!(error.to_string().contains("not authored by the grantor"));
+            assert_eq!(service.cache().entry_count(), 0);
+            let state = env.state.lock().unwrap();
+            assert_eq!(state.delivery_queries.load(Ordering::SeqCst), 1);
+            assert_eq!(state.grant_reads.load(Ordering::SeqCst), 0);
+        }
     }
 }
