@@ -18,12 +18,22 @@ use ssi_jwk::JWK;
 use crate::agent::{AgentIdentityError, AgentKeyManager};
 
 /// A public key and its key id that a record payload is encrypted to.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RecordEncryptionKey {
     /// Key id placed on the envelope's `keyEncryption` entry.
     pub key_id: String,
     /// Recipient public key the content encryption key is wrapped to.
     pub public_key: JWK,
+}
+
+impl fmt::Debug for RecordEncryptionKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RecordEncryptionKey")
+            .field("key_id", &self.key_id)
+            .field("public_key", &self.public_key.to_public())
+            .finish()
+    }
 }
 
 /// A private key candidate for decrypting a record payload.
@@ -439,6 +449,36 @@ mod tests {
         ) -> RecordKeyFuture<'a, Vec<RecordDecryptionKey>> {
             Box::pin(async move { Ok(self.candidates.clone()) })
         }
+    }
+
+    #[test]
+    fn record_encryption_key_debug_prints_only_public_key() {
+        use base64::prelude::{Engine as _, BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD};
+
+        let (private, public, key_id) = keypair(3);
+        let debug = format!(
+            "{:?}",
+            RecordEncryptionKey {
+                key_id: key_id.clone(),
+                public_key: private.clone(),
+            }
+        );
+        assert_eq!(
+            debug,
+            format!("RecordEncryptionKey {{ key_id: {key_id:?}, public_key: {public:?} }}")
+        );
+        let value = serde_json::to_value(&private).expect("private JWK json");
+        let d = value["d"].as_str().expect("private d");
+        let bytes = BASE64_URL_SAFE_NO_PAD.decode(d).expect("decoded d");
+        assert!(!debug.contains(d), "base64url private key leaked: {debug}");
+        assert!(
+            !debug.contains(&format!("{bytes:?}")),
+            "raw private key bytes leaked: {debug}"
+        );
+        assert!(
+            !debug.contains(&BASE64_STANDARD.encode(&bytes)),
+            "base64 private key leaked: {debug}"
+        );
     }
 
     #[test]
