@@ -10,7 +10,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use dwn_rs_core::encryption::{
-    EncryptionEnvelope, EncryptionError, EncryptionInput, KeyAgreementAlgorithm, KeyEncryptionInput,
+    DerivationScheme, EncryptionEnvelope, EncryptionError, EncryptionInput, KeyAgreementAlgorithm,
+    KeyEncryptionInput,
 };
 use ssi_jwk::JWK;
 
@@ -147,7 +148,8 @@ pub fn encrypt_record<'a>(
 /// Decrypts `ciphertext` with the first matching key from `source`.
 ///
 /// Each candidate is matched to an envelope `keyEncryption` entry by its
-/// `keyId`; entries not named by a candidate are never tried.
+/// `keyId` and `modulePath` derivation scheme; entries not named by a
+/// candidate, or carrying another derivation scheme, are never tried.
 pub fn decrypt_record<'a>(
     source: &'a dyn RecordKeySource,
     module: &'a str,
@@ -163,11 +165,10 @@ pub fn decrypt_record<'a>(
         let mut matched = false;
         let mut last_error = None;
         for candidate in &candidates {
-            let Some(index) = encryption
-                .key_encryption
-                .iter()
-                .position(|entry| entry.key_id() == candidate.key_id)
-            else {
+            let Some(index) = encryption.key_encryption.iter().position(|entry| {
+                entry.key_id() == candidate.key_id
+                    && entry.derivation_scheme() == DerivationScheme::ModulePath
+            }) else {
                 continue;
             };
             matched = true;
@@ -353,6 +354,53 @@ mod tests {
             !debug.contains(&BASE64_STANDARD.encode(&bytes)),
             "base64 private key leaked: {debug}"
         );
+    }
+
+    #[tokio::test]
+    async fn decrypt_record_skips_role_audience_entry_with_same_key_id() {
+        let (target_private, target_public, target_id) = keypair(1);
+        let cek = [7_u8; 32];
+        let iv = [9_u8; 16];
+        let plaintext = b"module path payload".to_vec();
+        let mut encryption = envelope(&cek, &iv, vec![(target_id.clone(), target_public.clone())]);
+        let wrong_cek = [8_u8; 32];
+        let role_envelope = EncryptionEnvelope::build_encryption(&EncryptionInput {
+            algorithm: None,
+            key: wrong_cek.to_vec(),
+            initialization_vector: iv.to_vec(),
+            key_encryption_inputs: vec![KeyEncryptionInput::RoleAudience {
+                algorithm: KeyAgreementAlgorithm::X25519HkdfSha256A256Kw,
+                key_id: target_id.clone(),
+                public_key: target_public,
+                module: MODULE.to_string(),
+                role_path: "member".to_string(),
+            }],
+        })
+        .expect("role audience envelope");
+        encryption
+            .key_encryption
+            .insert(0, role_envelope.key_encryption[0].clone());
+        assert_eq!(
+            encryption.key_encryption[0].derivation_scheme(),
+            DerivationScheme::RoleAudience
+        );
+        assert_eq!(encryption.key_encryption[0].key_id(), target_id);
+        assert_eq!(
+            encryption.key_encryption[1].derivation_scheme(),
+            DerivationScheme::ModulePath
+        );
+
+        let ciphertext = EncryptionEnvelope::ctr_encrypt(&cek, &iv, &plaintext).expect("encrypt");
+        let source = StaticSource {
+            candidates: vec![RecordDecryptionKey {
+                key_id: target_id,
+                private_key: target_private,
+            }],
+        };
+        let decrypted = decrypt_record(&source, MODULE, MODULE_PATH, &encryption, &ciphertext)
+            .await
+            .expect("modulePath entry must not be shadowed by a roleAudience entry");
+        assert_eq!(decrypted, plaintext);
     }
 
     #[tokio::test]
