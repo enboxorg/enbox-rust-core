@@ -27,9 +27,10 @@ use dwn_rs_core::encryption::{
 };
 use dwn_rs_core::filters::{Filter, Records as RecordsFilter};
 use dwn_rs_core::modules::Definition;
+use dwn_rs_core::permissions::scopes::ModuleScopeTarget;
 use dwn_rs_core::permissions::{
-    message_author, parse_permission_grant_record, PermissionGrant, PERMISSIONS_MODULE_URI,
-    PERMISSIONS_REVOCATION_PATH,
+    message_signer, parse_permission_grant_record, PermissionGrant, PermissionScope, RecordsMethod,
+    PERMISSIONS_MODULE_URI, PERMISSIONS_REVOCATION_PATH,
 };
 use dwn_rs_core::replies::{modules as module_replies, records as record_replies};
 use dwn_rs_core::{Fields, MapValue, Message, Value};
@@ -615,11 +616,8 @@ impl DelegateDecryption {
         now: DateTime<Utc>,
     ) -> Result<CachedDelegateKey, DelegateDecryptError> {
         let record = DeliveryRecord::from_query_entry(entry)?;
-        if record.author.as_deref() != Some(grantor_did) {
-            return Err(DelegateDecryptError::InvalidDelivery {
-                detail: "grant-key delivery is not authored by the grantor".to_string(),
-            });
-        }
+        self.verify_delivery_author(grantee_did, grantor_did, &record, now)
+            .await?;
         let delivery_path = match record.module_path.as_str() {
             ENCRYPTION_MODULE_GRANT_KEY_PATH => ENCRYPTION_MODULE_GRANT_KEY_PATH,
             ENCRYPTION_MODULE_WRAPPED_GRANT_KEY_PATH => ENCRYPTION_MODULE_WRAPPED_GRANT_KEY_PATH,
@@ -669,6 +667,73 @@ impl DelegateDecryption {
             delivery_path: delivery_path.to_string(),
             has_envelope: record.encryption.is_some(),
         })
+    }
+
+    async fn verify_delivery_author(
+        &self,
+        grantee_did: &str,
+        grantor_did: &str,
+        record: &DeliveryRecord,
+        now: DateTime<Utc>,
+    ) -> Result<(), DelegateDecryptError> {
+        let Some(delegated_grant_message) = &record.author_delegated_grant else {
+            return if record.signer.as_deref() == Some(grantor_did) {
+                Ok(())
+            } else {
+                Err(DelegateDecryptError::InvalidDelivery {
+                    detail: "grant-key delivery is not authored by the grantor".to_string(),
+                })
+            };
+        };
+        let Some(delegated_signer) = record.signer.as_deref() else {
+            return Err(DelegateDecryptError::InvalidDelivery {
+                detail: "delegated grant-key delivery has no signer".to_string(),
+            });
+        };
+        if message_signer(delegated_grant_message).as_deref() != Some(grantor_did) {
+            return Err(DelegateDecryptError::InvalidDelivery {
+                detail: "delegated grant for grant-key delivery is not signed by the grantor"
+                    .to_string(),
+            });
+        }
+        let grant =
+            parse_permission_grant_record(delegated_grant_message, grantor_did).map_err(|_| {
+                DelegateDecryptError::InvalidDelivery {
+                    detail: "delegated grant for grant-key delivery is invalid".to_string(),
+                }
+            })?;
+        if grant.delegated != Some(true) || grant.grantee != delegated_signer {
+            return Err(DelegateDecryptError::InvalidDelivery {
+                detail: "delegated grant does not authorize the delivery signer".to_string(),
+            });
+        }
+        if now < grant.date_granted || now >= grant.date_expires {
+            return Err(DelegateDecryptError::InvalidDelivery {
+                detail: "delegated grant for grant-key delivery is not active".to_string(),
+            });
+        }
+        let scope_matches = matches!(
+            &grant.scope,
+            PermissionScope::Records(scope) if scope.method == RecordsMethod::Write
+        ) && grant.scope.matches_module_target(&ModuleScopeTarget {
+            module: Some(ENCRYPTION_MODULE_URI),
+            module_path: Some(record.module_path.as_str()),
+            context_id: record.context_id.as_deref(),
+        });
+        if !scope_matches {
+            return Err(DelegateDecryptError::InvalidDelivery {
+                detail: "delegated grant does not cover the grant-key delivery".to_string(),
+            });
+        }
+        if self
+            .grant_revoked(grantee_did, grantor_did, &grant.id, now)
+            .await?
+        {
+            return Err(DelegateDecryptError::InvalidDelivery {
+                detail: "delegated grant for grant-key delivery is revoked".to_string(),
+            });
+        }
+        Ok(())
     }
 
     async fn recover_payload(
@@ -894,7 +959,13 @@ impl DelegateDecryption {
             return Ok(None);
         };
         fields.encoded_data = Some(base64url.encode(&data));
-        if message_author(&message).as_deref() != Some(grantor_did) {
+        if message
+            .fields
+            .authorization()
+            .author_delegated_grant
+            .is_some()
+            || message_signer(&message).as_deref() != Some(grantor_did)
+        {
             return Ok(None);
         }
         match parse_permission_grant_record(&message, grantor_did) {
@@ -1280,7 +1351,9 @@ fn map_resolution_error(error: ResolutionError) -> DelegateDecryptError {
 
 struct DeliveryRecord {
     record_id: String,
-    author: Option<String>,
+    signer: Option<String>,
+    context_id: Option<String>,
+    author_delegated_grant: Option<Message<Descriptor>>,
     module_path: String,
     data_cid: String,
     data_size: u64,
@@ -1313,9 +1386,17 @@ impl DeliveryRecord {
                 .ok_or_else(|| DelegateDecryptError::InvalidDelivery {
                     detail: "grant-key record has no recordId".to_string(),
                 })?;
+        let author_delegated_grant = fields
+            .authorization
+            .author_delegated_grant
+            .as_deref()
+            .cloned()
+            .map(Message::from);
         Ok(Self {
             record_id,
-            author: message_author(&entry.message),
+            signer: message_signer(&entry.message),
+            context_id: fields.context_id.clone(),
+            author_delegated_grant,
             module_path: descriptor.module_path.clone(),
             data_cid: descriptor.data_cid.clone(),
             data_size: descriptor.data_size,
@@ -1511,6 +1592,7 @@ mod tests {
 
     const OWNER: &str = "did:example:owner";
     const GRANTEE: &str = "did:example:grantee";
+    const DELEGATE: &str = "did:example:delegate";
     const MODULE: &str = "https://example.com/notes";
     const GRANT_PATH: &str = "team";
 
@@ -1596,6 +1678,7 @@ mod tests {
         grant_message: Option<JsonValue>,
         grant_encoded: Option<String>,
         revoked: bool,
+        revoked_ids: std::collections::BTreeSet<String>,
         fail_revocation: bool,
         local_delivery_empty: bool,
         delivery_queries: Arc<AtomicUsize>,
@@ -1637,7 +1720,11 @@ mod tests {
                             if state.fail_revocation {
                                 return Ok(response(500, json!({ "entries": [] })));
                             }
-                            let entries = if state.revoked {
+                            let parent_id = descriptor["filter"]["parentId"]
+                                .as_str()
+                                .unwrap_or_default();
+                            let entries = if state.revoked || state.revoked_ids.contains(parent_id)
+                            {
                                 state.grant_message.iter().cloned().collect()
                             } else {
                                 Vec::new()
@@ -1863,7 +1950,8 @@ mod tests {
         }
 
         async fn delivery_entry(&self, payload: &GrantKeyPayload, kind: DeliveryKind) -> JsonValue {
-            self.delivery_entry_authored_by(payload, kind, OWNER).await
+            self.delivery_entry_with_author(payload, kind, OWNER, None)
+                .await
         }
 
         async fn delivery_entry_authored_by(
@@ -1871,6 +1959,28 @@ mod tests {
             payload: &GrantKeyPayload,
             kind: DeliveryKind,
             author: &str,
+        ) -> JsonValue {
+            self.delivery_entry_with_author(payload, kind, author, None)
+                .await
+        }
+
+        async fn delivery_entry_delegated(
+            &self,
+            payload: &GrantKeyPayload,
+            kind: DeliveryKind,
+            signer: &str,
+            delegated_grant: &JsonValue,
+        ) -> JsonValue {
+            self.delivery_entry_with_author(payload, kind, OWNER, Some((signer, delegated_grant)))
+                .await
+        }
+
+        async fn delivery_entry_with_author(
+            &self,
+            payload: &GrantKeyPayload,
+            kind: DeliveryKind,
+            author: &str,
+            delegation: Option<(&str, &JsonValue)>,
         ) -> JsonValue {
             let payload_bytes = payload_to_json(payload);
             let (data_bytes, encryption) = match kind {
@@ -1991,6 +2101,9 @@ mod tests {
                 squash: None,
             };
             let (mut message, _) = write_message(author, descriptor, encryption.as_ref()).await;
+            if let Some((signer, delegated_grant)) = delegation {
+                message = attach_author_delegated_grant(message, delegated_grant, signer).await;
+            }
             message["encodedData"] = json!(base64url.encode(&data_bytes));
             message
         }
@@ -2056,6 +2169,81 @@ mod tests {
             message["encryption"] = serde_json::to_value(encryption).unwrap();
         }
         (message, record_id)
+    }
+
+    async fn build_grant_message(
+        grantor: &str,
+        grantee: &str,
+        scope: PermissionScope,
+        date_created: DateTime<Utc>,
+        date_expires: DateTime<Utc>,
+        include_encoded_data: bool,
+    ) -> (JsonValue, String, String) {
+        let grant_data = PermissionGrantData {
+            date_expires,
+            scope,
+            description: None,
+            request_id: None,
+            delegated: Some(true),
+            conditions: None,
+            connect_session: None,
+        };
+        let grant_bytes = serde_json::to_vec(&grant_data).unwrap();
+        let encoded = base64url.encode(&grant_bytes);
+        let descriptor = WriteDescriptor {
+            module: PERMISSIONS_MODULE_URI.to_string(),
+            module_path: PERMISSIONS_GRANT_PATH.to_string(),
+            recipient: Some(grantee.to_string()),
+            schema: None,
+            tags: None,
+            parent_id: None,
+            data_cid: generate_dag_pb_cid_from_bytes(&grant_bytes).to_string(),
+            data_size: grant_bytes.len() as u64,
+            date_created,
+            message_timestamp: date_created,
+            published: None,
+            date_published: None,
+            data_format: "application/json".to_string(),
+            permission_grant_id: None,
+            squash: None,
+        };
+        let (mut message, record_id) = write_message(grantor, descriptor, None).await;
+        if include_encoded_data {
+            message["encodedData"] = json!(encoded);
+        }
+        (message, record_id, encoded)
+    }
+
+    async fn attach_author_delegated_grant(
+        mut message: JsonValue,
+        grant: &JsonValue,
+        signer: &str,
+    ) -> JsonValue {
+        let grant_message: Message<Descriptor> = serde_json::from_value(grant.clone()).unwrap();
+        let grant_cid = grant_message.cid().unwrap().to_string();
+        let descriptor_json = message["descriptor"].clone();
+        let mut payload = json!({
+            "descriptorCid": generate_cid_from_json(&descriptor_json).unwrap().to_string(),
+            "recordId": message["recordId"].as_str().unwrap(),
+            "contextId": message["contextId"].as_str().unwrap(),
+            "delegatedGrantId": grant_cid,
+        });
+        if let Some(encryption) = message.get("encryption") {
+            payload["encryptionCid"] = json!(generate_cid_from_serialized(encryption)
+                .unwrap()
+                .to_string());
+        }
+        let signature = Jws::create(
+            serde_json::to_vec(&payload).unwrap().as_slice(),
+            &[signer_for(signer)],
+        )
+        .await
+        .unwrap();
+        message["authorization"] = json!({
+            "signature": signature,
+            "authorDelegatedGrant": grant,
+        });
+        message
     }
 
     fn synthetic_entry(grantor: &str, module_path: Option<&str>, seed: u8) -> CachedDelegateKey {
@@ -2777,5 +2965,175 @@ mod tests {
             assert_eq!(state.delivery_queries.load(Ordering::SeqCst), 1);
             assert_eq!(state.grant_reads.load(Ordering::SeqCst), 0);
         }
+    }
+
+    // Covers: DWN-AUTH-001, DWN-AUTH-002, ENBOX-ENC-002
+    #[tokio::test]
+    async fn valid_author_delegated_grant_key_deliveries_resolve() {
+        for (seed, kind) in [
+            (30_u8, DeliveryKind::Encrypted),
+            (31_u8, DeliveryKind::Wrapped),
+        ] {
+            let start: DateTime<Utc> = "2025-01-01T00:00:00Z".parse().unwrap();
+            let env =
+                TestEnv::new(start, start + chrono::Duration::hours(5), Some(GRANT_PATH)).await;
+            let delegated_scope = PermissionScope::Records(RecordsScope {
+                method: RecordsMethod::Write,
+                module: ENCRYPTION_MODULE_URI.to_string(),
+                selector: None,
+            });
+            let (delegation, _, _) = build_grant_message(
+                OWNER,
+                DELEGATE,
+                delegated_scope,
+                start,
+                start + chrono::Duration::hours(1),
+                true,
+            )
+            .await;
+            let payload = env.payload(Some(GRANT_PATH), seed).await;
+            let entry = env
+                .delivery_entry_delegated(&payload, kind, DELEGATE, &delegation)
+                .await;
+            env.state.lock().unwrap().delivery_entries = vec![entry];
+            let service = env.service();
+            service
+                .resolve_key(GRANTEE, OWNER, MODULE, Some("team/doc"))
+                .await
+                .unwrap();
+            assert_eq!(service.cache().entry_count(), 1);
+        }
+    }
+
+    // Covers: DWN-AUTH-002, DWN-AUTH-005, ENBOX-ENC-002
+    #[tokio::test]
+    async fn author_delegated_deliveries_with_invalid_delegated_grant_are_rejected() {
+        let start: DateTime<Utc> = "2025-01-01T00:00:00Z".parse().unwrap();
+        let write_scope = PermissionScope::Records(RecordsScope {
+            method: RecordsMethod::Write,
+            module: ENCRYPTION_MODULE_URI.to_string(),
+            selector: None,
+        });
+
+        // Expired delegated grant, while the key grant itself is still active.
+        let env = TestEnv::new(start, start + chrono::Duration::hours(5), Some(GRANT_PATH)).await;
+        let (delegation, _, _) = build_grant_message(
+            OWNER,
+            DELEGATE,
+            write_scope.clone(),
+            start,
+            start + chrono::Duration::hours(1),
+            true,
+        )
+        .await;
+        let payload = env.payload(Some(GRANT_PATH), 32).await;
+        let entry = env
+            .delivery_entry_delegated(&payload, DeliveryKind::Encrypted, DELEGATE, &delegation)
+            .await;
+        env.state.lock().unwrap().delivery_entries = vec![entry];
+        *env.now.lock().unwrap() = start + chrono::Duration::hours(2);
+        let service = env.service();
+        let error = service
+            .resolve_key(GRANTEE, OWNER, MODULE, Some("team/doc"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "DelegateKeyDeliveryInvalid");
+        assert!(error.to_string().contains("not active"));
+        assert_eq!(service.cache().entry_count(), 0);
+
+        // Revoked delegated grant.
+        *env.now.lock().unwrap() = start;
+        let (delegation, delegation_id, _) = build_grant_message(
+            OWNER,
+            DELEGATE,
+            write_scope.clone(),
+            start,
+            start + chrono::Duration::hours(1),
+            true,
+        )
+        .await;
+        let payload = env.payload(Some(GRANT_PATH), 33).await;
+        let entry = env
+            .delivery_entry_delegated(&payload, DeliveryKind::Encrypted, DELEGATE, &delegation)
+            .await;
+        {
+            let mut state = env.state.lock().unwrap();
+            state.delivery_entries = vec![entry];
+            state.revoked_ids.insert(delegation_id);
+        }
+        let service = env.service();
+        let error = service
+            .resolve_key(GRANTEE, OWNER, MODULE, Some("team/doc"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "DelegateKeyDeliveryInvalid");
+        assert!(error.to_string().contains("revoked"));
+        assert_eq!(service.cache().entry_count(), 0);
+
+        // Out-of-scope delegated grant: Write only on another module path.
+        let (delegation, _, _) = build_grant_message(
+            OWNER,
+            DELEGATE,
+            PermissionScope::Records(RecordsScope {
+                method: RecordsMethod::Write,
+                module: ENCRYPTION_MODULE_URI.to_string(),
+                selector: Some(RecordsSelector::ModulePath(ModulePath("other".to_string()))),
+            }),
+            start,
+            start + chrono::Duration::hours(1),
+            true,
+        )
+        .await;
+        let payload = env.payload(Some(GRANT_PATH), 34).await;
+        let entry = env
+            .delivery_entry_delegated(&payload, DeliveryKind::Encrypted, DELEGATE, &delegation)
+            .await;
+        env.state.lock().unwrap().delivery_entries = vec![entry];
+        let service = env.service();
+        let error = service
+            .resolve_key(GRANTEE, OWNER, MODULE, Some("team/doc"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "DelegateKeyDeliveryInvalid");
+        assert!(error.to_string().contains("does not cover"));
+        assert_eq!(service.cache().entry_count(), 0);
+    }
+
+    // Covers: DWN-AUTH-001, DWN-AUTH-002
+    #[tokio::test]
+    async fn delegated_signed_permission_grant_is_rejected() {
+        let start: DateTime<Utc> = "2025-01-01T00:00:00Z".parse().unwrap();
+        let env = TestEnv::new(start, start + chrono::Duration::hours(5), Some(GRANT_PATH)).await;
+        let payload = env.payload(Some(GRANT_PATH), 35).await;
+        let entry = env.delivery_entry(&payload, DeliveryKind::Encrypted).await;
+        let delegation_scope = PermissionScope::Records(RecordsScope {
+            method: RecordsMethod::Write,
+            module: ENCRYPTION_MODULE_URI.to_string(),
+            selector: None,
+        });
+        let (delegation, _, _) = build_grant_message(
+            OWNER,
+            "did:example:impostor",
+            delegation_scope,
+            start,
+            start + chrono::Duration::hours(1),
+            true,
+        )
+        .await;
+        let grant_message = env.state.lock().unwrap().grant_message.clone().unwrap();
+        let delegated_grant =
+            attach_author_delegated_grant(grant_message, &delegation, "did:example:impostor").await;
+        {
+            let mut state = env.state.lock().unwrap();
+            state.delivery_entries = vec![entry];
+            state.grant_message = Some(delegated_grant);
+        }
+        let service = env.service();
+        let error = service
+            .resolve_key(GRANTEE, OWNER, MODULE, Some("team/doc"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "DelegateKeyNotFound");
+        assert_eq!(service.cache().entry_count(), 0);
     }
 }
