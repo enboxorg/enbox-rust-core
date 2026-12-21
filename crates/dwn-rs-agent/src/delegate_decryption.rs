@@ -283,7 +283,7 @@ impl DelegateDecryptionKey {
     }
 
     /// Derived X25519 private JWK for the target record path.
-    pub fn private_key_jwk(&self) -> &JWK {
+    pub(crate) fn private_key_jwk(&self) -> &JWK {
         &self.private_key_jwk
     }
 }
@@ -1119,7 +1119,7 @@ impl RecordKeySource for ResolvedRecordKeySource<'_> {
         _module_path: &'a str,
     ) -> RecordKeyFuture<'a, Vec<RecordDecryptionKey>> {
         let key_id = self.key.key_id.clone();
-        let private_key = self.key.private_key_jwk.clone();
+        let private_key = self.key.private_key_jwk().clone();
         Box::pin(async move {
             Ok(vec![RecordDecryptionKey {
                 key_id,
