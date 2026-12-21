@@ -382,6 +382,7 @@ pub async fn resolve_provider_registration_token(
     existing: Option<&RegistrationTokenData>,
     options: &TenantRegistrationOptions,
     now_ms: i64,
+    assert_active: &(dyn Fn() -> AgentIdentityResult<()> + Send + Sync),
 ) -> AgentIdentityResult<Option<RegistrationTokenData>> {
     let has_provider_auth = server_info
         .registration_requirements
@@ -409,9 +410,11 @@ pub async fn resolve_provider_registration_token(
         }
         if let (Some(refresh_url), Some(refresh_token)) = (&token.refresh_url, &token.refresh_token)
         {
+            assert_active()?;
             let mut refreshed = client
                 .refresh_registration_token(refresh_url, refresh_token)
                 .await?;
+            assert_active()?;
             if refreshed.token_url.is_empty() {
                 refreshed.token_url = if token.token_url.is_empty() {
                     provider.token_url.clone()
@@ -440,21 +443,25 @@ pub async fn resolve_provider_registration_token(
     })?;
     let state = new_provider_auth_state()?;
     let authorize_url = build_authorize_url(&provider.authorize_url, endpoint, &state)?;
+    assert_active()?;
     let authorization = callback(ProviderAuthParams {
         authorize_url,
         dwn_endpoint: endpoint.to_string(),
         state: state.clone(),
     })
     .await?;
+    assert_active()?;
     if !constant_time_eq(&authorization.state, &state) {
         return Err(AgentIdentityError::new(
             "ProviderAuthStateMismatch",
             "Provider auth state mismatch — possible CSRF attack.",
         ));
     }
+    assert_active()?;
     let mut exchanged = client
         .exchange_auth_code(&provider.token_url, &authorization.code, endpoint)
         .await?;
+    assert_active()?;
     if exchanged.token_url.is_empty() {
         exchanged.token_url = provider.token_url.clone();
     }
