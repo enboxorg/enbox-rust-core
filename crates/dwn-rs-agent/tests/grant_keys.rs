@@ -793,6 +793,110 @@ async fn missing_definition_returns_typed_error() {
 }
 
 #[tokio::test]
+// Covers: ENBOX-ENC-003
+async fn duplicate_module_definitions_are_last_wins() {
+    let fixture = fixture(true).await;
+    let mut no_roles = app_definition();
+    for rule_set in no_roles.structure.values_mut() {
+        rule_set.role = None;
+        rule_set.key_agreement = None;
+        rule_set.actions.clear();
+        for child in rule_set.rules.values_mut() {
+            child.role = None;
+            child.key_agreement = None;
+        }
+    }
+
+    let grant = fixture
+        .create_grant(read_scope(APP_MODULE, Some("thread")))
+        .await;
+    let records = fixture
+        .create_for(
+            vec![grant],
+            GranteeRootKey::PublicKey(x25519_jwk(36, None, false)),
+            vec![app_definition(), no_roles.clone()],
+        )
+        .await
+        .expect("last module definition wins");
+    let paths: Vec<_> = records
+        .iter()
+        .map(|record| tags_from_message(&record.message).module_path)
+        .collect();
+    assert_eq!(
+        paths,
+        vec![Some("thread".to_string())],
+        "later definition without keyed roles must replace the earlier one"
+    );
+
+    let grant = fixture
+        .permissions
+        .create_grant(CreateGrantParams {
+            store: true,
+            request_id: None,
+            author: OWNER.to_string(),
+            description: Some("second grant".to_string()),
+            date_expires: at("2025-02-01T00:00:00Z"),
+            granted_to: GRANTEE.to_string(),
+            scope: read_scope(APP_MODULE, Some("thread")),
+            delegated: true,
+            connect_session: None,
+        })
+        .await
+        .expect("second grant admitted")
+        .grant;
+    let records = fixture
+        .create_for(
+            vec![grant],
+            GranteeRootKey::PublicKey(x25519_jwk(37, None, false)),
+            vec![no_roles, app_definition()],
+        )
+        .await
+        .expect("last module definition wins");
+    let mut paths: Vec<_> = records
+        .iter()
+        .map(|record| tags_from_message(&record.message).module_path)
+        .collect();
+    paths.sort();
+    assert_eq!(
+        paths,
+        vec![Some("member".to_string()), Some("thread".to_string())],
+        "later definition with keyed roles must replace the earlier one"
+    );
+}
+
+#[tokio::test]
+// Covers: ENBOX-ENC-002
+async fn owner_root_key_is_resolved_only_for_an_eligible_scope() {
+    let fixture = fixture(true).await;
+    let ineligible = fixture
+        .create_grant(PermissionScope::Records(RecordsScope {
+            module: APP_MODULE.to_string(),
+            method: RecordsMethod::Delete,
+            selector: None,
+        }))
+        .await;
+    let mut value = serde_json::to_value(owner_document()).unwrap();
+    let object = value.as_object_mut().unwrap();
+    object.remove("keyAgreement");
+    object.remove("verificationMethod");
+    let owner_document: Document = serde_json::from_value(value).unwrap();
+
+    let records = fixture
+        .grant_key_api()
+        .create_grant_key_records_for_grants(CreateGrantKeyRecordsParams {
+            owner_did: OWNER.to_string(),
+            owner_document,
+            grantee_did: GRANTEE.to_string(),
+            grantee_root_key: GranteeRootKey::PublicKey(x25519_jwk(38, None, false)),
+            grants: vec![ineligible],
+            module_definitions: vec![],
+        })
+        .await
+        .expect("no eligible scope means the owner root key is not resolved");
+    assert!(records.is_empty());
+}
+
+#[tokio::test]
 // Covers: ENBOX-ENC-002
 async fn rejected_admission_is_a_typed_error() {
     let fixture = fixture(true).await;

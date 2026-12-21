@@ -168,23 +168,15 @@ impl GrantKeyApi {
         &self,
         params: CreateGrantKeyRecordsParams,
     ) -> Result<Vec<DataEncodedRecord>, GrantKeyCreationError> {
-        let root_key_id = key_agreement_root_key_id_for_document(
-            &params.owner_did,
-            &params.owner_document,
-            AgentIdentityError::module_agreement,
-            AgentIdentityError::module_x25519,
-        )
-        .map_err(GrantKeyCreationError::KeyManager)?;
         let target = resolve_delivery_target(&params.grantee_root_key)?;
         let now = (self.clock)();
         let mut definitions: BTreeMap<String, dwn_rs_core::modules::Definition> = BTreeMap::new();
         for definition in params.module_definitions {
-            definitions
-                .entry(definition.module.clone())
-                .or_insert(definition);
+            definitions.insert(definition.module.clone(), definition);
         }
 
         let mut records = Vec::new();
+        let mut root_key_id: Option<String> = None;
         for grant in &params.grants {
             let Some(eligible) = eligible_grant_scope(&grant.scope) else {
                 continue;
@@ -213,7 +205,21 @@ impl GrantKeyApi {
                 })?;
 
             for scope in scopes {
-                let payload = self.build_payload(&root_key_id, &grant.id, &scope).await?;
+                if root_key_id.is_none() {
+                    root_key_id = Some(
+                        key_agreement_root_key_id_for_document(
+                            &params.owner_did,
+                            &params.owner_document,
+                            AgentIdentityError::module_agreement,
+                            AgentIdentityError::module_x25519,
+                        )
+                        .map_err(GrantKeyCreationError::KeyManager)?,
+                    );
+                }
+                let root_key_id = root_key_id
+                    .as_deref()
+                    .expect("root key is resolved for an eligible scope");
+                let payload = self.build_payload(root_key_id, &grant.id, &scope).await?;
                 records.push(
                     self.create_record(
                         &params.owner_did,
