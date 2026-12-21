@@ -74,10 +74,13 @@ pub struct RetryEntry {
 /// Sync action deferred until the sync engine exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingSyncAction {
+    /// Removes a delegated session identity from sync options.
     RemoveIdentity {
         connected_did: String,
         delegate_did: String,
     },
+    /// Removes an owner (local) identity from sync options.
+    RemoveOwnerIdentity { connected_did: String },
 }
 
 /// Outcome of replacing the persisted session binding.
