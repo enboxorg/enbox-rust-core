@@ -29,7 +29,6 @@ pub struct RecordEncryptionKey {
 #[derive(Debug, Clone)]
 pub struct RecordDecryptionKey {
     /// Key id the envelope's `keyEncryption` entry must carry.
-    #[allow(dead_code)]
     pub key_id: String,
     /// Recipient private key the content encryption key is unwrapped with.
     pub private_key: JWK,
@@ -73,8 +72,12 @@ pub trait RecordKeySource: Send + Sync {
 
     /// Private JWK candidates to decrypt with for `module`/`module_path`.
     ///
-    /// `key_id` is reserved for selection by envelope `keyId`; owner sources
-    /// return the single key derived to the target scope.
+    /// `key_id` is the RFC 8037 thumbprint of the public half of the key
+    /// derived to the *target record's* full module path — the id the
+    /// envelope's `keyEncryption` entry carries. A source covering the scope
+    /// with a key derived at a different path (a delegate's delivered grant
+    /// key) derives down the remaining path before returning the candidate;
+    /// it does not return the delivered payload's own key id.
     fn decryption_keys<'a>(
         &'a self,
         module: &'a str,
@@ -131,7 +134,10 @@ pub fn encrypt_record<'a>(
     })
 }
 
-/// Decrypts `ciphertext` with the first key from `source`.
+/// Decrypts `ciphertext` with the first matching key from `source`.
+///
+/// Each candidate is matched to an envelope `keyEncryption` entry by its
+/// `keyId`; entries not named by a candidate are never tried.
 pub fn decrypt_record<'a>(
     source: &'a dyn RecordKeySource,
     module: &'a str,
@@ -144,13 +150,29 @@ pub fn decrypt_record<'a>(
             .decryption_keys(module, module_path)
             .await
             .map_err(RecordEncryptionError::KeySource)?;
-        let candidate = candidates
-            .into_iter()
-            .next()
-            .ok_or(RecordEncryptionError::NoMatchingKey)?;
-        encryption
-            .decrypt(&candidate.private_key, ciphertext)
-            .map_err(RecordEncryptionError::Decrypt)
+        let mut matched = false;
+        let mut last_error = None;
+        for candidate in &candidates {
+            let Some(index) = encryption
+                .key_encryption
+                .iter()
+                .position(|entry| entry.key_id() == candidate.key_id)
+            else {
+                continue;
+            };
+            matched = true;
+            match encryption.decrypt_with_key_encryption(index, &candidate.private_key, ciphertext)
+            {
+                Ok(plaintext) => return Ok(plaintext),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        if !matched {
+            return Err(RecordEncryptionError::NoMatchingKey);
+        }
+        Err(RecordEncryptionError::Decrypt(last_error.unwrap_or(
+            EncryptionError::MissingKeyEncryptionEntry { index: 0 },
+        )))
     })
 }
 
@@ -230,5 +252,143 @@ impl RecordKeySource for OwnerModuleKeySource {
                 private_key,
             }])
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ssi_jwk::JWK;
+
+    const MODULE: &str = "http://example.com/threads";
+    const MODULE_PATH: &str = "thread/doc";
+
+    fn keypair(seed: u8) -> (JWK, JWK, String) {
+        let private = crate::agent::x25519_private_jwk([seed; 32]);
+        let public = private.to_public();
+        let key_id = public.thumbprint().expect("thumbprint");
+        (private, public, key_id)
+    }
+
+    fn envelope(cek: &[u8], iv: &[u8], entries: Vec<(String, JWK)>) -> EncryptionEnvelope {
+        let key_encryption_inputs = entries
+            .into_iter()
+            .map(|(key_id, public_key)| KeyEncryptionInput::ModulePath {
+                algorithm: KeyAgreementAlgorithm::X25519HkdfSha256A256Kw,
+                key_id,
+                public_key,
+            })
+            .collect();
+        EncryptionEnvelope::build_encryption(&EncryptionInput {
+            algorithm: None,
+            key: cek.to_vec(),
+            initialization_vector: iv.to_vec(),
+            key_encryption_inputs,
+        })
+        .expect("envelope")
+    }
+
+    struct StaticSource {
+        candidates: Vec<RecordDecryptionKey>,
+    }
+
+    impl RecordKeySource for StaticSource {
+        fn encryption_key<'a>(
+            &'a self,
+            _module: &'a str,
+            _module_path: &'a str,
+        ) -> RecordKeyFuture<'a, RecordEncryptionKey> {
+            Box::pin(async move {
+                Err(AgentIdentityError::KeyManager {
+                    detail: "encryption unused in decryption tests".to_string(),
+                })
+            })
+        }
+
+        fn decryption_keys<'a>(
+            &'a self,
+            _module: &'a str,
+            _module_path: &'a str,
+        ) -> RecordKeyFuture<'a, Vec<RecordDecryptionKey>> {
+            Box::pin(async move { Ok(self.candidates.clone()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn decrypt_record_selects_matching_entry_by_key_id() {
+        let (target_private, target_public, target_id) = keypair(1);
+        let (_, other_public, other_id) = keypair(2);
+        let cek = [7_u8; 32];
+        let iv = [9_u8; 16];
+        let plaintext = b"owner payload".to_vec();
+        let encryption = envelope(
+            &cek,
+            &iv,
+            vec![(other_id, other_public), (target_id.clone(), target_public)],
+        );
+        let ciphertext = EncryptionEnvelope::ctr_encrypt(&cek, &iv, &plaintext).expect("encrypt");
+        let source = StaticSource {
+            candidates: vec![RecordDecryptionKey {
+                key_id: target_id,
+                private_key: target_private,
+            }],
+        };
+
+        let decrypted = decrypt_record(&source, MODULE, MODULE_PATH, &encryption, &ciphertext)
+            .await
+            .expect("matching entry at index 1 must decrypt");
+        assert_eq!(decrypted, plaintext);
+    }
+
+    #[tokio::test]
+    async fn decrypt_record_returns_no_matching_key_when_envelope_has_no_entry_for_key() {
+        let (target_private, _, target_id) = keypair(1);
+        let (_, other_public, other_id) = keypair(2);
+        let cek = [3_u8; 32];
+        let iv = [5_u8; 16];
+        let encryption = envelope(&cek, &iv, vec![(other_id, other_public)]);
+        let ciphertext = EncryptionEnvelope::ctr_encrypt(&cek, &iv, b"payload").expect("encrypt");
+        let source = StaticSource {
+            candidates: vec![RecordDecryptionKey {
+                key_id: target_id,
+                private_key: target_private,
+            }],
+        };
+
+        let error = decrypt_record(&source, MODULE, MODULE_PATH, &encryption, &ciphertext)
+            .await
+            .expect_err("no envelope entry carries the candidate key id");
+        assert!(
+            matches!(error, RecordEncryptionError::NoMatchingKey),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn decrypt_record_returns_decrypt_error_when_matching_entry_uses_wrong_key() {
+        let (target_private, target_public, target_id) = keypair(1);
+        let (_, other_public, other_id) = keypair(2);
+        let cek = [11_u8; 32];
+        let iv = [13_u8; 16];
+        let encryption = envelope(
+            &cek,
+            &iv,
+            vec![(other_id, target_public), (target_id.clone(), other_public)],
+        );
+        let ciphertext = EncryptionEnvelope::ctr_encrypt(&cek, &iv, b"payload").expect("encrypt");
+        let source = StaticSource {
+            candidates: vec![RecordDecryptionKey {
+                key_id: target_id,
+                private_key: target_private,
+            }],
+        };
+
+        let error = decrypt_record(&source, MODULE, MODULE_PATH, &encryption, &ciphertext)
+            .await
+            .expect_err("matching entry is wrapped to another key");
+        assert!(
+            matches!(error, RecordEncryptionError::Decrypt(_)),
+            "{error:?}"
+        );
     }
 }
