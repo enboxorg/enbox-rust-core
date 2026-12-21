@@ -4179,7 +4179,7 @@ mod tests {
         client.set_refresh_result(registration_token(
             "fresh-token",
             Some(Utc::now().timestamp_millis() + 60_000),
-            Some("fresh-refresh"),
+            None,
         ));
         let manager = registration_manager(&fixture, client.clone(), Some(store.clone())).await;
         let result = manager
@@ -4212,6 +4212,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(stored[&endpoint].registration_token, "fresh-token");
+        assert_eq!(
+            stored[&endpoint].refresh_token.as_deref(),
+            Some("old-refresh")
+        );
         assert_eq!(stored[&endpoint].token_url, "https://auth.example/token");
         assert_eq!(
             stored[&endpoint].refresh_url.as_deref(),
