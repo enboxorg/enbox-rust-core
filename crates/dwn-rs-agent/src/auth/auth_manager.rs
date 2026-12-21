@@ -142,6 +142,8 @@ pub enum AuthManagerError {
     RemoteGrants(AgentIdentityError),
     #[error("AuthManagerRemoteGrantsUnavailable: {detail}")]
     RemoteGrantsUnavailable { detail: String },
+    #[error("AuthManagerRemoteGrantsCancelled: {detail}")]
+    RemoteGrantsCancelled { detail: String },
     #[error(transparent)]
     Session(#[from] SessionError),
     #[error(transparent)]
@@ -178,6 +180,7 @@ impl AuthManagerError {
             Self::RegistrationUnavailable { .. } => "AuthManagerRegistrationUnavailable",
             Self::RemoteGrants(error) => error.code(),
             Self::RemoteGrantsUnavailable { .. } => "AuthManagerRemoteGrantsUnavailable",
+            Self::RemoteGrantsCancelled { .. } => "AuthManagerRemoteGrantsCancelled",
             Self::Session(error) => error.code(),
             Self::Vault(error) => error.code(),
             Self::Storage(error) => error.code(),
@@ -397,6 +400,54 @@ impl RemoteGrantFlight {
 struct RemoteGrantSyncState {
     in_flight: Option<(u64, Arc<RemoteGrantFlight>)>,
     last: Option<(u64, i64)>,
+}
+
+struct RemoteGrantFlightGuard {
+    state: Arc<Mutex<RemoteGrantSyncState>>,
+    generation: u64,
+    flight: Arc<RemoteGrantFlight>,
+    completed: bool,
+}
+
+impl RemoteGrantFlightGuard {
+    fn new(
+        state: Arc<Mutex<RemoteGrantSyncState>>,
+        generation: u64,
+        flight: Arc<RemoteGrantFlight>,
+    ) -> Self {
+        Self {
+            state,
+            generation,
+            flight,
+            completed: false,
+        }
+    }
+
+    fn complete(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for RemoteGrantFlightGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        self.flight
+            .publish(Err(AuthManagerError::RemoteGrantsCancelled {
+                detail: "remote grant sync was cancelled".to_string(),
+            }));
+        let mut state = lock_unpoisoned(&self.state);
+        if state
+            .in_flight
+            .as_ref()
+            .is_some_and(|(in_flight_generation, in_flight)| {
+                *in_flight_generation == self.generation && Arc::ptr_eq(in_flight, &self.flight)
+            })
+        {
+            state.in_flight = None;
+        }
+    }
 }
 
 /// Headless auth manager.
@@ -1537,10 +1588,13 @@ impl AuthManager {
             break 'sync new_flight.unwrap();
         };
 
+        let mut flight_guard =
+            RemoteGrantFlightGuard::new(self.remote_grant_sync.clone(), generation, flight.clone());
         let result = self
             .run_remote_grant_sync(&session, &connected, &delegate)
             .await;
         flight.publish(result.clone());
+        flight_guard.complete();
         {
             let mut state = lock_unpoisoned(&self.remote_grant_sync);
             if state
@@ -2129,6 +2183,7 @@ mod tests {
     use serde_json::json;
     use std::sync::atomic::{AtomicI64, AtomicUsize};
     use std::sync::Arc;
+    use std::time::Duration;
     use tokio::sync::Notify;
 
     use crate::agent::RECOVERY_PHRASE;
@@ -4817,6 +4872,47 @@ mod tests {
         assert_eq!(forced.imported_count, 1);
         assert_eq!(source.fetch_remote_calls(), 3);
         assert_eq!(source.import_calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn sync_remote_grants_clears_in_flight_after_cancellation_and_resyncs() {
+        let fixture = fixture_with_vault(true).await;
+        add_delegate_identity(&fixture).await;
+        let (clock, _time) = fixed_clock(1_700_000_000_000);
+        let future = at_millis(1_700_000_060_000);
+        let remote = vec![test_grant(
+            "grant-a",
+            "did:example:owner",
+            "did:example:delegate",
+            test_scope(Some("https://module.example/notes")),
+            future,
+            Some("e30"),
+        )];
+        let (source, entered, _release) = MockGrantSource::gated(remote, Vec::new());
+        let source = Arc::new(source);
+        let manager =
+            Arc::new(delegated_manager(&fixture, Some(source.clone()), None, clock).await);
+        let first = {
+            let manager = manager.clone();
+            tokio::spawn(async move {
+                manager
+                    .sync_remote_grants(SyncRemoteGrantsOptions::default())
+                    .await
+            })
+        };
+        entered.notified().await;
+        first.abort();
+        let _ = first.await;
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            manager.sync_remote_grants(SyncRemoteGrantsOptions::default()),
+        )
+        .await
+        .expect("cancelled flight must not block later syncs")
+        .unwrap();
+        assert_eq!(result.imported_count, 1);
+        assert_eq!(source.fetch_remote_calls(), 2);
+        assert_eq!(source.import_calls(), 1);
     }
 
     #[tokio::test]
