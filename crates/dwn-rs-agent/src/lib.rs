@@ -10,8 +10,9 @@
 //! - [`agent`] owns agent identity and the vault key lifecycle (BIP-39
 //!   derivation, portable DIDs, the password vault, key manager and
 //!   secret-store traits).
-//! - [`auth`] owns tenant registration/setup and the legacy
-//!   connect/delegate-grant helpers.
+//! - [`auth`] owns headless auth primitives (password providers, auth
+//!   storage, persisted session/revocation state, local identity discovery),
+//!   tenant registration/setup, and the legacy connect/delegate-grant helpers.
 //! - [`stores`] owns the DWN-backed agent stores for identities, portable
 //!   DIDs, private keys, and generic agent data. Records are governed by the
 //!   built-in store modules and every mutation passes through DWN admission.
