@@ -209,14 +209,14 @@ impl OwnerModuleKeySource {
     }
 
     /// Owner derivation path for `module` at `module_path`.
+    ///
+    /// An empty `module_path` contributes no segments; otherwise the path is
+    /// split as written, keeping empty segments.
     pub fn derivation_path(module: &str, module_path: &str) -> Vec<String> {
         let mut path = vec!["modulePath".to_string(), module.to_string()];
-        path.extend(
-            module_path
-                .split('/')
-                .filter(|segment| !segment.is_empty())
-                .map(ToString::to_string),
-        );
+        if !module_path.is_empty() {
+            path.extend(module_path.split('/').map(ToString::to_string));
+        }
         path
     }
 }
@@ -278,6 +278,117 @@ mod tests {
 
     const MODULE: &str = "http://example.com/threads";
     const MODULE_PATH: &str = "thread/doc";
+
+    #[derive(Clone, Default)]
+    struct RecordingKeyManager {
+        paths: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
+    }
+
+    impl RecordingKeyManager {
+        fn take_path(&self) -> Vec<String> {
+            self.paths
+                .lock()
+                .expect("paths lock")
+                .pop()
+                .expect("derivation path recorded")
+        }
+    }
+
+    impl AgentKeyManager for RecordingKeyManager {
+        fn import_private_jwk<'a>(
+            &'a self,
+            _jwk: JWK,
+        ) -> crate::agent::AgentIdentityFuture<'a, String> {
+            Box::pin(async { Ok("did:example:owner#enc".to_string()) })
+        }
+
+        fn export_private_jwk<'a>(
+            &'a self,
+            _key_uri: &'a str,
+        ) -> crate::agent::AgentIdentityFuture<'a, Option<JWK>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn public_jwk<'a>(
+            &'a self,
+            _key_uri: &'a str,
+        ) -> crate::agent::AgentIdentityFuture<'a, Option<JWK>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn derive_private_jwk<'a>(
+            &'a self,
+            _key_uri: &'a str,
+            derivation_path: Vec<String>,
+        ) -> crate::agent::AgentIdentityFuture<'a, JWK> {
+            self.paths.lock().expect("paths lock").push(derivation_path);
+            Box::pin(async { Ok(crate::agent::x25519_private_jwk([5; 32])) })
+        }
+
+        fn delete_key<'a>(
+            &'a self,
+            _key_uri: &'a str,
+        ) -> crate::agent::AgentIdentityFuture<'a, bool> {
+            Box::pin(async { Ok(false) })
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_source_path_matches_grant_key_payload_path() {
+        use dwn_rs_core::encryption::resolution::{GrantKeyPayload, KeyMaterial, PayloadScope};
+
+        let module_path = "thread//doc/";
+        let expected = vec![
+            "modulePath".to_string(),
+            MODULE.to_string(),
+            "thread".to_string(),
+            String::new(),
+            "doc".to_string(),
+            String::new(),
+        ];
+        assert_eq!(
+            OwnerModuleKeySource::derivation_path(MODULE, module_path),
+            expected
+        );
+        assert_eq!(
+            OwnerModuleKeySource::derivation_path(MODULE, ""),
+            vec!["modulePath".to_string(), MODULE.to_string()]
+        );
+
+        let manager = RecordingKeyManager::default();
+        let source = OwnerModuleKeySource::new(
+            Arc::new(manager.clone()),
+            "did:example:owner#enc".to_string(),
+        );
+        let key = source
+            .encryption_key(MODULE, module_path)
+            .await
+            .expect("owner derived key");
+        let owner_path = manager.take_path();
+
+        let mut payload_path = vec!["modulePath".to_string(), MODULE.to_string()];
+        payload_path.extend(module_path.split('/').map(ToString::to_string));
+        let payload = GrantKeyPayload {
+            grant_id: "grant-1".to_string(),
+            scope: PayloadScope {
+                scheme: "modulePath".to_string(),
+                module: MODULE.to_string(),
+                module_path: Some(module_path.to_string()),
+            },
+            key_material: KeyMaterial {
+                algorithm: "X25519-HKDF-SHA256+A256KW".to_string(),
+                derivation_scheme: "modulePath".to_string(),
+                key_id: key.key_id.clone(),
+                derivation_path: payload_path,
+                public_key_jwk: key.public_key.clone(),
+                private_key_jwk: crate::agent::x25519_private_jwk([5; 32]),
+            },
+        };
+        assert_eq!(
+            owner_path, payload.key_material.derivation_path,
+            "owner-derived key and grant-key payload must agree on the derivation path"
+        );
+    }
 
     fn keypair(seed: u8) -> (JWK, JWK, String) {
         let private = crate::agent::x25519_private_jwk([seed; 32]);
