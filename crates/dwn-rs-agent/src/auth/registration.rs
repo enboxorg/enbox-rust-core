@@ -361,6 +361,19 @@ pub fn build_authorize_url(
     Ok(url.to_string())
 }
 
+fn constant_time_eq(left: &str, right: &str) -> bool {
+    let left = left.as_bytes();
+    let right = right.as_bytes();
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (left_byte, right_byte) in left.iter().zip(right) {
+        difference |= left_byte ^ right_byte;
+    }
+    difference == 0
+}
+
 /// Resolves a provider-auth registration token for `endpoint`.
 pub async fn resolve_provider_registration_token(
     client: &dyn TenantRegistrationClient,
@@ -406,6 +419,9 @@ pub async fn resolve_provider_registration_token(
                     token.token_url.clone()
                 };
             }
+            if refreshed.refresh_token.is_none() {
+                refreshed.refresh_token = token.refresh_token.clone();
+            }
             if refreshed.refresh_url.is_none() {
                 refreshed.refresh_url = token.refresh_url.clone();
             }
@@ -430,7 +446,7 @@ pub async fn resolve_provider_registration_token(
         state: state.clone(),
     })
     .await?;
-    if authorization.state != state {
+    if !constant_time_eq(&authorization.state, &state) {
         return Err(AgentIdentityError::new(
             "ProviderAuthStateMismatch",
             "Provider auth state mismatch — possible CSRF attack.",
@@ -530,6 +546,14 @@ mod tests {
             Some("http://127.0.0.1:55500")
         );
         assert_eq!(pairs.get("state").unwrap().matches("old").count(), 0);
+    }
+
+    #[test]
+    fn csrf_state_comparison_requires_an_exact_match() {
+        assert!(constant_time_eq("state-value", "state-value"));
+        assert!(!constant_time_eq("state-value", "state-valuE"));
+        assert!(!constant_time_eq("state-value", "state-valu"));
+        assert!(!constant_time_eq("", "state"));
     }
 
     #[test]
