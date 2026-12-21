@@ -846,8 +846,8 @@ impl DelegateDecryption {
             }
         };
 
-        parse_grant_key_payload(&plaintext).map_err(|error| DelegateDecryptError::InvalidDelivery {
-            detail: format!("invalid grant-key payload: {error}"),
+        parse_grant_key_payload(&plaintext).map_err(|_| DelegateDecryptError::InvalidDelivery {
+            detail: "invalid grant-key payload".to_string(),
         })
     }
 
@@ -2004,7 +2004,35 @@ mod tests {
             author: &str,
             delegation: Option<(&str, &JsonValue)>,
         ) -> JsonValue {
-            let payload_bytes = payload_to_json(payload);
+            self.delivery_entry_with_author_and_bytes(payload, kind, author, delegation, None)
+                .await
+        }
+
+        async fn delivery_entry_with_payload_bytes(
+            &self,
+            payload: &GrantKeyPayload,
+            payload_bytes: Vec<u8>,
+            kind: DeliveryKind,
+        ) -> JsonValue {
+            self.delivery_entry_with_author_and_bytes(
+                payload,
+                kind,
+                OWNER,
+                None,
+                Some(payload_bytes),
+            )
+            .await
+        }
+
+        async fn delivery_entry_with_author_and_bytes(
+            &self,
+            payload: &GrantKeyPayload,
+            kind: DeliveryKind,
+            author: &str,
+            delegation: Option<(&str, &JsonValue)>,
+            payload_bytes: Option<Vec<u8>>,
+        ) -> JsonValue {
+            let payload_bytes = payload_bytes.unwrap_or_else(|| payload_to_json(payload));
             let (data_bytes, encryption) = match kind {
                 DeliveryKind::Encrypted => {
                     let path = vec![
@@ -3156,6 +3184,33 @@ mod tests {
                 1
             );
         }
+    }
+
+    // Covers: ENBOX-ENC-002
+    #[tokio::test]
+    async fn malformed_grant_key_payload_error_does_not_echo_private_material() {
+        let start: DateTime<Utc> = "2025-01-01T00:00:00Z".parse().unwrap();
+        let env = TestEnv::new(start, start + chrono::Duration::hours(5), Some(GRANT_PATH)).await;
+        let payload = env.payload(Some(GRANT_PATH), 38).await;
+        let mut payload_json = serde_json::from_slice::<JsonValue>(&payload_to_json(&payload))
+            .expect("valid payload json");
+        payload_json["keyMaterial"]["privateKeyJwk"] =
+            json!("SECRET_D_SENTINEL_PRIVATE_KEY_MATERIAL");
+        let malformed_bytes = serde_json::to_vec(&payload_json).unwrap();
+        let entry = env
+            .delivery_entry_with_payload_bytes(&payload, malformed_bytes, DeliveryKind::Encrypted)
+            .await;
+        env.state.lock().unwrap().delivery_entries = vec![entry];
+        let service = env.service();
+        let error = service
+            .resolve_key(GRANTEE, OWNER, MODULE, Some("team/doc"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "DelegateKeyDeliveryInvalid");
+        let rendered = error.to_string();
+        assert!(!rendered.contains("SECRET_D_SENTINEL_PRIVATE_KEY_MATERIAL"));
+        assert!(!rendered.contains("privateKeyJwk"));
+        assert_eq!(service.cache().entry_count(), 0);
     }
 
     // Covers: DWN-AUTH-001, DWN-AUTH-002
