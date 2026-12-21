@@ -436,13 +436,37 @@ async fn embedded_control_grant(
     module_path: &str,
     timestamp: &str,
 ) -> (String, serde_json::Value) {
+    embedded_control_grant_with(
+        grantor,
+        grantor_signer,
+        grantee,
+        method,
+        CONTROL_MODULE,
+        module_path,
+        "2099-01-01T00:00:00.000000Z",
+        timestamp,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn embedded_control_grant_with(
+    grantor: &str,
+    grantor_signer: PrivateJwkSigner,
+    grantee: &str,
+    method: &str,
+    module: &str,
+    module_path: &str,
+    expires: &str,
+    timestamp: &str,
+) -> (String, serde_json::Value) {
     let data = Bytes::from(
         serde_json::to_vec(&json!({
-            "dateExpires": "2099-01-01T00:00:00.000000Z",
+            "dateExpires": expires,
             "scope": {
                 "interface": "Records",
                 "method": method,
-                "module": CONTROL_MODULE,
+                "module": module,
                 "modulePath": module_path
             },
             "delegated": true
@@ -457,7 +481,7 @@ async fn embedded_control_grant(
         recipient: Some(grantee.to_string()),
         tags: Some(MapValue::from([(
             "module".to_string(),
-            Value::String(CONTROL_MODULE.to_string()),
+            Value::String(module.to_string()),
         )])),
         data_cid: generate_dag_pb_cid_from_bytes(&data).to_string(),
         data_size: data.len() as u64,
@@ -469,6 +493,37 @@ async fn embedded_control_grant(
     let mut embedded = grant;
     embedded["encodedData"] = json!(URL_SAFE_NO_PAD.encode(&data));
     (grant_id, embedded)
+}
+
+/// Stores a revocation of an embedded delegated grant directly, since the
+/// embedded grant is not itself retained as a stored record.
+async fn revoke_embedded_grant_directly(fixture: &ControlFixture, grant_id: &str, timestamp: &str) {
+    let revoke_data = Bytes::from_static(br#"{"description":"revoke"}"#);
+    let revocation = signed_write_message(WriteSpec {
+        author: CONTROL_TENANT.to_string(),
+        module: permissions::PERMISSIONS_MODULE_URI.to_string(),
+        module_path: permissions::PERMISSIONS_REVOCATION_PATH.to_string(),
+        parent_id: Some(grant_id.to_string()),
+        parent_context_id: Some(grant_id.to_string()),
+        tags: Some(MapValue::from([(
+            "module".to_string(),
+            Value::String(CONTROL_MODULE.to_string()),
+        )])),
+        data_cid: generate_dag_pb_cid_from_bytes(&revoke_data).to_string(),
+        data_size: revoke_data.len() as u64,
+        data_format: "application/json".to_string(),
+        ..WriteSpec::new(timestamp)
+    })
+    .await;
+    let message: Message<Descriptor> = serde_json::from_value(revocation).unwrap();
+    let indexes =
+        crate::handlers::records::common::records_write_indexes(&message, CONTROL_TENANT, true)
+            .unwrap();
+    fixture
+        .message_store
+        .put(CONTROL_TENANT, message, indexes)
+        .await
+        .unwrap();
 }
 
 /// Attaches an embedded author-delegated grant, re-signing with the existing

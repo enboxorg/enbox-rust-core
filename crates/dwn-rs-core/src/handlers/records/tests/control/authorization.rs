@@ -865,3 +865,234 @@ async fn a_missing_module_is_not_reported_as_an_invalid_role() {
         "a missing module must never license destroying the record"
     );
 }
+
+// Covers: DWN-AUTH-004, DWN-AUTH-002, ENBOX-ENC-001
+// A delegated grant whose window has expired, or which was revoked before the
+// message timestamp, cannot authorize a control write even when its grantor is
+// the tenant.
+#[tokio::test]
+async fn revoked_and_expired_delegated_grants_cannot_write_control_records() {
+    const DELEGATE: &str = "did:example:carol";
+    let fixture = control_fixture().await;
+    let key_id = fixture.audience_key_id.clone();
+    let data = audience_payload("member", "", &key_id, &fixture.seal_key_id);
+
+    let (revoked_grant_id, revoked_grant) = embedded_control_grant(
+        CONTROL_TENANT,
+        test_signer(),
+        DELEGATE,
+        "Write",
+        "member",
+        "2025-01-01T00:00:10.000000Z",
+    )
+    .await;
+    revoke_embedded_grant_directly(&fixture, &revoked_grant_id, "2025-01-01T00:00:30.000000Z")
+        .await;
+    let write = control_write(
+        AUDIENCE_PATH,
+        audience_tags("member", "", &key_id),
+        &data,
+        "2025-01-01T00:01:00.000000Z",
+        |spec| {
+            spec.author = CONTROL_TENANT.to_string();
+            spec.signer = signer_for(DELEGATE);
+        },
+    )
+    .await;
+    let write = attach_author_delegated_grant(write, &revoked_grant, signer_for(DELEGATE)).await;
+    let reply = fixture
+        .handler
+        .run(CONTROL_TENANT, &write, Some(data.clone()))
+        .await;
+    assert_eq!(
+        reply.status.code, 401,
+        "a revoked delegated grant must not write: {}",
+        reply.status.detail
+    );
+    assert!(
+        reply.status.detail.contains("revoked"),
+        "rejection must name revocation: {}",
+        reply.status.detail
+    );
+
+    let (_, expired_grant) = embedded_control_grant_with(
+        CONTROL_TENANT,
+        test_signer(),
+        DELEGATE,
+        "Write",
+        CONTROL_MODULE,
+        "member",
+        "2025-01-01T00:00:30.000000Z",
+        "2025-01-01T00:00:10.000000Z",
+    )
+    .await;
+    let write = control_write(
+        AUDIENCE_PATH,
+        audience_tags("member", "", &key_id),
+        &data,
+        "2025-01-01T00:02:00.000000Z",
+        |spec| {
+            spec.author = CONTROL_TENANT.to_string();
+            spec.signer = signer_for(DELEGATE);
+        },
+    )
+    .await;
+    let write = attach_author_delegated_grant(write, &expired_grant, signer_for(DELEGATE)).await;
+    let reply = fixture
+        .handler
+        .run(CONTROL_TENANT, &write, Some(data))
+        .await;
+    assert_eq!(
+        reply.status.code, 401,
+        "an expired delegated grant must not write: {}",
+        reply.status.detail
+    );
+    assert!(
+        reply.status.detail.contains("expired"),
+        "rejection must name expiry: {}",
+        reply.status.detail
+    );
+}
+
+// Covers: DWN-AUTH-002, ENBOX-ENC-001, ENBOX-ENC-005
+// A delegated grant scoped to another module URI must not cover the role even
+// when its modulePath matches the role path exactly.
+#[tokio::test]
+async fn delegated_grant_for_another_module_cannot_write_control_records() {
+    const DELEGATE: &str = "did:example:carol";
+    let fixture = control_fixture().await;
+    let key_id = fixture.audience_key_id.clone();
+    let data = audience_payload("member", "", &key_id, &fixture.seal_key_id);
+    let (_, wrong_module_grant) = embedded_control_grant_with(
+        CONTROL_TENANT,
+        test_signer(),
+        DELEGATE,
+        "Write",
+        "http://example.com/other-module",
+        "member",
+        "2099-01-01T00:00:00.000000Z",
+        "2025-01-01T00:00:10.000000Z",
+    )
+    .await;
+    let write = control_write(
+        AUDIENCE_PATH,
+        audience_tags("member", "", &key_id),
+        &data,
+        "2025-01-01T00:01:00.000000Z",
+        |spec| {
+            spec.author = CONTROL_TENANT.to_string();
+            spec.signer = signer_for(DELEGATE);
+        },
+    )
+    .await;
+    let write =
+        attach_author_delegated_grant(write, &wrong_module_grant, signer_for(DELEGATE)).await;
+    let reply = fixture
+        .handler
+        .run(CONTROL_TENANT, &write, Some(data))
+        .await;
+    assert_eq!(
+        reply.status.code, 401,
+        "a delegated grant for another module must not write: {}",
+        reply.status.detail
+    );
+    assert!(
+        reply
+            .status
+            .detail
+            .contains("a delegated grant for a control record must cover"),
+        "{}",
+        reply.status.detail
+    );
+}
+
+// Covers: DWN-AUTH-002, ENBOX-ENC-005
+// Holding the target role does not make its grantor a role creator: the role's
+// rule set must actually allow that grantor to create the role.
+#[tokio::test]
+async fn role_holder_without_create_action_cannot_write_through_delegated_grant() {
+    const AUTHOR: &str = "did:example:bob";
+    const DELEGATE: &str = "did:example:carol";
+    let fixture = control_fixture().await;
+    grant_member_role(
+        &fixture.message_store,
+        AUTHOR,
+        "2025-01-01T00:00:20.000000Z",
+    )
+    .await;
+    let key_id = fixture.audience_key_id.clone();
+    let data = audience_payload("member", "", &key_id, &fixture.seal_key_id);
+    let (_, delegated) = embedded_control_grant(
+        AUTHOR,
+        bob_signer(),
+        DELEGATE,
+        "Write",
+        "member",
+        "2025-01-01T00:00:10.000000Z",
+    )
+    .await;
+    let write = control_write(
+        AUDIENCE_PATH,
+        audience_tags("member", "", &key_id),
+        &data,
+        "2025-01-01T00:01:00.000000Z",
+        |spec| {
+            spec.author = AUTHOR.to_string();
+            spec.signer = signer_for(DELEGATE);
+        },
+    )
+    .await;
+    let write = attach_author_delegated_grant(write, &delegated, signer_for(DELEGATE)).await;
+    let reply = fixture
+        .handler
+        .run(CONTROL_TENANT, &write, Some(data.clone()))
+        .await;
+    assert_eq!(
+        reply.status.code, 401,
+        "holding the role must not imply role-create authority: {}",
+        reply.status.detail
+    );
+
+    let mut definition = control_definition();
+    definition.types.insert(
+        "creator".to_string(),
+        Type {
+            schema: None,
+            data_formats: None,
+            encryption_required: None,
+        },
+    );
+    definition.structure.insert(
+        "creator".to_string(),
+        RuleSet {
+            role: Some(true),
+            ..Default::default()
+        },
+    );
+    definition.structure.get_mut("member").unwrap().actions = vec![Action::Role(ActionRole {
+        role: "creator".to_string(),
+        can: vec![Can::Create],
+    })];
+    reconfigure(&fixture, definition, "2025-01-01T00:00:40.000000Z").await;
+    let write = control_write(
+        AUDIENCE_PATH,
+        audience_tags("member", "", &key_id),
+        &data,
+        "2025-01-01T00:02:00.000000Z",
+        |spec| {
+            spec.author = AUTHOR.to_string();
+            spec.signer = signer_for(DELEGATE);
+        },
+    )
+    .await;
+    let write = attach_author_delegated_grant(write, &delegated, signer_for(DELEGATE)).await;
+    let reply = fixture
+        .handler
+        .run(CONTROL_TENANT, &write, Some(data))
+        .await;
+    assert_eq!(
+        reply.status.code, 401,
+        "a non-creator role must not write through a delegated grant: {}",
+        reply.status.detail
+    );
+}

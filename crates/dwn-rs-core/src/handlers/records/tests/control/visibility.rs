@@ -1463,3 +1463,242 @@ async fn delegated_delivery_reads_follow_grant_party_and_tenant_grant_scope() {
         reply.status.detail
     );
 }
+
+// Covers: DWN-AUTH-004, DWN-AUTH-002, ENBOX-ENC-005
+// An expired or revoked delegated grant cannot enumerate audiences through a
+// collection request, even when its grantor is the tenant.
+#[tokio::test]
+async fn revoked_and_expired_delegated_grants_cannot_enumerate_audiences() {
+    const DELEGATE: &str = "did:example:carol";
+    let (fixture, _record_id, _key_id) = audience_read_fixture().await;
+    let resolver = Arc::new(control_resolver(&[CONTROL_TENANT, DELEGATE]));
+    let query_handler = RecordsQueryHandler::new(fixture.message_store.clone(), Some(resolver));
+    let broad_filter = json!({
+        "module": CONTROL_MODULE,
+        "modulePath": AUDIENCE_PATH,
+    });
+
+    let (revoked_grant_id, revoked_grant) = embedded_control_grant(
+        CONTROL_TENANT,
+        test_signer(),
+        DELEGATE,
+        "Read",
+        "member",
+        "2025-01-01T00:00:10.000000Z",
+    )
+    .await;
+    revoke_embedded_grant_directly(&fixture, &revoked_grant_id, "2025-01-01T00:00:30.000000Z")
+        .await;
+    let query = signed_control_read_request(
+        unsigned_query_message(broad_filter.clone()),
+        signer_for(DELEGATE),
+        Some(&revoked_grant),
+        None,
+        None,
+    )
+    .await;
+    let reply = query_handler.run(CONTROL_TENANT, &query, None).await;
+    assert_eq!(
+        reply.status.code, 401,
+        "a revoked delegated grant must not enumerate: {}",
+        reply.status.detail
+    );
+    assert!(
+        reply.status.detail.contains("revoked"),
+        "rejection must name revocation: {}",
+        reply.status.detail
+    );
+    assert_eq!(reply.reply.entries.as_ref().map(Vec::len).unwrap_or(0), 0);
+
+    let (_, expired_grant) = embedded_control_grant_with(
+        CONTROL_TENANT,
+        test_signer(),
+        DELEGATE,
+        "Read",
+        CONTROL_MODULE,
+        "member",
+        "2025-01-01T00:00:30.000000Z",
+        "2025-01-01T00:00:10.000000Z",
+    )
+    .await;
+    let query = signed_control_read_request(
+        unsigned_query_message(broad_filter),
+        signer_for(DELEGATE),
+        Some(&expired_grant),
+        None,
+        None,
+    )
+    .await;
+    let reply = query_handler.run(CONTROL_TENANT, &query, None).await;
+    assert_eq!(
+        reply.status.code, 401,
+        "an expired delegated grant must not enumerate: {}",
+        reply.status.detail
+    );
+    assert!(
+        reply.status.detail.contains("expired"),
+        "rejection must name expiry: {}",
+        reply.status.detail
+    );
+    assert_eq!(reply.reply.entries.as_ref().map(Vec::len).unwrap_or(0), 0);
+}
+
+// Covers: DWN-AUTH-002, ENBOX-ENC-005
+// A delegated grant scoped to another module URI must not enumerate the
+// tenant's audiences even when its modulePath matches the role path.
+#[tokio::test]
+async fn delegated_grant_for_another_module_cannot_enumerate_audiences() {
+    const DELEGATE: &str = "did:example:carol";
+    let (fixture, _record_id, _key_id) = audience_read_fixture().await;
+    let resolver = Arc::new(control_resolver(&[CONTROL_TENANT, DELEGATE]));
+    let (_, wrong_module_grant) = embedded_control_grant_with(
+        CONTROL_TENANT,
+        test_signer(),
+        DELEGATE,
+        "Read",
+        "http://example.com/other-module",
+        "member",
+        "2099-01-01T00:00:00.000000Z",
+        "2025-01-01T00:00:10.000000Z",
+    )
+    .await;
+    let broad_filter = json!({
+        "module": CONTROL_MODULE,
+        "modulePath": AUDIENCE_PATH,
+    });
+
+    let reader = RecordsReadHandler::new(
+        fixture.message_store.clone(),
+        TestDataStore::default(),
+        Some(resolver.clone()),
+    );
+    let read = signed_control_read_request(
+        unsigned_read_message(broad_filter.clone()),
+        signer_for(DELEGATE),
+        Some(&wrong_module_grant),
+        None,
+        None,
+    )
+    .await;
+    let reply = reader.run(CONTROL_TENANT, &read, None).await;
+    assert_eq!(
+        reply.status.code, 404,
+        "a delegated grant for another module must not enumerate: {}",
+        reply.status.detail
+    );
+
+    let query_handler = RecordsQueryHandler::new(fixture.message_store.clone(), Some(resolver));
+    let query = signed_control_read_request(
+        unsigned_query_message(broad_filter),
+        signer_for(DELEGATE),
+        Some(&wrong_module_grant),
+        None,
+        None,
+    )
+    .await;
+    let reply = query_handler.run(CONTROL_TENANT, &query, None).await;
+    assert_eq!(reply.status.code, 200, "{}", reply.status.detail);
+    assert_eq!(reply.reply.entries.as_ref().map(Vec::len).unwrap_or(0), 0);
+}
+
+// Covers: DWN-AUTH-002, ENBOX-ENC-005
+// A grantor that holds the role but whose role path actions do not permit it
+// to create the role cannot enumerate through a delegated grant.
+#[tokio::test]
+async fn role_holder_without_create_action_cannot_enumerate_through_delegated_grant() {
+    const AUTHOR: &str = "did:example:bob";
+    const DELEGATE: &str = "did:example:carol";
+    let (fixture, _record_id, _key_id) = audience_read_fixture().await;
+    grant_role(
+        &fixture.message_store,
+        AUTHOR,
+        "member",
+        "2025-01-01T00:00:20.000000Z",
+    )
+    .await;
+    let resolver = Arc::new(control_resolver(&[CONTROL_TENANT, AUTHOR, DELEGATE]));
+    let reader = RecordsReadHandler::new(
+        fixture.message_store.clone(),
+        TestDataStore::default(),
+        Some(resolver.clone()),
+    );
+    let broad_filter = json!({
+        "module": CONTROL_MODULE,
+        "modulePath": AUDIENCE_PATH,
+    });
+    let (_, delegated) = embedded_control_grant(
+        AUTHOR,
+        bob_signer(),
+        DELEGATE,
+        "Read",
+        "member",
+        "2025-01-01T00:00:10.000000Z",
+    )
+    .await;
+    let read = signed_control_read_request(
+        unsigned_read_message(broad_filter.clone()),
+        signer_for(DELEGATE),
+        Some(&delegated),
+        None,
+        None,
+    )
+    .await;
+    let reply = reader.run(CONTROL_TENANT, &read, None).await;
+    assert_eq!(
+        reply.status.code, 404,
+        "holding the role must not imply enumeration authority: {}",
+        reply.status.detail
+    );
+
+    let mut definition = control_definition();
+    definition.types.insert(
+        "creator".to_string(),
+        Type {
+            schema: None,
+            data_formats: None,
+            encryption_required: None,
+        },
+    );
+    definition.structure.insert(
+        "creator".to_string(),
+        RuleSet {
+            role: Some(true),
+            ..Default::default()
+        },
+    );
+    definition.structure.get_mut("member").unwrap().actions = vec![Action::Role(ActionRole {
+        role: "creator".to_string(),
+        can: vec![Can::Create],
+    })];
+    reconfigure(&fixture, definition, "2025-01-01T00:00:40.000000Z").await;
+    let read = signed_control_read_request(
+        unsigned_read_message(broad_filter),
+        signer_for(DELEGATE),
+        Some(&delegated),
+        None,
+        None,
+    )
+    .await;
+    let reply = reader.run(CONTROL_TENANT, &read, None).await;
+    assert_eq!(
+        reply.status.code, 404,
+        "a non-creator role must not enumerate through a delegated grant: {}",
+        reply.status.detail
+    );
+
+    let query_handler = RecordsQueryHandler::new(fixture.message_store.clone(), Some(resolver));
+    let query = signed_control_read_request(
+        unsigned_query_message(json!({
+            "module": CONTROL_MODULE,
+            "modulePath": AUDIENCE_PATH,
+        })),
+        signer_for(DELEGATE),
+        Some(&delegated),
+        None,
+        None,
+    )
+    .await;
+    let reply = query_handler.run(CONTROL_TENANT, &query, None).await;
+    assert_eq!(reply.status.code, 200, "{}", reply.status.detail);
+    assert_eq!(reply.reply.entries.as_ref().map(Vec::len).unwrap_or(0), 0);
+}
