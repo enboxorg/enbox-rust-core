@@ -18,6 +18,10 @@ use crate::session::{
 };
 
 use super::delegate_keys::{DelegateKeyCleaner, NoopDelegateKeyCleaner};
+use super::discovery::{
+    clear_local_dwn_endpoint, discover_local_dwn_pairing, LocalDwnEndpointSink, LocalDwnError,
+    LocalDwnTransport,
+};
 use super::identity::{
     resolve_identity_dids, select_identity, IdentityDiscovery, IdentityDiscoveryError,
     ResolvedIdentityDids,
@@ -67,6 +71,11 @@ pub enum AuthEvent {
     },
     VaultLocked,
     VaultUnlocked,
+    LocalDwnAvailable {
+        endpoint: String,
+        paired: bool,
+    },
+    LocalDwnUnavailable,
 }
 
 /// Auth manager failure with a stable machine-readable code.
@@ -107,6 +116,8 @@ pub enum AuthManagerError {
     Identity(#[from] IdentityDiscoveryError),
     #[error(transparent)]
     PasswordProvider(#[from] PasswordProviderError),
+    #[error(transparent)]
+    LocalDwn(#[from] LocalDwnError),
 }
 
 impl AuthManagerError {
@@ -129,6 +140,7 @@ impl AuthManagerError {
             Self::SessionState(error) => error.code(),
             Self::Identity(error) => error.code(),
             Self::PasswordProvider(error) => error.code(),
+            Self::LocalDwn(error) => error.code(),
         }
     }
 }
@@ -217,6 +229,9 @@ pub struct AuthManagerOptions {
     pub default_password: Option<String>,
     pub delegate_key_cleaner: Option<Arc<dyn DelegateKeyCleaner>>,
     pub remote_identity_pull: Option<Arc<dyn RemoteIdentityPull>>,
+    pub local_dwn_transport: Option<Arc<dyn LocalDwnTransport>>,
+    pub local_dwn_endpoint_sink: Option<Arc<dyn LocalDwnEndpointSink>>,
+    pub local_dwn_probe_timeout_ms: Option<u64>,
 }
 
 impl AuthManagerOptions {
@@ -234,6 +249,9 @@ impl AuthManagerOptions {
             default_password: None,
             delegate_key_cleaner: None,
             remote_identity_pull: None,
+            local_dwn_transport: None,
+            local_dwn_endpoint_sink: None,
+            local_dwn_probe_timeout_ms: None,
         }
     }
 }
@@ -256,6 +274,12 @@ impl fmt::Debug for AuthManagerOptions {
                 "has_remote_identity_pull",
                 &self.remote_identity_pull.is_some(),
             )
+            .field("has_local_dwn_transport", &self.local_dwn_transport.is_some())
+            .field(
+                "has_local_dwn_endpoint_sink",
+                &self.local_dwn_endpoint_sink.is_some(),
+            )
+            .field("local_dwn_probe_timeout_ms", &self.local_dwn_probe_timeout_ms)
             .finish()
     }
 }
@@ -280,6 +304,9 @@ pub struct AuthManager {
     session_runtime: SessionRuntime,
     delegate_key_cleaner: Arc<dyn DelegateKeyCleaner>,
     remote_identity_pull: Option<Arc<dyn RemoteIdentityPull>>,
+    local_dwn_transport: Option<Arc<dyn LocalDwnTransport>>,
+    local_dwn_endpoint_sink: Option<Arc<dyn LocalDwnEndpointSink>>,
+    local_dwn_probe_timeout_ms: Option<u64>,
     inner: Mutex<ManagerState>,
     generation: AtomicU64,
     operations: tokio::sync::Mutex<()>,
@@ -382,6 +409,9 @@ impl AuthManager {
             session_runtime: options.session_runtime,
             delegate_key_cleaner,
             remote_identity_pull: options.remote_identity_pull,
+            local_dwn_transport: options.local_dwn_transport,
+            local_dwn_endpoint_sink: options.local_dwn_endpoint_sink,
+            local_dwn_probe_timeout_ms: options.local_dwn_probe_timeout_ms,
             inner: Mutex::new(ManagerState {
                 auth_state,
                 session: None,
@@ -577,6 +607,8 @@ impl AuthManager {
         }
         self.assert_attempt_active(&attempt)?;
         self.emit(AuthEvent::VaultUnlocked);
+        self.apply_local_dwn_discovery().await?;
+        self.assert_attempt_active(&attempt)?;
         let tenant = self.vault.get_did().await?.uri;
 
         let mut revocation_retry_pending = false;
@@ -736,6 +768,8 @@ impl AuthManager {
         }
         self.assert_attempt_active(&attempt)?;
         self.emit(AuthEvent::VaultUnlocked);
+        self.apply_local_dwn_discovery().await?;
+        self.assert_attempt_active(&attempt)?;
         let tenant = self.vault.get_did().await?.uri;
 
         let recovery_pull = match &self.remote_identity_pull {
@@ -1113,6 +1147,32 @@ impl AuthManager {
         })
     }
 
+    async fn apply_local_dwn_discovery(&self) -> Result<bool, AuthManagerError> {
+        let pairing = discover_local_dwn_pairing(
+            self.storage.as_ref(),
+            self.local_dwn_transport.as_deref(),
+            self.local_dwn_probe_timeout_ms,
+        )
+        .await?;
+        if let Some(pairing) = pairing {
+            if let Some(sink) = &self.local_dwn_endpoint_sink {
+                if sink
+                    .set_cached_local_dwn_endpoint(&pairing.endpoint)
+                    .await
+                {
+                    self.emit(AuthEvent::LocalDwnAvailable {
+                        endpoint: pairing.endpoint.clone(),
+                        paired: true,
+                    });
+                    return Ok(true);
+                }
+                clear_local_dwn_endpoint(self.storage.as_ref()).await?;
+            }
+        }
+        self.emit(AuthEvent::LocalDwnUnavailable);
+        Ok(false)
+    }
+
     async fn ensure_vault_unlocked(&self) -> Result<(), AuthManagerError> {
         if self.vault.is_locked().await {
             return Err(AuthManagerError::VaultLocked {
@@ -1384,7 +1444,13 @@ mod tests {
     use crate::agent::{
         DeterministicDidJwkProvider, DidMetadata, MemorySecretStore, PortableDid, PortableIdentity,
     };
-    use crate::auth::{MemoryStorage, StorageAdapter};
+    use crate::auth::{
+        persist_local_dwn_ejection_record, persist_local_dwn_pairing_record,
+        read_local_dwn_pairing_record, LocalDwnEjectionRecord, LocalDwnEndpointSink,
+        LocalDwnEndpointSinkFuture, LocalDwnGetRequest, LocalDwnHttpResponse,
+        LocalDwnPairingRecord, LocalDwnTransport, LocalDwnTransportError, LocalDwnTransportFuture,
+        MemoryStorage, StorageAdapter,
+    };
     use crate::stores::{
         AgentDataStore, InMemoryDidStore, InMemoryIdentityStore, InMemoryKeyStore, SetOptions,
         KEY_URI_PREFIX_JWK,
@@ -2935,4 +3001,212 @@ mod tests {
         assert!(fixture.vault.is_locked().await);
         assert!(fixture.manager.session().is_none());
     }
+
+    struct RestorableDwnTransport {
+        responses: Mutex<BTreeMap<String, LocalDwnHttpResponse>>,
+        requests: Mutex<Vec<LocalDwnGetRequest>>,
+    }
+
+    impl RestorableDwnTransport {
+        fn new() -> Self {
+            Self {
+                responses: Mutex::new(BTreeMap::new()),
+                requests: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn respond(&self, url: &str, status: u16, body: serde_json::Value) {
+            self.responses.lock().unwrap().insert(
+                url.to_string(),
+                LocalDwnHttpResponse {
+                    status,
+                    body: serde_json::to_vec(&body).unwrap(),
+                },
+            );
+        }
+    }
+
+    impl LocalDwnTransport for RestorableDwnTransport {
+        fn get<'a>(
+            &'a self,
+            request: LocalDwnGetRequest,
+        ) -> LocalDwnTransportFuture<'a, LocalDwnHttpResponse> {
+            Box::pin(async move {
+                let response = self.responses.lock().unwrap().get(&request.url).cloned();
+                self.requests.lock().unwrap().push(request.clone());
+                response.ok_or_else(|| LocalDwnTransportError::new("connection refused"))
+            })
+        }
+    }
+
+    struct RecordingEndpointSink {
+        accept: bool,
+        endpoints: Mutex<Vec<String>>,
+    }
+
+    impl LocalDwnEndpointSink for RecordingEndpointSink {
+        fn set_cached_local_dwn_endpoint<'a>(
+            &'a self,
+            endpoint: &'a str,
+        ) -> LocalDwnEndpointSinkFuture<'a> {
+            let accept = self.accept;
+            Box::pin(async move {
+                lock_unpoisoned(&self.endpoints).push(endpoint.to_string());
+                accept
+            })
+        }
+    }
+
+    async fn store_local_dwn_pairing(storage: &MemoryStorage) {
+        persist_local_dwn_pairing_record(
+            storage,
+            &LocalDwnPairingRecord {
+                endpoint: "http://127.0.0.1:55500".to_string(),
+                token: "pair-token".to_string(),
+                paired_origin: "https://app.example".to_string(),
+                local_node_id: None,
+                created_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    fn manager_options(fixture: &Fixture) -> AuthManagerOptions {
+        AuthManagerOptions::new(
+            fixture.vault.clone(),
+            fixture.storage.clone(),
+            IdentityDiscovery::new(
+                fixture.identities.clone(),
+                fixture.dids.clone(),
+                fixture.keys.clone(),
+            ),
+        )
+    }
+
+    #[tokio::test]
+    async fn restore_session_applies_passive_local_dwn_discovery_without_port_scan() {
+        let fixture = fixture_with_vault(true).await;
+        fixture
+            .add_identity("did:example:local", "Local", None, 1)
+            .await;
+        persist_session_binding(fixture.storage.as_ref(), "did:example:local", None, None)
+            .await
+            .unwrap();
+        store_local_dwn_pairing(&fixture.storage).await;
+        persist_local_dwn_ejection_record(
+            &fixture.storage,
+            &LocalDwnEjectionRecord {
+                endpoint: "http://127.0.0.1:55500".to_string(),
+                completed_at: 1,
+            },
+        )
+        .await
+        .unwrap();
+        fixture.vault.lock().await.unwrap();
+
+        let transport = Arc::new(RestorableDwnTransport::new());
+        transport.respond(
+            "http://127.0.0.1:55500/info",
+            200,
+            json!({"server": "@enbox/dwn-server", "localNode": true}),
+        );
+        transport.respond(
+            "http://127.0.0.1:55500/local/status",
+            200,
+            json!({"localNode": true, "paired": true}),
+        );
+        let sink = Arc::new(RecordingEndpointSink {
+            accept: true,
+            endpoints: Mutex::new(Vec::new()),
+        });
+        let mut options = manager_options(&fixture);
+        options.local_dwn_transport = Some(transport.clone());
+        options.local_dwn_endpoint_sink = Some(sink.clone());
+        options.local_dwn_probe_timeout_ms = Some(250);
+        let manager = AuthManager::create(options).await.unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let _subscription = manager.on(move |event| captured.lock().unwrap().push(event.clone()));
+
+        let outcome = manager
+            .restore_session(RestoreSessionOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, RestoreStatus::Restored);
+        assert_eq!(
+            *sink.endpoints.lock().unwrap(),
+            vec!["http://127.0.0.1:55500".to_string()]
+        );
+        assert!(events.lock().unwrap().contains(&AuthEvent::LocalDwnAvailable {
+            endpoint: "http://127.0.0.1:55500".to_string(),
+            paired: true,
+        }));
+        let requests = transport.requests.lock().unwrap().clone();
+        let urls: Vec<&str> = requests.iter().map(|request| request.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "http://127.0.0.1:55500/info",
+                "http://127.0.0.1:55500/local/status"
+            ]
+        );
+        assert!(requests.iter().all(|request| request.timeout_ms == 250));
+        assert!(read_local_dwn_pairing_record(&fixture.storage)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn restore_session_local_dwn_discovery_emits_unavailable_on_revoked_pairing() {
+        let fixture = fixture_with_vault(true).await;
+        fixture
+            .add_identity("did:example:local", "Local", None, 1)
+            .await;
+        persist_session_binding(fixture.storage.as_ref(), "did:example:local", None, None)
+            .await
+            .unwrap();
+        store_local_dwn_pairing(&fixture.storage).await;
+        fixture.vault.lock().await.unwrap();
+
+        let transport = Arc::new(RestorableDwnTransport::new());
+        transport.respond(
+            "http://127.0.0.1:55500/info",
+            200,
+            json!({"server": "@enbox/dwn-server", "localNode": true}),
+        );
+        transport.respond(
+            "http://127.0.0.1:55500/local/status",
+            401,
+            json!({"error": "revoked"}),
+        );
+        let sink = Arc::new(RecordingEndpointSink {
+            accept: true,
+            endpoints: Mutex::new(Vec::new()),
+        });
+        let mut options = manager_options(&fixture);
+        options.local_dwn_transport = Some(transport);
+        options.local_dwn_endpoint_sink = Some(sink.clone());
+        let manager = AuthManager::create(options).await.unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let _subscription = manager.on(move |event| captured.lock().unwrap().push(event.clone()));
+
+        let outcome = manager
+            .restore_session(RestoreSessionOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, RestoreStatus::Restored);
+        assert!(sink.endpoints.lock().unwrap().is_empty());
+        assert!(events
+            .lock()
+            .unwrap()
+            .contains(&AuthEvent::LocalDwnUnavailable));
+        assert!(read_local_dwn_pairing_record(&fixture.storage)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
 }

@@ -85,6 +85,25 @@ impl<T: LocalDwnTransport + ?Sized> LocalDwnTransport for Arc<T> {
     }
 }
 
+pub type LocalDwnEndpointSinkFuture<'a> = Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
+
+/// Host seam accepting a validated local-node endpoint into the agent's discovery cache.
+pub trait LocalDwnEndpointSink: Send + Sync + 'static {
+    fn set_cached_local_dwn_endpoint<'a>(
+        &'a self,
+        endpoint: &'a str,
+    ) -> LocalDwnEndpointSinkFuture<'a>;
+}
+
+impl<T: LocalDwnEndpointSink + ?Sized> LocalDwnEndpointSink for Arc<T> {
+    fn set_cached_local_dwn_endpoint<'a>(
+        &'a self,
+        endpoint: &'a str,
+    ) -> LocalDwnEndpointSinkFuture<'a> {
+        (**self).set_cached_local_dwn_endpoint(endpoint)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum LocalDwnError {
