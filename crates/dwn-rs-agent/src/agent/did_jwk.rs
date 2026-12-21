@@ -134,20 +134,27 @@ pub(crate) fn key_agreement_root_key_id(
     missing: impl Fn(String) -> AgentIdentityError,
     not_x25519: impl Fn(String) -> AgentIdentityError,
 ) -> AgentIdentityResult<String> {
-    let Some(root_key) = tenant_did
-        .document
-        .verification_relationships
-        .key_agreement
-        .first()
-    else {
+    key_agreement_root_key_id_for_document(
+        &tenant_did.uri,
+        &tenant_did.document,
+        missing,
+        not_x25519,
+    )
+}
+
+pub(crate) fn key_agreement_root_key_id_for_document(
+    did_uri: &str,
+    document: &Document,
+    missing: impl Fn(String) -> AgentIdentityError,
+    not_x25519: impl Fn(String) -> AgentIdentityError,
+) -> AgentIdentityResult<String> {
+    let Some(root_key) = document.verification_relationships.key_agreement.first() else {
         return Err(missing(format!(
-            "DID {} does not have a keyAgreement verification method",
-            tenant_did.uri
+            "DID {did_uri} does not have a keyAgreement verification method"
         )));
     };
-    let root_key_id = relationship_id(&tenant_did.document, root_key);
-    let method = tenant_did
-        .document
+    let root_key_id = relationship_id(document, root_key);
+    let method = document
         .verification_method
         .iter()
         .find(|method| method.id.as_str() == root_key_id)
