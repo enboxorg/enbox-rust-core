@@ -74,11 +74,22 @@ impl fmt::Display for DwnTenantRegistrationResult {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ProviderAuthParams {
     pub authorize_url: String,
     pub dwn_endpoint: String,
     pub state: String,
+}
+
+impl fmt::Debug for ProviderAuthParams {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ProviderAuthParams")
+            .field("has_authorize_url", &!self.authorize_url.is_empty())
+            .field("dwn_endpoint", &self.dwn_endpoint)
+            .field("has_state", &!self.state.is_empty())
+            .finish()
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -92,7 +103,7 @@ impl fmt::Debug for ProviderAuthResult {
         formatter
             .debug_struct("ProviderAuthResult")
             .field("has_code", &!self.code.is_empty())
-            .field("state", &self.state)
+            .field("has_state", &!self.state.is_empty())
             .finish()
     }
 }
@@ -519,6 +530,30 @@ mod tests {
             Some("http://127.0.0.1:55500")
         );
         assert_eq!(pairs.get("state").unwrap().matches("old").count(), 0);
+    }
+
+    #[test]
+    fn provider_auth_debug_omits_state_and_authorize_url() {
+        let params = ProviderAuthParams {
+            authorize_url: "https://auth.example/authorize?state=secret-state".to_string(),
+            dwn_endpoint: "https://dwn.example".to_string(),
+            state: "secret-state".to_string(),
+        };
+        let rendered = format!("{params:?}");
+        assert!(!rendered.contains("secret-state"));
+        assert!(!rendered.contains("https://auth.example/authorize"));
+        assert!(rendered.contains("https://dwn.example"));
+        assert!(rendered.contains("has_state: true"));
+
+        let result = ProviderAuthResult {
+            code: "secret-code".to_string(),
+            state: "secret-state".to_string(),
+        };
+        let rendered = format!("{result:?}");
+        assert!(!rendered.contains("secret-code"));
+        assert!(!rendered.contains("secret-state"));
+        assert!(rendered.contains("has_code: true"));
+        assert!(rendered.contains("has_state: true"));
     }
 
     #[test]
