@@ -17,7 +17,7 @@ use dwn_rs_agent::dwn::{
 use dwn_rs_agent::grant_keys::{CreateGrantKeyRecordsParams, GrantKeyApi, GranteeRootKey};
 use dwn_rs_agent::permissions::{
     CreateGrantParams, CreateRevocationParams, NativePermissionBackend, PermissionFuture,
-    PermissionRecordSigner, PermissionsApi,
+    PermissionGrantEntry, PermissionRecordSigner, PermissionsApi,
 };
 use dwn_rs_agent::stores::{
     StoreDwnProcessor, StoreDwnSigner, StoreError, StoreFuture, StoreSigningPayload,
@@ -25,15 +25,23 @@ use dwn_rs_agent::stores::{
 };
 use dwn_rs_core::auth::jws::Algorithm;
 use dwn_rs_core::auth::{ed25519_jwk, Jws, PrivateJwkSigner, StaticPublicKeyResolver};
+use dwn_rs_core::cid::{
+    generate_cid_from_json, generate_cid_from_serialized, generate_dag_pb_cid_from_bytes,
+};
+use dwn_rs_core::descriptors::records::{entry_id, WriteDescriptor};
 use dwn_rs_core::descriptors::{MessageDescriptor, ModulesConfigureDescriptor};
+use dwn_rs_core::encryption::module::GRANT_KEY_PAYLOAD_SCHEMA_URI;
+use dwn_rs_core::encryption::resolution::{GrantKeyPayload, KeyMaterial, PayloadScope};
 use dwn_rs_core::encryption::{
     EncryptionEnvelope, EncryptionInput, KeyAgreementAlgorithm, KeyEncryptionInput,
+    ENCRYPTION_MODULE_GRANT_KEY_PATH, ENCRYPTION_MODULE_URI, KEY_AGREEMENT_ALGORITHM,
 };
 use dwn_rs_core::interfaces::messages::modules::Definition;
 use dwn_rs_core::permissions::{
     ModulePath, PermissionGrant, PermissionScope, RecordsMethod, RecordsScope, RecordsSelector,
 };
 use dwn_rs_core::Reply;
+use dwn_rs_core::{MapValue, Value as DwnValue};
 use dwn_rs_stores::SqliteNativeDwn;
 use serde_json::{json, Value};
 use ssi_dids_core::Document;
@@ -42,6 +50,7 @@ use ssi_jws::JwsPayload;
 
 const OWNER: &str = "did:example:owner";
 const GRANTEE: &str = "did:example:grantee";
+const DELEGATE: &str = "did:example:delegate";
 const APP_MODULE: &str = "http://example.com/threads";
 
 fn at(value: &str) -> DateTime<Utc> {
@@ -212,11 +221,14 @@ impl Fixture {
     async fn new() -> Self {
         let owner_key_id = format!("{OWNER}#key1");
         let grantee_key_id = format!("{GRANTEE}#key1");
+        let delegate_key_id = format!("{DELEGATE}#key1");
         let (owner_private, owner_public) = ed25519_pair(1, &owner_key_id);
         let (grantee_private, grantee_public) = ed25519_pair(2, &grantee_key_id);
+        let (delegate_private, delegate_public) = ed25519_pair(3, &delegate_key_id);
         let public_keys = BTreeMap::from([
             (owner_key_id.clone(), owner_public),
             (grantee_key_id.clone(), grantee_public),
+            (delegate_key_id.clone(), delegate_public),
         ]);
         let resolver = StaticPublicKeyResolver::new(public_keys);
         let node = Arc::new(
@@ -234,6 +246,10 @@ impl Fixture {
                 (
                     GRANTEE.to_string(),
                     PrivateJwkSigner::new(grantee_key_id, Algorithm::EdDSA, grantee_private),
+                ),
+                (
+                    DELEGATE.to_string(),
+                    PrivateJwkSigner::new(delegate_key_id, Algorithm::EdDSA, delegate_private),
                 ),
             ]),
         });
@@ -290,11 +306,12 @@ impl Fixture {
         }
     }
 
-    async fn create_grant(
+    async fn create_grant_entry(
         &self,
+        granted_to: &str,
         scope: PermissionScope,
         expires: DateTime<Utc>,
-    ) -> PermissionGrant {
+    ) -> PermissionGrantEntry {
         self.permissions
             .create_grant(CreateGrantParams {
                 store: true,
@@ -302,14 +319,153 @@ impl Fixture {
                 author: OWNER.to_string(),
                 description: None,
                 date_expires: expires,
-                granted_to: GRANTEE.to_string(),
+                granted_to: granted_to.to_string(),
                 scope,
                 delegated: true,
                 connect_session: None,
             })
             .await
             .expect("grant admitted")
-            .grant
+    }
+
+    async fn create_grant(
+        &self,
+        scope: PermissionScope,
+        expires: DateTime<Utc>,
+    ) -> PermissionGrant {
+        self.create_grant_entry(GRANTEE, scope, expires).await.grant
+    }
+
+    async fn admit_delegated_grant_key_delivery(
+        &self,
+        grant: &PermissionGrant,
+        delegation: &PermissionGrantEntry,
+    ) {
+        let now = at("2025-01-01T00:10:00Z");
+        let module_path = match &grant.scope {
+            PermissionScope::Records(RecordsScope {
+                selector: Some(RecordsSelector::ModulePath(ModulePath(path))),
+                ..
+            }) => Some(path.as_str()),
+            _ => None,
+        };
+        let mut derivation_path = vec!["modulePath".to_string(), APP_MODULE.to_string()];
+        if let Some(module_path) = module_path {
+            derivation_path.extend(module_path.split('/').map(str::to_string));
+        }
+        let owner_private = self
+            .owner_key_manager
+            .derive_private_jwk(&format!("{OWNER}#enc"), derivation_path.clone())
+            .await
+            .unwrap();
+        let owner_public = owner_private.to_public();
+        let key_id = owner_public.thumbprint().unwrap();
+        let payload = GrantKeyPayload {
+            grant_id: grant.id.clone(),
+            scope: PayloadScope {
+                scheme: "modulePath".to_string(),
+                module: APP_MODULE.to_string(),
+                module_path: module_path.map(str::to_string),
+            },
+            key_material: KeyMaterial {
+                algorithm: KEY_AGREEMENT_ALGORITHM.to_string(),
+                derivation_scheme: "modulePath".to_string(),
+                key_id: key_id.clone(),
+                derivation_path,
+                public_key_jwk: owner_public,
+                private_key_jwk: owner_private,
+            },
+        };
+        let payload_bytes = serde_json::to_vec(&payload).unwrap();
+        let grantee_private = self
+            .delegate_key_manager
+            .derive_private_jwk(
+                &format!("{GRANTEE}#enc"),
+                vec![
+                    "modulePath".to_string(),
+                    ENCRYPTION_MODULE_URI.to_string(),
+                    ENCRYPTION_MODULE_GRANT_KEY_PATH.to_string(),
+                ],
+            )
+            .await
+            .unwrap();
+        let recipient_public = grantee_private.to_public();
+        let recipient_key_id = recipient_public.thumbprint().unwrap();
+        let cek = [13_u8; 32];
+        let iv = [17_u8; 16];
+        let envelope = EncryptionEnvelope::build_encryption(&EncryptionInput {
+            algorithm: None,
+            key: cek.to_vec(),
+            initialization_vector: iv.to_vec(),
+            key_encryption_inputs: vec![KeyEncryptionInput::ModulePath {
+                algorithm: KeyAgreementAlgorithm::X25519HkdfSha256A256Kw,
+                key_id: recipient_key_id,
+                public_key: recipient_public,
+            }],
+        })
+        .unwrap();
+        let ciphertext = EncryptionEnvelope::ctr_encrypt(&cek, &iv, &payload_bytes).unwrap();
+        let tags = MapValue::from([
+            ("grantId".to_string(), DwnValue::String(grant.id.clone())),
+            (
+                "module".to_string(),
+                DwnValue::String(APP_MODULE.to_string()),
+            ),
+            ("keyId".to_string(), DwnValue::String(key_id)),
+        ]);
+        let descriptor = WriteDescriptor {
+            module: ENCRYPTION_MODULE_URI.to_string(),
+            module_path: ENCRYPTION_MODULE_GRANT_KEY_PATH.to_string(),
+            recipient: Some(GRANTEE.to_string()),
+            schema: Some(GRANT_KEY_PAYLOAD_SCHEMA_URI.to_string()),
+            tags: Some(tags),
+            parent_id: None,
+            data_cid: generate_dag_pb_cid_from_bytes(&ciphertext).to_string(),
+            data_size: ciphertext.len() as u64,
+            date_created: now,
+            message_timestamp: now,
+            published: None,
+            date_published: None,
+            data_format: "application/json".to_string(),
+            permission_grant_id: None,
+            squash: None,
+        };
+        let record_id = entry_id(OWNER, &descriptor).unwrap();
+        let context_id = record_id.clone();
+        let descriptor_json = serde_json::to_value(&descriptor).unwrap();
+        let grant_message = delegation.message.to_message().unwrap();
+        let grant_cid = grant_message.cid().unwrap().to_string();
+        let signature_payload = json!({
+            "descriptorCid": generate_cid_from_json(&descriptor_json).unwrap().to_string(),
+            "recordId": record_id,
+            "contextId": context_id,
+            "delegatedGrantId": grant_cid,
+            "encryptionCid": generate_cid_from_serialized(&envelope).unwrap().to_string(),
+        });
+        let signature = self
+            .signer
+            .sign_did(
+                DELEGATE,
+                BytesPayload(serde_json::to_vec(&signature_payload).unwrap()),
+            )
+            .await
+            .unwrap();
+        let message = json!({
+            "descriptor": descriptor_json,
+            "recordId": record_id,
+            "contextId": context_id,
+            "authorization": {
+                "signature": signature,
+                "authorDelegatedGrant": delegation.message.message,
+            },
+            "encryption": serde_json::to_value(&envelope).unwrap(),
+        });
+        let response = self
+            .processor
+            .process(OWNER, message, Some(ciphertext))
+            .await
+            .unwrap();
+        assert_eq!(response.status.code, 202, "{}", response.status.detail);
     }
 
     async fn create_grant_key_records(
@@ -507,6 +663,7 @@ async fn revoked_expired_and_out_of_scope_grants_fail() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), "DelegateKeyNotFound");
+    assert!(error.to_string().contains("revoked permission grant"));
     assert_eq!(service.cache().clear_delegate_decryption_keys(None), 0);
 
     // Expired grant: fresh resolution at a wall clock past expiry fails.
@@ -535,6 +692,7 @@ async fn revoked_expired_and_out_of_scope_grants_fail() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), "DelegateKeyNotFound");
+    assert!(error.to_string().contains("expired permission grant"));
     assert_eq!(service.cache().clear_delegate_decryption_keys(None), 0);
 
     // Out-of-scope grant: delivered key covers another path, not the target.
@@ -571,5 +729,51 @@ async fn revoked_expired_and_out_of_scope_grants_fail() {
         .await
         .unwrap_err();
     assert_eq!(error.code(), "DelegateKeyNotFound");
+    assert!(error
+        .to_string()
+        .contains("does not cover the target record"));
     assert_eq!(service.cache().clear_delegate_decryption_keys(None), 0);
+}
+
+#[tokio::test]
+// Covers: DWN-AUTH-001, DWN-AUTH-002, ENBOX-ENC-002
+async fn delegated_grant_key_delivery_admitted_and_decrypted() {
+    let fixture = Fixture::new().await;
+    let grant = fixture
+        .create_grant(read_scope(None), at("2025-01-01T01:00:00Z"))
+        .await;
+    let delegation_scope = PermissionScope::Records(RecordsScope {
+        module: ENCRYPTION_MODULE_URI.to_string(),
+        method: RecordsMethod::Write,
+        selector: None,
+    });
+    let delegation = fixture
+        .create_grant_entry(DELEGATE, delegation_scope, at("2025-01-01T01:00:00Z"))
+        .await;
+    assert_eq!(delegation.grant.delegated, Some(true));
+    fixture
+        .admit_delegated_grant_key_delivery(&grant, &delegation)
+        .await;
+
+    let plaintext = b"delegated delivery decrypts";
+    let (encryption, ciphertext) = fixture.encrypt_record("thread/doc", plaintext).await;
+    let service = fixture.service(at("2025-01-01T00:15:00Z"));
+    let decrypted = service
+        .decrypt_record_data(
+            GRANTEE,
+            OWNER,
+            APP_MODULE,
+            "thread/doc",
+            &encryption,
+            &ciphertext,
+        )
+        .await
+        .expect("delegate decrypts with delegated delivery");
+    assert_eq!(decrypted, plaintext);
+    assert_eq!(
+        service
+            .cache()
+            .clear_delegate_decryption_keys(Some(GRANTEE)),
+        1
+    );
 }
