@@ -525,6 +525,41 @@ async fn attach_owner_delegated_grant(
     message
 }
 
+/// Signs a Read/Query/Count/Subscribe request, optionally attaching an
+/// author-delegated grant, a tenant grant id, and an invoked module role.
+async fn signed_control_read_request(
+    mut request: serde_json::Value,
+    signer: PrivateJwkSigner,
+    delegated_grant: Option<&serde_json::Value>,
+    permission_grant_id: Option<&str>,
+    module_role: Option<&str>,
+) -> serde_json::Value {
+    if let Some(grant_id) = permission_grant_id {
+        request["descriptor"]["permissionGrantId"] = json!(grant_id);
+    }
+    let descriptor = request["descriptor"].clone();
+    let mut payload = serde_json::Map::new();
+    if let Some(grant_id) = permission_grant_id {
+        payload.insert("permissionGrantId".to_string(), json!(grant_id));
+    }
+    if let Some(role) = module_role {
+        payload.insert("moduleRole".to_string(), json!(role));
+    }
+    if let Some(grant) = delegated_grant {
+        let grant_message: Message<Descriptor> = serde_json::from_value(grant.clone()).unwrap();
+        let grant_cid = message_cid(&grant_message).unwrap();
+        payload.insert("delegatedGrantId".to_string(), json!(grant_cid));
+    }
+    let signature =
+        signature_for_descriptor(&descriptor, serde_json::Value::Object(payload), signer).await;
+    let mut authorization = json!({ "signature": signature });
+    if let Some(grant) = delegated_grant {
+        authorization["authorDelegatedGrant"] = grant.clone();
+    }
+    request["authorization"] = authorization;
+    request
+}
+
 fn exact_tuple_filter(key_id: Option<&str>) -> serde_json::Value {
     let mut tags = json!({
         "module": CONTROL_MODULE,

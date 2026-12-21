@@ -45,7 +45,7 @@ where
     if read_requester(signature) == tenant {
         return Ok(());
     }
-    invoked_read_grant(tenant, read_message, signature, message_store).await?;
+    resolve_control_read_grants(tenant, read_message, signature, message_store).await?;
     Ok(())
 }
 
@@ -62,42 +62,61 @@ fn control_grant_error(error: PermissionError) -> ControlValidationError {
     }
 }
 
-/// At most one: a request either embeds an author-delegated grant or names a
-/// single grant id, and the two are alternatives rather than a set.
-async fn invoked_read_grant<MessageStore>(
+/// The grants a control read request resolves to, validated before any of them
+/// confers visibility.
+struct ControlReadGrants {
+    author: String,
+    delegated_grant: Option<PermissionGrant>,
+    tenant_grant: Option<PermissionGrant>,
+}
+
+/// Resolves and validates both possible grants: the embedded author-delegated
+/// grant (grantor=author, grantee=requester) and the tenant grant invoked by
+/// `permissionGrantId` (grantor=tenant, grantee=author) when the author is not
+/// the tenant. They are alternatives in the request shape but may coexist, and
+/// authority checks below use them for different purposes.
+async fn resolve_control_read_grants<MessageStore>(
     tenant: &str,
     read_message: &Message<Descriptor>,
     signature: &AuthorizationContext,
     message_store: &MessageStore,
-) -> Result<Option<PermissionGrant>, ControlValidationError>
+) -> Result<ControlReadGrants, ControlValidationError>
 where
     MessageStore: crate::stores::MessageStore + Sync,
 {
     let requester = read_requester(signature);
+    let author = signature.author.clone();
 
-    if let Some(grant) = &signature.author_delegated_grant {
-        perform_base_validation(
-            read_message,
-            &grant.grantor,
-            requester,
-            grant,
-            message_store,
-        )
-        .await
-        .map_err(control_grant_error)?;
-        return Ok(Some(grant.clone()));
-    }
-
-    let Some(grant_id) = signature.permission_grant_id() else {
-        return Ok(None);
+    let delegated_grant = if let Some(grant) = &signature.author_delegated_grant {
+        perform_base_validation(read_message, &author, requester, grant, message_store)
+            .await
+            .map_err(control_grant_error)?;
+        Some(grant.clone())
+    } else {
+        None
     };
-    let grant = fetch_grant(tenant, message_store, grant_id)
-        .await
-        .map_err(control_grant_error)?;
-    perform_base_validation(read_message, tenant, requester, &grant, message_store)
-        .await
-        .map_err(control_grant_error)?;
-    Ok(Some(grant))
+
+    let tenant_grant = if author != tenant {
+        if let Some(grant_id) = signature.permission_grant_id() {
+            let grant = fetch_grant(tenant, message_store, grant_id)
+                .await
+                .map_err(control_grant_error)?;
+            perform_base_validation(read_message, tenant, &author, &grant, message_store)
+                .await
+                .map_err(control_grant_error)?;
+            Some(grant)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(ControlReadGrants {
+        author,
+        delegated_grant,
+        tenant_grant,
+    })
 }
 
 /// The timestamp a read request's authority is evaluated at. Role policy and
@@ -164,9 +183,10 @@ where
         return Ok(true);
     }
 
-    // An invoked grant is validated up front, including on requests that would
-    // otherwise be answered without it.
-    let grant = invoked_read_grant(tenant, read_message, signature, message_store).await?;
+    // Any invoked grants are validated up front, including on requests that
+    // would otherwise be answered without them.
+    let grants =
+        resolve_control_read_grants(tenant, read_message, signature, message_store).await?;
     let id = AudienceId::from_message(control, kind)?;
 
     match kind {
@@ -183,7 +203,8 @@ where
                 read_message,
                 control,
                 &id,
-                grant.as_ref(),
+                grants.delegated_grant.as_ref(),
+                grants.tenant_grant.as_ref(),
                 message_store,
             )
             .await
@@ -192,16 +213,8 @@ where
             if filter.is_some_and(|filter| exact_audience_request_matches(filter, &id, control)) {
                 return Ok(true);
             }
-            can_enumerate_audience(
-                tenant,
-                read_message,
-                signature,
-                &requester,
-                &id,
-                grant.as_ref(),
-                message_store,
-            )
-            .await
+            can_enumerate_audience(tenant, read_message, signature, &grants, &id, message_store)
+                .await
         }
     }
 }

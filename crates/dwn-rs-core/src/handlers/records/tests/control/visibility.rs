@@ -183,6 +183,247 @@ async fn a_delivery_is_readable_only_by_its_parties_or_a_connecting_grant() {
     );
 }
 
+// Covers: DWN-AUTH-002, ENBOX-ENC-005
+// A self-issued delegated grant whose grantor lacks role authority must not
+// enumerate another tenant's audiences through direct Read or collections.
+#[tokio::test]
+async fn delegated_audience_enumeration_requires_grantor_role_authority() {
+    const GRANTOR: &str = "did:example:bob";
+    const DELEGATE: &str = "did:example:carol";
+    let (fixture, _record_id, _key_id) = audience_read_fixture().await;
+    let resolver = Arc::new(control_resolver(&[CONTROL_TENANT, GRANTOR, DELEGATE]));
+    let (_, embedded_grant) = embedded_control_grant(
+        GRANTOR,
+        bob_signer(),
+        DELEGATE,
+        "Read",
+        "member",
+        "2025-01-01T00:00:10.000000Z",
+    )
+    .await;
+    let broad_filter = json!({
+        "module": CONTROL_MODULE,
+        "modulePath": AUDIENCE_PATH,
+    });
+
+    let reader = RecordsReadHandler::new(
+        fixture.message_store.clone(),
+        TestDataStore::default(),
+        Some(resolver.clone()),
+    );
+    let read = signed_control_read_request(
+        unsigned_read_message(broad_filter.clone()),
+        signer_for(DELEGATE),
+        Some(&embedded_grant),
+        None,
+        None,
+    )
+    .await;
+    let reply = reader.run(CONTROL_TENANT, &read, None).await;
+    assert_eq!(
+        reply.status.code, 404,
+        "a self-issued delegated grant must not enumerate audiences: {}",
+        reply.status.detail
+    );
+
+    let query_handler =
+        RecordsQueryHandler::new(fixture.message_store.clone(), Some(resolver.clone()));
+    let query = signed_control_read_request(
+        unsigned_query_message(broad_filter),
+        signer_for(DELEGATE),
+        Some(&embedded_grant),
+        None,
+        None,
+    )
+    .await;
+    let reply = query_handler.run(CONTROL_TENANT, &query, None).await;
+    assert_eq!(reply.status.code, 200, "{}", reply.status.detail);
+    assert_eq!(
+        reply.reply.entries.as_ref().map(Vec::len).unwrap_or(0),
+        0,
+        "a self-issued delegated grant must not enumerate audiences"
+    );
+}
+
+// Covers: DWN-AUTH-002, DWN-AUTH-003, ENBOX-ENC-005
+// Enumeration authority is evaluated for the grantor: tenant delegates with
+// covering grants, role creators invoking their role, and tenant-grant holders'
+// delegates invoking their tenant grant all enumerate; unrelated scopes do not.
+#[tokio::test]
+async fn delegated_audience_enumeration_authorizes_the_grantor() {
+    const AUTHOR: &str = "did:example:bob";
+    const DELEGATE: &str = "did:example:carol";
+    const TENANT_DELEGATE: &str = "did:example:dave";
+    let (fixture, _record_id, _key_id) = audience_read_fixture().await;
+    let resolver = Arc::new(control_resolver(&[
+        CONTROL_TENANT,
+        AUTHOR,
+        DELEGATE,
+        TENANT_DELEGATE,
+    ]));
+    let reader = RecordsReadHandler::new(
+        fixture.message_store.clone(),
+        TestDataStore::default(),
+        Some(resolver),
+    );
+    let broad_filter = json!({
+        "module": CONTROL_MODULE,
+        "modulePath": AUDIENCE_PATH,
+    });
+
+    let (_, covering_tenant_delegate) = embedded_control_grant(
+        CONTROL_TENANT,
+        test_signer(),
+        TENANT_DELEGATE,
+        "Read",
+        "member",
+        "2025-01-01T00:00:10.000000Z",
+    )
+    .await;
+    let read = signed_control_read_request(
+        unsigned_read_message(broad_filter.clone()),
+        signer_for(TENANT_DELEGATE),
+        Some(&covering_tenant_delegate),
+        None,
+        None,
+    )
+    .await;
+    let reply = reader.run(CONTROL_TENANT, &read, None).await;
+    assert_eq!(reply.status.code, 200, "{}", reply.status.detail);
+
+    let (_, unrelated_tenant_delegate) = embedded_control_grant(
+        CONTROL_TENANT,
+        test_signer(),
+        TENANT_DELEGATE,
+        "Read",
+        "plain",
+        "2025-01-01T00:00:10.000000Z",
+    )
+    .await;
+    let read = signed_control_read_request(
+        unsigned_read_message(broad_filter.clone()),
+        signer_for(TENANT_DELEGATE),
+        Some(&unrelated_tenant_delegate),
+        None,
+        None,
+    )
+    .await;
+    let reply = reader.run(CONTROL_TENANT, &read, None).await;
+    assert_eq!(reply.status.code, 404, "{}", reply.status.detail);
+
+    let tenant_grant_id = issue_grant(
+        &fixture,
+        "Read",
+        AUTHOR,
+        "member",
+        "2025-01-01T00:00:30.000000Z",
+    )
+    .await;
+    let narrow_tenant_grant_id = issue_grant(
+        &fixture,
+        "Read",
+        AUTHOR,
+        "plain",
+        "2025-01-01T00:00:35.000000Z",
+    )
+    .await;
+    let (_, delegated) = embedded_control_grant(
+        AUTHOR,
+        bob_signer(),
+        DELEGATE,
+        "Read",
+        "member",
+        "2025-01-01T00:00:10.000000Z",
+    )
+    .await;
+
+    let read = signed_control_read_request(
+        unsigned_read_message(broad_filter.clone()),
+        signer_for(DELEGATE),
+        Some(&delegated),
+        None,
+        None,
+    )
+    .await;
+    let reply = reader.run(CONTROL_TENANT, &read, None).await;
+    assert_eq!(
+        reply.status.code, 404,
+        "without the tenant grant the holder's delegate has no authority: {}",
+        reply.status.detail
+    );
+
+    let read = signed_control_read_request(
+        unsigned_read_message(broad_filter.clone()),
+        signer_for(DELEGATE),
+        Some(&delegated),
+        Some(&tenant_grant_id),
+        None,
+    )
+    .await;
+    let reply = reader.run(CONTROL_TENANT, &read, None).await;
+    assert_eq!(
+        reply.status.code, 200,
+        "the holder's delegate invoking a covering tenant grant must enumerate: {}",
+        reply.status.detail
+    );
+
+    let read = signed_control_read_request(
+        unsigned_read_message(broad_filter.clone()),
+        signer_for(DELEGATE),
+        Some(&delegated),
+        Some(&narrow_tenant_grant_id),
+        None,
+    )
+    .await;
+    let reply = reader.run(CONTROL_TENANT, &read, None).await;
+    assert_eq!(reply.status.code, 404, "{}", reply.status.detail);
+
+    // A role creator's delegate invoking the role it holds enumerates the
+    // role its role rule allows it to create.
+    let mut definition = control_definition();
+    definition.types.insert(
+        "admin".to_string(),
+        Type {
+            schema: None,
+            data_formats: None,
+            encryption_required: None,
+        },
+    );
+    definition.structure.insert(
+        "admin".to_string(),
+        RuleSet {
+            role: Some(true),
+            ..Default::default()
+        },
+    );
+    definition.structure.get_mut("member").unwrap().actions = vec![Action::Role(ActionRole {
+        role: "admin".to_string(),
+        can: vec![Can::Create],
+    })];
+    reconfigure(&fixture, definition, "2025-01-01T00:00:40.000000Z").await;
+    grant_role(
+        &fixture.message_store,
+        AUTHOR,
+        "admin",
+        "2025-01-01T00:00:45.000000Z",
+    )
+    .await;
+    let read = signed_control_read_request(
+        unsigned_read_message(broad_filter),
+        signer_for(DELEGATE),
+        Some(&delegated),
+        None,
+        Some("admin"),
+    )
+    .await;
+    let reply = reader.run(CONTROL_TENANT, &read, None).await;
+    assert_eq!(
+        reply.status.code, 200,
+        "a role creator's delegate invoking its role must enumerate: {}",
+        reply.status.detail
+    );
+}
+
 // Covers: ENBOX-ENC-001, DWN-REC-008
 // Direct Read scans for the first *readable* candidate in the requested order.
 // It deliberately does not apply the current-audience projection that Query,
@@ -868,5 +1109,357 @@ async fn live_control_subscription_terminates_when_grant_revoked() {
                 if error.code == SubscriptionErrorCode::RecordsDeliveryAuthorizationFailed
         ),
         "termination must carry the defined error, got {messages:?}"
+    );
+}
+
+// Covers: DWN-AUTH-002, ENBOX-ENC-005
+// Query, Count and Subscribe apply the same grantor evaluation to delegated
+// audience enumeration: a covering tenant delegate sees the audience, while a
+// self-issued delegate whose grantor lacks authority sees nothing.
+#[tokio::test]
+async fn delegated_audience_collection_enumeration_authorizes_the_grantor() {
+    const GRANTOR: &str = "did:example:bob";
+    const DELEGATE: &str = "did:example:carol";
+    let (fixture, _record_id, _key_id) = audience_read_fixture().await;
+    let resolver = Arc::new(control_resolver(&[
+        CONTROL_TENANT,
+        GRANTOR,
+        DELEGATE,
+        "did:example:dave",
+    ]));
+    let broad_filter = json!({
+        "module": CONTROL_MODULE,
+        "modulePath": AUDIENCE_PATH,
+    });
+    let (_, self_issued) = embedded_control_grant(
+        GRANTOR,
+        bob_signer(),
+        DELEGATE,
+        "Read",
+        "member",
+        "2025-01-01T00:00:10.000000Z",
+    )
+    .await;
+    let (_, tenant_delegate) = embedded_control_grant(
+        CONTROL_TENANT,
+        test_signer(),
+        "did:example:dave",
+        "Read",
+        "member",
+        "2025-01-01T00:00:10.000000Z",
+    )
+    .await;
+
+    let query_handler =
+        RecordsQueryHandler::new(fixture.message_store.clone(), Some(resolver.clone()));
+    let query = signed_control_read_request(
+        unsigned_query_message(broad_filter.clone()),
+        signer_for("did:example:dave"),
+        Some(&tenant_delegate),
+        None,
+        None,
+    )
+    .await;
+    let reply = query_handler.run(CONTROL_TENANT, &query, None).await;
+    assert_eq!(reply.status.code, 200, "{}", reply.status.detail);
+    assert_eq!(
+        reply.reply.entries.as_ref().map(Vec::len).unwrap_or(0),
+        1,
+        "covering tenant delegate must enumerate through Query"
+    );
+
+    let self_issued_query = signed_control_read_request(
+        unsigned_query_message(broad_filter.clone()),
+        signer_for(DELEGATE),
+        Some(&self_issued),
+        None,
+        None,
+    )
+    .await;
+    let reply = query_handler
+        .run(CONTROL_TENANT, &self_issued_query, None)
+        .await;
+    assert_eq!(reply.status.code, 200, "{}", reply.status.detail);
+    assert_eq!(
+        reply.reply.entries.as_ref().map(Vec::len).unwrap_or(0),
+        0,
+        "self-issued delegate must see nothing through Query"
+    );
+
+    let count_handler =
+        RecordsCountHandler::new(fixture.message_store.clone(), Some(resolver.clone()));
+    let count = signed_control_read_request(
+        unsigned_count_message(broad_filter.clone()),
+        signer_for("did:example:dave"),
+        Some(&tenant_delegate),
+        None,
+        None,
+    )
+    .await;
+    let reply = count_handler.run(CONTROL_TENANT, &count, None).await;
+    assert_eq!(reply.status.code, 200, "{}", reply.status.detail);
+    assert_eq!(reply.reply.count, Some(1));
+
+    let self_issued_count = signed_control_read_request(
+        unsigned_count_message(broad_filter.clone()),
+        signer_for(DELEGATE),
+        Some(&self_issued),
+        None,
+        None,
+    )
+    .await;
+    let reply = count_handler
+        .run(CONTROL_TENANT, &self_issued_count, None)
+        .await;
+    assert_eq!(reply.status.code, 200, "{}", reply.status.detail);
+    assert_eq!(reply.reply.count, Some(0));
+
+    let subscribe_handler =
+        RecordsSubscribeHandler::new(fixture.message_store.clone(), Some(resolver));
+    let subscribe_descriptor = json!({
+        "descriptor": {
+            "interface": "Records",
+            "method": "Subscribe",
+            "messageTimestamp": "2025-01-01T00:10:00.000000Z",
+            "filter": broad_filter,
+        }
+    });
+    let subscribe = signed_control_read_request(
+        subscribe_descriptor,
+        signer_for("did:example:dave"),
+        Some(&tenant_delegate),
+        None,
+        None,
+    )
+    .await;
+    let reply = subscribe_handler
+        .run(CONTROL_TENANT, &subscribe, None)
+        .await;
+    assert_eq!(reply.status.code, 200, "{}", reply.status.detail);
+    assert_eq!(
+        reply.reply.entries.as_ref().map(Vec::len).unwrap_or(0),
+        1,
+        "covering tenant delegate must enumerate through Subscribe"
+    );
+}
+
+// Covers: ENBOX-ENC-005, ENBOX-ENC-002
+// Delegated delivery reads follow the grant-party rule: a tenant delegate sees
+// only deliveries addressed to its grantor (or itself as grantee), and when a
+// tenant grant is invoked alongside the delegated grant both must cover the
+// delivered role.
+#[tokio::test]
+async fn delegated_delivery_reads_follow_grant_party_and_tenant_grant_scope() {
+    const AUTHOR: &str = "did:example:bob";
+    const DELEGATE: &str = "did:example:carol";
+    let fixture = control_fixture().await;
+    let key_id = fixture.audience_key_id.clone();
+    admit_audience(&fixture, &key_id, "2025-01-01T00:01:00.000000Z").await;
+    grant_member_role(
+        &fixture.message_store,
+        CONTROL_TENANT,
+        "2025-01-01T00:01:10.000000Z",
+    )
+    .await;
+    grant_member_role(
+        &fixture.message_store,
+        AUTHOR,
+        "2025-01-01T00:01:10.000000Z",
+    )
+    .await;
+
+    async fn admit_delivery_to(
+        fixture: &ControlFixture,
+        recipient: &str,
+        timestamp: &str,
+    ) -> String {
+        let ciphertext = Bytes::from_static(b"sealed key material");
+        let write = control_write(
+            DELIVERY_PATH,
+            delivery_tags("member", "", &fixture.audience_key_id, "roleHolder"),
+            &ciphertext,
+            timestamp,
+            |spec| {
+                spec.recipient = Some(recipient.to_string());
+                spec.encryption = Some(delivery_envelope());
+            },
+        )
+        .await;
+        let record_id = write["recordId"].as_str().unwrap().to_string();
+        let reply = fixture
+            .handler
+            .run(CONTROL_TENANT, &write, Some(ciphertext))
+            .await;
+        assert_eq!(reply.status.code, 202, "{}", reply.status.detail);
+        record_id
+    }
+
+    let tenant_delivery =
+        admit_delivery_to(&fixture, CONTROL_TENANT, "2025-01-01T00:02:00.000000Z").await;
+    let bob_delivery = admit_delivery_to(&fixture, AUTHOR, "2025-01-01T00:03:00.000000Z").await;
+
+    let resolver = Arc::new(control_resolver(&[CONTROL_TENANT, AUTHOR, DELEGATE]));
+    let (_, covering_tenant_delegate) = embedded_control_grant(
+        CONTROL_TENANT,
+        test_signer(),
+        DELEGATE,
+        "Read",
+        "member",
+        "2025-01-01T00:00:10.000000Z",
+    )
+    .await;
+    let (_, narrow_tenant_delegate) = embedded_control_grant(
+        CONTROL_TENANT,
+        test_signer(),
+        DELEGATE,
+        "Read",
+        "plain",
+        "2025-01-01T00:00:10.000000Z",
+    )
+    .await;
+
+    let delivery_filter = json!({
+        "module": CONTROL_MODULE,
+        "modulePath": DELIVERY_PATH,
+    });
+    let query_handler =
+        RecordsQueryHandler::new(fixture.message_store.clone(), Some(resolver.clone()));
+    let covering_query = signed_control_read_request(
+        unsigned_query_message(delivery_filter.clone()),
+        signer_for(DELEGATE),
+        Some(&covering_tenant_delegate),
+        None,
+        None,
+    )
+    .await;
+    let reply = query_handler
+        .run(CONTROL_TENANT, &covering_query, None)
+        .await;
+    assert_eq!(reply.status.code, 200, "{}", reply.status.detail);
+    let ids: Vec<String> = reply
+        .reply
+        .entries
+        .as_ref()
+        .map(|entries| {
+            entries
+                .iter()
+                .filter_map(|entry| crate::descriptors::messages::record_id(&entry.message))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(
+        ids,
+        vec![tenant_delivery.clone()],
+        "tenant delegate must see only its grantor's delivery"
+    );
+
+    let narrow_query = signed_control_read_request(
+        unsigned_query_message(delivery_filter),
+        signer_for(DELEGATE),
+        Some(&narrow_tenant_delegate),
+        None,
+        None,
+    )
+    .await;
+    let reply = query_handler.run(CONTROL_TENANT, &narrow_query, None).await;
+    assert_eq!(reply.status.code, 200, "{}", reply.status.detail);
+    assert_eq!(
+        reply.reply.entries.as_ref().map(Vec::len).unwrap_or(0),
+        0,
+        "a narrow delegated grant must not expose deliveries"
+    );
+
+    let reader = RecordsReadHandler::new(
+        fixture.message_store.clone(),
+        TestDataStore::default(),
+        Some(resolver),
+    );
+    let read = signed_control_read_request(
+        unsigned_read_message(json!({ "recordId": tenant_delivery })),
+        signer_for(DELEGATE),
+        Some(&covering_tenant_delegate),
+        None,
+        None,
+    )
+    .await;
+    let reply = reader.run(CONTROL_TENANT, &read, None).await;
+    assert_eq!(reply.status.code, 200, "{}", reply.status.detail);
+
+    let read = signed_control_read_request(
+        unsigned_read_message(json!({ "recordId": bob_delivery.clone() })),
+        signer_for(DELEGATE),
+        Some(&covering_tenant_delegate),
+        None,
+        None,
+    )
+    .await;
+    let reply = reader.run(CONTROL_TENANT, &read, None).await;
+    assert_eq!(reply.status.code, 401, "{}", reply.status.detail);
+
+    let (_, bob_delegated) = embedded_control_grant(
+        AUTHOR,
+        bob_signer(),
+        DELEGATE,
+        "Read",
+        "member",
+        "2025-01-01T00:00:10.000000Z",
+    )
+    .await;
+    let narrow_bob_grant = issue_grant(
+        &fixture,
+        "Read",
+        AUTHOR,
+        "plain",
+        "2025-01-01T00:00:20.000000Z",
+    )
+    .await;
+    let covering_bob_grant = issue_grant(
+        &fixture,
+        "Read",
+        AUTHOR,
+        "member",
+        "2025-01-01T00:00:25.000000Z",
+    )
+    .await;
+
+    let read = signed_control_read_request(
+        unsigned_read_message(json!({ "recordId": bob_delivery.clone() })),
+        signer_for(DELEGATE),
+        Some(&bob_delegated),
+        None,
+        None,
+    )
+    .await;
+    let reply = reader.run(CONTROL_TENANT, &read, None).await;
+    assert_eq!(reply.status.code, 200, "{}", reply.status.detail);
+
+    let read = signed_control_read_request(
+        unsigned_read_message(json!({ "recordId": bob_delivery.clone() })),
+        signer_for(DELEGATE),
+        Some(&bob_delegated),
+        Some(&narrow_bob_grant),
+        None,
+    )
+    .await;
+    let reply = reader.run(CONTROL_TENANT, &read, None).await;
+    assert_eq!(
+        reply.status.code, 401,
+        "an unrelated tenant grant must reject the delivery read: {}",
+        reply.status.detail
+    );
+
+    let read = signed_control_read_request(
+        unsigned_read_message(json!({ "recordId": bob_delivery })),
+        signer_for(DELEGATE),
+        Some(&bob_delegated),
+        Some(&covering_bob_grant),
+        None,
+    )
+    .await;
+    let reply = reader.run(CONTROL_TENANT, &read, None).await;
+    assert_eq!(
+        reply.status.code, 200,
+        "both grants covering the delivered role must authorize the read: {}",
+        reply.status.detail
     );
 }
