@@ -1659,6 +1659,9 @@ impl AuthManager {
             .fetch_remote_grants(fetch_request.clone())
             .await
             .map_err(AuthManagerError::RemoteGrants)?;
+        if !self.is_session_current(session) {
+            return Ok(SyncRemoteGrantsResult::default());
+        }
         if remote_entries.is_empty() {
             return Ok(SyncRemoteGrantsResult::default());
         }
@@ -1666,6 +1669,9 @@ impl AuthManager {
             .fetch_local_grants(fetch_request.clone())
             .await
             .map_err(AuthManagerError::RemoteGrants)?;
+        if !self.is_session_current(session) {
+            return Ok(SyncRemoteGrantsResult::default());
+        }
         let local_grant_ids: BTreeSet<String> = local_entries
             .iter()
             .map(|entry| entry.grant.id.clone())
@@ -1698,7 +1704,6 @@ impl AuthManager {
             return Ok(SyncRemoteGrantsResult::default());
         }
 
-        let _operations = self.operations.lock().await;
         if !self.is_session_current(session) {
             return Ok(SyncRemoteGrantsResult::default());
         }
@@ -1710,6 +1715,9 @@ impl AuthManager {
             })
             .await
             .map_err(AuthManagerError::RemoteGrants)?;
+        if !self.is_session_current(session) {
+            return Ok(SyncRemoteGrantsResult::default());
+        }
         if imported.is_empty() {
             return Ok(SyncRemoteGrantsResult::default());
         }
@@ -1728,16 +1736,25 @@ impl AuthManager {
             &revocations,
         )
         .await?;
+        if !self.is_session_current(session) {
+            return Ok(SyncRemoteGrantsResult::default());
+        }
         let active_entries = source
             .fetch_local_grants(fetch_request)
             .await
             .map_err(AuthManagerError::RemoteGrants)?;
+        if !self.is_session_current(session) {
+            return Ok(SyncRemoteGrantsResult::default());
+        }
         let now_ms = (self.clock)().timestamp_millis();
         let scope =
             derive_sync_scope_from_grants(active_entries.iter().map(|entry| &entry.grant), now_ms);
         let mut sync_scope_updated = false;
         if !scope.is_empty() {
             if let Some(controller) = &self.sync_scope_controller {
+                if !self.is_session_current(session) {
+                    return Ok(SyncRemoteGrantsResult::default());
+                }
                 sync_scope_updated = controller
                     .ensure_identity_options(EnsureIdentityOptionsRequest {
                         connected_did: connected.to_string(),
@@ -1746,6 +1763,9 @@ impl AuthManager {
                     })
                     .await
                     .map_err(AuthManagerError::RemoteGrants)?;
+                if !self.is_session_current(session) {
+                    return Ok(SyncRemoteGrantsResult::default());
+                }
             }
         }
         Ok(SyncRemoteGrantsResult {
@@ -4506,6 +4526,8 @@ mod tests {
         state: Arc<Mutex<MockGrantSourceState>>,
         entered: Option<Arc<Notify>>,
         release: Option<Arc<Notify>>,
+        import_entered: Option<Arc<Notify>>,
+        import_release: Option<Arc<Notify>>,
     }
 
     impl MockGrantSource {
@@ -4518,6 +4540,8 @@ mod tests {
                 })),
                 entered: None,
                 release: None,
+                import_entered: None,
+                import_release: None,
             }
         }
 
@@ -4536,8 +4560,16 @@ mod tests {
                 })),
                 entered: Some(entered.clone()),
                 release: Some(release.clone()),
+                import_entered: None,
+                import_release: None,
             };
             (source, entered, release)
+        }
+
+        fn with_import_gate(mut self, entered: Arc<Notify>, release: Arc<Notify>) -> Self {
+            self.import_entered = Some(entered);
+            self.import_release = Some(release);
+            self
         }
 
         fn set_remote(&self, remote: Vec<PermissionGrantEntry>) {
@@ -4597,11 +4629,21 @@ mod tests {
             &'a self,
             request: RemoteGrantImportRequest,
         ) -> RemoteGrantsFuture<'a, Vec<PermissionGrantEntry>> {
+            let state = self.state.clone();
+            let entered = self.import_entered.clone();
+            let release = self.import_release.clone();
             Box::pin(async move {
-                let mut state = lock_unpoisoned(&self.state);
-                state.import_calls += 1;
-                state.local.extend(request.grants.clone());
-                Ok(request.grants)
+                {
+                    let mut state = lock_unpoisoned(&state);
+                    state.import_calls += 1;
+                }
+                if let (Some(entered), Some(release)) = (entered, release) {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                let grants = request.grants;
+                lock_unpoisoned(&state).local.extend(grants.clone());
+                Ok(grants)
             })
         }
     }
@@ -4610,6 +4652,8 @@ mod tests {
     struct RecordingSyncScope {
         calls: Mutex<Vec<EnsureIdentityOptionsRequest>>,
         updated: bool,
+        entered: Option<Arc<Notify>>,
+        release: Option<Arc<Notify>>,
     }
 
     impl RecordingSyncScope {
@@ -4617,7 +4661,24 @@ mod tests {
             Self {
                 calls: Mutex::new(Vec::new()),
                 updated,
+                entered: None,
+                release: None,
             }
+        }
+
+        fn gated(updated: bool) -> (Self, Arc<Notify>, Arc<Notify>) {
+            let entered = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            (
+                Self {
+                    calls: Mutex::new(Vec::new()),
+                    updated,
+                    entered: Some(entered.clone()),
+                    release: Some(release.clone()),
+                },
+                entered,
+                release,
+            )
         }
 
         fn take_calls(&self) -> Vec<EnsureIdentityOptionsRequest> {
@@ -4630,9 +4691,16 @@ mod tests {
             &'a self,
             request: EnsureIdentityOptionsRequest,
         ) -> SyncScopeFuture<'a, bool> {
+            let updated = self.updated;
+            let entered = self.entered.clone();
+            let release = self.release.clone();
             Box::pin(async move {
                 lock_unpoisoned(&self.calls).push(request);
-                Ok(self.updated)
+                if let (Some(entered), Some(release)) = (entered, release) {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+                Ok(updated)
             })
         }
     }
@@ -4913,6 +4981,89 @@ mod tests {
         assert_eq!(result.imported_count, 1);
         assert_eq!(source.fetch_remote_calls(), 2);
         assert_eq!(source.import_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn sync_remote_grants_lock_completes_while_import_is_pending() {
+        let fixture = fixture_with_vault(true).await;
+        add_delegate_identity(&fixture).await;
+        let (clock, _time) = fixed_clock(1_700_000_000_000);
+        let future = at_millis(1_700_000_060_000);
+        let remote = vec![test_grant(
+            "grant-a",
+            "did:example:owner",
+            "did:example:delegate",
+            test_scope(Some("https://module.example/notes")),
+            future,
+            Some("e30"),
+        )];
+        let import_entered = Arc::new(Notify::new());
+        let import_release = Arc::new(Notify::new());
+        let source = Arc::new(
+            MockGrantSource::new(remote, Vec::new())
+                .with_import_gate(import_entered.clone(), import_release.clone()),
+        );
+        let manager =
+            Arc::new(delegated_manager(&fixture, Some(source.clone()), None, clock).await);
+        let sync = {
+            let manager = manager.clone();
+            tokio::spawn(async move {
+                manager
+                    .sync_remote_grants(SyncRemoteGrantsOptions::default())
+                    .await
+            })
+        };
+        import_entered.notified().await;
+        let lock = tokio::time::timeout(Duration::from_secs(1), manager.lock())
+            .await
+            .expect("lock must complete while import seam is pending");
+        lock.unwrap();
+        import_release.notify_one();
+        let result = sync.await.unwrap().unwrap();
+        assert_eq!(result, SyncRemoteGrantsResult::default());
+        assert!(manager.session().is_none());
+        assert_eq!(source.import_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn sync_remote_grants_lock_completes_while_scope_update_is_pending() {
+        let fixture = fixture_with_vault(true).await;
+        add_delegate_identity(&fixture).await;
+        let (clock, _time) = fixed_clock(1_700_000_000_000);
+        let future = at_millis(1_700_000_060_000);
+        let remote = vec![test_grant(
+            "grant-a",
+            "did:example:owner",
+            "did:example:delegate",
+            test_scope(Some("https://module.example/notes")),
+            future,
+            Some("e30"),
+        )];
+        let source = Arc::new(MockGrantSource::new(remote, Vec::new()));
+        let (scope, scope_entered, scope_release) = RecordingSyncScope::gated(true);
+        let scope = Arc::new(scope);
+        let manager = Arc::new(
+            delegated_manager(&fixture, Some(source.clone()), Some(scope.clone()), clock).await,
+        );
+        let sync = {
+            let manager = manager.clone();
+            tokio::spawn(async move {
+                manager
+                    .sync_remote_grants(SyncRemoteGrantsOptions::default())
+                    .await
+            })
+        };
+        scope_entered.notified().await;
+        let lock = tokio::time::timeout(Duration::from_secs(1), manager.lock())
+            .await
+            .expect("lock must complete while sync scope seam is pending");
+        lock.unwrap();
+        scope_release.notify_one();
+        let result = sync.await.unwrap().unwrap();
+        assert_eq!(result, SyncRemoteGrantsResult::default());
+        assert!(manager.session().is_none());
+        assert_eq!(source.import_calls(), 1);
+        assert_eq!(scope.take_calls().len(), 1);
     }
 
     #[tokio::test]
