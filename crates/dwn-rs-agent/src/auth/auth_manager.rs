@@ -1189,7 +1189,7 @@ impl AuthManager {
             }
         }
         Err(AuthManagerError::PasswordRequired {
-            detail: "connect_headless() requires a password. Provide one via options.password, a passwordProvider, or the AuthManager default."
+            detail: "A password is required. Provide one via options.password, a passwordProvider, or the AuthManager default."
                 .to_string(),
         })
     }
@@ -2499,6 +2499,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code(), "AuthManagerPasswordRequired");
+        assert!(!error.to_string().contains("connect_headless"));
         assert!(fixture.vault.is_locked().await);
         assert!(fixture.manager.session().is_none());
         let error = fixture
@@ -3056,6 +3057,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code(), "AuthManagerPasswordRequired");
+        assert!(!error.to_string().contains("connect_headless"));
         assert_eq!(fixture.manager.state(), AuthState::Uninitialized);
         assert!(fixture.vault.is_locked().await);
         assert!(fixture.manager.session().is_none());
