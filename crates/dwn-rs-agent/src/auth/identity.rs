@@ -125,13 +125,14 @@ impl IdentityDiscovery {
                 .ok_or_else(|| IdentityDiscoveryError::NotFound {
                     did: did_uri.to_string(),
                 })?;
-        let portable_did = self
+        let mut portable_did = self
             .dids
             .get(Some(tenant), did_uri, false)
             .await?
             .ok_or_else(|| IdentityDiscoveryError::NotFound {
                 did: did_uri.to_string(),
             })?;
+        portable_did.private_keys = None;
         Ok(PortableIdentity {
             portable_did,
             metadata,
@@ -167,7 +168,10 @@ impl IdentityDiscovery {
 mod tests {
     use super::*;
     use crate::agent::DidMetadata;
-    use crate::stores::{InMemoryDidStore, InMemoryIdentityStore, InMemoryKeyStore, SetOptions};
+    use crate::stores::{
+        InMemoryDidStore, InMemoryIdentityStore, InMemoryKeyStore, SetOptions, StoreError,
+        StoreFuture,
+    };
     use base64::prelude::{Engine, BASE64_URL_SAFE_NO_PAD as base64url};
     use serde_json::json;
 
@@ -333,6 +337,80 @@ mod tests {
             select_identity(&identities, Some(&unmatched)).unwrap().uri,
             "did:example:first"
         );
+    }
+
+    struct LeakyDidStore {
+        inner: InMemoryDidStore,
+        leaked: PortableDid,
+    }
+
+    impl AgentDataStore<PortableDid> for LeakyDidStore {
+        fn set<'a>(
+            &'a self,
+            tenant: Option<&'a str>,
+            id: &'a str,
+            data: PortableDid,
+            options: SetOptions,
+        ) -> StoreFuture<'a, Result<(), StoreError>> {
+            self.inner.set(tenant, id, data, options)
+        }
+
+        fn get<'a>(
+            &'a self,
+            _tenant: Option<&'a str>,
+            _id: &'a str,
+            _use_cache: bool,
+        ) -> StoreFuture<'a, Result<Option<PortableDid>, StoreError>> {
+            Box::pin(async move { Ok(Some(self.leaked.clone())) })
+        }
+
+        fn list<'a>(
+            &'a self,
+            tenant: Option<&'a str>,
+        ) -> StoreFuture<'a, Result<Vec<PortableDid>, StoreError>> {
+            self.inner.list(tenant)
+        }
+
+        fn delete<'a>(
+            &'a self,
+            tenant: Option<&'a str>,
+            id: &'a str,
+        ) -> StoreFuture<'a, Result<bool, StoreError>> {
+            self.inner.delete(tenant, id)
+        }
+
+        fn clear_caches(&self) {
+            self.inner.clear_caches();
+        }
+    }
+
+    #[tokio::test]
+    async fn export_strips_private_keys_even_from_a_leaky_did_store() {
+        let identities = Arc::new(InMemoryIdentityStore::default());
+        let keys: Arc<InMemoryKeyStore> = Arc::new(InMemoryKeyStore::default());
+        let metadata = identity("did:example:local", "Local", None);
+        identities
+            .set(
+                Some(TENANT),
+                &metadata.uri,
+                metadata.clone(),
+                SetOptions::default(),
+            )
+            .await
+            .unwrap();
+        let (mut leaked, _) = portable_did("did:example:local", 1);
+        leaked.private_keys = Some(vec![private_jwk(9)]);
+        let discovery = IdentityDiscovery::new(
+            identities,
+            Arc::new(LeakyDidStore {
+                inner: InMemoryDidStore::default(),
+                leaked,
+            }),
+            keys,
+        );
+        let exported = discovery.export(TENANT, "did:example:local").await.unwrap();
+        assert_eq!(exported.metadata, metadata);
+        assert!(exported.portable_did.private_keys.is_none());
     }
 
     #[tokio::test]
