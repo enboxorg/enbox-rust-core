@@ -904,7 +904,7 @@ impl DelegateDecryption {
         grant_id: &str,
         now: DateTime<Utc>,
     ) -> Result<bool, DelegateDecryptError> {
-        let descriptor = QueryDescriptor {
+        let descriptor = ReadDescriptor {
             message_timestamp: now,
             filter: RecordsFilter {
                 parent_id: Some(grant_id.to_string()),
@@ -912,19 +912,34 @@ impl DelegateDecryption {
                 module_path: Some(PERMISSIONS_REVOCATION_PATH.to_string()),
                 ..Default::default()
             },
-            pagination: None,
             permission_grant_id: None,
             date_sort: None,
+            include_replication_support: None,
         };
-        let entries = self
-            .query_records(
-                grantee_did,
-                grantor_did,
-                &descriptor,
-                "query permission grant revocations",
-            )
+        let operation = "query permission grant revocations";
+        let message = self
+            .signed_request(grantee_did, &descriptor, operation)
             .await?;
-        Ok(!entries.is_empty())
+        let response = self
+            .read_through_request(grantor_did, message, &revocation_usable, operation)
+            .await?;
+        if response.status.code == 404 {
+            return Ok(false);
+        }
+        if response.status.code != 200 {
+            return Err(DelegateDecryptError::Lookup {
+                operation,
+                detail: format!("({}) {}", response.status.code, response.status.detail),
+            });
+        }
+        let reply: record_replies::Read =
+            serde_json::from_value(response.body).map_err(|error| {
+                DelegateDecryptError::Lookup {
+                    operation,
+                    detail: format!("invalid read reply body: {error}"),
+                }
+            })?;
+        Ok(reply.entry.and_then(|entry| entry.records_write).is_some())
     }
 
     async fn query_records(
@@ -1158,7 +1173,7 @@ impl DelegateDecryption {
                 operation,
                 detail: error.to_string(),
             })?;
-        if result.remote == RemoteReadOutcome::Failed {
+        if result.remote == RemoteReadOutcome::Failed && !result.failures.is_empty() {
             if let Some(failure) = result
                 .failures
                 .iter()
@@ -1168,16 +1183,12 @@ impl DelegateDecryption {
                     detail: failure.detail.clone(),
                 });
             }
-            let detail = if result.failures.is_empty() {
-                "remote DWN read failed".to_string()
-            } else {
-                result
-                    .failures
-                    .iter()
-                    .map(|failure| format!("{}: {}", failure.endpoint, failure.detail))
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            };
+            let detail = result
+                .failures
+                .iter()
+                .map(|failure| format!("{}: {}", failure.endpoint, failure.detail))
+                .collect::<Vec<_>>()
+                .join("; ");
             return Err(DelegateDecryptError::Lookup { operation, detail });
         }
         Ok(result.response)
@@ -1592,6 +1603,15 @@ fn read_usable(response: &DwnResponse) -> bool {
     has_entry && has_data
 }
 
+fn revocation_usable(response: &DwnResponse) -> bool {
+    response.status.code == 200
+        && response
+            .body
+            .get("entry")
+            .and_then(|entry| entry.get("recordsWrite"))
+            .is_some()
+}
+
 async fn read_dwn_data(
     data: DwnData,
     operation: &'static str,
@@ -1771,24 +1791,29 @@ mod tests {
                             return Ok(response(200, query_body(entries)));
                         }
                         if descriptor["filter"]["parentId"].is_string() {
-                            state.revocation_queries.fetch_add(1, Ordering::SeqCst);
-                            if state.fail_revocation {
-                                return Ok(response(500, json!({ "entries": [] })));
-                            }
-                            let parent_id = descriptor["filter"]["parentId"]
-                                .as_str()
-                                .unwrap_or_default();
-                            let entries = if state.revoked || state.revoked_ids.contains(parent_id)
-                            {
-                                state.grant_message.iter().cloned().collect()
-                            } else {
-                                Vec::new()
-                            };
-                            return Ok(response(200, query_body(entries)));
+                            return Ok(response(200, query_body(Vec::new())));
                         }
                         Ok(response(200, query_body(Vec::new())))
                     }
                     ("Records", "Read") => {
+                        if descriptor["filter"]["parentId"].is_string() {
+                            state.revocation_queries.fetch_add(1, Ordering::SeqCst);
+                            if state.fail_revocation {
+                                return Ok(response(500, json!({})));
+                            }
+                            let parent_id = descriptor["filter"]["parentId"]
+                                .as_str()
+                                .unwrap_or_default();
+                            if state.revoked || state.revoked_ids.contains(parent_id) {
+                                let body = json!({
+                                    "entry": {
+                                        "recordsWrite": state.grant_message,
+                                    }
+                                });
+                                return Ok(response(200, body));
+                            }
+                            return Ok(response(404, json!({})));
+                        }
                         let record_id = descriptor["filter"]["recordId"]
                             .as_str()
                             .unwrap_or_default();
@@ -1843,6 +1868,12 @@ mod tests {
             let message = request.message.clone();
             Box::pin(async move {
                 let descriptor = &message["descriptor"];
+                if descriptor["interface"].as_str() == Some("Records")
+                    && descriptor["method"].as_str() == Some("Read")
+                    && descriptor["filter"]["parentId"].is_string()
+                {
+                    return Ok(response(404, json!({})));
+                }
                 let entries = if descriptor["interface"].as_str() == Some("Records")
                     && descriptor["method"].as_str() == Some("Query")
                     && descriptor["filter"]["module"].as_str() == Some(ENCRYPTION_MODULE_URI)
