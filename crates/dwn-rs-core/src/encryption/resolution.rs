@@ -13,7 +13,7 @@
 //! never populate a cache; that invariant is the caller's to keep.
 
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use ssi_jwk::JWK;
 use thiserror::Error;
 
@@ -30,7 +30,7 @@ use crate::permissions::PermissionGrant;
 /// A decrypted grant-key payload, structurally validated. Shape follows the
 /// agent `assertGrantKeyPayload` / `isModulePathKeyMaterial` /
 /// `isX25519KeyMaterial` predicates; additional properties are accepted.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct GrantKeyPayload {
     #[serde(rename = "grantId")]
     pub grant_id: String,
@@ -39,15 +39,19 @@ pub struct GrantKeyPayload {
     pub key_material: KeyMaterial,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PayloadScope {
     pub scheme: String,
     pub module: String,
-    #[serde(rename = "modulePath", default)]
+    #[serde(
+        rename = "modulePath",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub module_path: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct KeyMaterial {
     pub algorithm: String,
     #[serde(rename = "derivationScheme")]
@@ -368,6 +372,37 @@ mod tests {
             revoked: false,
             now: Utc.with_ymd_and_hms(2025, 1, 3, 0, 0, 0).unwrap(),
         }
+    }
+
+    #[test]
+    fn grant_key_payload_serializes_upstream_shape_and_round_trips() {
+        let (public, private, key_id) = keypair();
+        let payload = make_payload(&key_id, public, private);
+        let value = serde_json::to_value(&payload).expect("serialize payload");
+        assert_eq!(value["scope"]["scheme"], "modulePath");
+        assert_eq!(value["scope"]["module"], MODULE);
+        assert_eq!(value["scope"]["modulePath"], "team");
+        assert_eq!(value["keyMaterial"]["algorithm"], KEY_AGREEMENT_ALGORITHM);
+        assert_eq!(value["keyMaterial"]["derivationScheme"], "modulePath");
+        let bytes = serde_json::to_vec(&payload).expect("payload bytes");
+        let parsed = parse_grant_key_payload(&bytes).expect("round trip");
+        assert_eq!(parsed.scope.module_path.as_deref(), Some("team"));
+
+        let mut module_scoped = payload.clone();
+        module_scoped.scope.module_path = None;
+        let bytes = serde_json::to_vec(&module_scoped).expect("module payload bytes");
+        let raw: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        assert!(
+            raw["scope"].get("modulePath").is_none(),
+            "absent modulePath must be omitted, not null"
+        );
+        assert_eq!(
+            parse_grant_key_payload(&bytes)
+                .expect("parsed")
+                .scope
+                .module_path,
+            None
+        );
     }
 
     // Covers: ENBOX-ENC-002, DWN-AUTH-005, DWN-ENC-001

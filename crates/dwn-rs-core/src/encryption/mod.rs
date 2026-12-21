@@ -41,6 +41,8 @@ pub const SEAL_DERIVATION_SCHEME: &str = "seal";
 pub const ENCRYPTION_MODULE_URI: &str = "https://identity.foundation/dwn/modules/encryption";
 pub const ENCRYPTION_MODULE_GRANT_KEY_PATH: &str = "grantKey";
 pub const ENCRYPTION_MODULE_WRAPPED_GRANT_KEY_PATH: &str = "wrappedGrantKey";
+/// Format identifier of the plaintext `wrappedGrantKey` envelope.
+pub const WRAPPED_GRANT_KEY_FORMAT: &str = "enbox/wrapped-grant-key@1";
 /// Reserved virtual module-path root owning the control record paths
 /// below. A module definition may never declare it; enforcement lives with
 /// the rest of module-definition validation in
@@ -282,6 +284,38 @@ impl KeyEncryptionInput {
             KeyEncryptionInput::RoleAudience { algorithm, .. } => *algorithm,
         }
     }
+}
+
+/// Plaintext envelope stored as the data of a `wrappedGrantKey` delivery.
+///
+/// The inner `keyEncryption` entry omits `derivationScheme`; unwrapping uses
+/// the modulePath derivation info bound to the grantee root key's thumbprint.
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+pub struct WrappedGrantKeyEnvelope {
+    pub format: String,
+    #[serde(rename = "keyEncryption")]
+    pub key_encryption: WrappedGrantKeyKeyEncryption,
+    #[serde(rename = "contentEncryption")]
+    pub content_encryption: WrappedGrantKeyContentEncryption,
+    pub ciphertext: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+pub struct WrappedGrantKeyKeyEncryption {
+    pub algorithm: KeyAgreementAlgorithm,
+    #[serde(rename = "keyId")]
+    pub key_id: String,
+    #[serde(rename = "ephemeralPublicKey")]
+    pub ephemeral_public_key: JWK,
+    #[serde(rename = "encryptedKey")]
+    pub encrypted_key: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+pub struct WrappedGrantKeyContentEncryption {
+    pub algorithm: ContentEncryptionAlgorithm,
+    #[serde(rename = "initializationVector")]
+    pub initialization_vector: String,
 }
 
 /// Agent encryption-control seal key wrap. This is a separate type from
@@ -643,6 +677,37 @@ fn validate_key_agreement_algorithm(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapped_grant_key_envelope_round_trips_against_schema() {
+        let envelope = WrappedGrantKeyEnvelope {
+            format: WRAPPED_GRANT_KEY_FORMAT.to_string(),
+            key_encryption: WrappedGrantKeyKeyEncryption {
+                algorithm: KeyAgreementAlgorithm::X25519HkdfSha256A256Kw,
+                key_id: "Xf7dO2vUf2-ijuFdlp1bsOpTd01Ii9r53xxuASSz7yI".to_string(),
+                ephemeral_public_key: x25519::public_jwk(&[9; 32]),
+                encrypted_key: base64url.encode([1; 24]),
+            },
+            content_encryption: WrappedGrantKeyContentEncryption {
+                algorithm: ContentEncryptionAlgorithm::A256Ctr,
+                initialization_vector: base64url.encode([2; 16]),
+            },
+            ciphertext: base64url.encode(b"ciphertext"),
+        };
+        let value = serde_json::to_value(&envelope).expect("serialize envelope");
+        assert!(
+            value["keyEncryption"].get("derivationScheme").is_none(),
+            "wrapped keyEncryption must omit derivationScheme"
+        );
+        crate::validation::validate_against_schema(
+            crate::encryption::module::WRAPPED_GRANT_KEY_ENVELOPE_SCHEMA_URI,
+            &value,
+        )
+        .expect("wrapped envelope schema");
+        let back: WrappedGrantKeyEnvelope =
+            serde_json::from_value(value).expect("deserialize envelope");
+        assert_eq!(back, envelope);
+    }
 
     #[test]
     fn derive_private_key_bytes_matches_upstream_hd_key_contract() {
