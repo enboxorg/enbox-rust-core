@@ -12,6 +12,8 @@
 //! delivery belong to the wiring layer. Failures yield no usable key and
 //! never populate a cache; that invariant is the caller's to keep.
 
+use std::fmt;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use ssi_jwk::JWK;
@@ -51,7 +53,7 @@ pub struct PayloadScope {
     pub module_path: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub struct KeyMaterial {
     pub algorithm: String,
     #[serde(rename = "derivationScheme")]
@@ -64,6 +66,20 @@ pub struct KeyMaterial {
     pub public_key_jwk: JWK,
     #[serde(rename = "privateKeyJwk")]
     pub private_key_jwk: JWK,
+}
+
+impl fmt::Debug for KeyMaterial {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("KeyMaterial")
+            .field("algorithm", &self.algorithm)
+            .field("derivation_scheme", &self.derivation_scheme)
+            .field("key_id", &self.key_id)
+            .field("derivation_path", &self.derivation_path)
+            .field("public_key_jwk", &self.public_key_jwk)
+            .field("private_key_jwk", &"<redacted>")
+            .finish()
+    }
 }
 
 /// The delivery record's tags as plain strings.
@@ -372,6 +388,30 @@ mod tests {
             revoked: false,
             now: Utc.with_ymd_and_hms(2025, 1, 3, 0, 0, 0).unwrap(),
         }
+    }
+
+    #[test]
+    fn grant_key_payload_debug_redacts_private_key() {
+        use base64::prelude::{Engine as _, BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD};
+
+        let (public, private, key_id) = keypair();
+        let payload = make_payload(&key_id, public, private.clone());
+        let debug = format!("{payload:?}");
+        assert!(debug.contains(&key_id), "{debug}");
+        assert!(debug.contains("redacted"), "{debug}");
+
+        let value = serde_json::to_value(&private).expect("private JWK json");
+        let d = value["d"].as_str().expect("private d");
+        let bytes = BASE64_URL_SAFE_NO_PAD.decode(d).expect("decoded d");
+        assert!(!debug.contains(d), "base64url private key leaked: {debug}");
+        assert!(
+            !debug.contains(&format!("{bytes:?}")),
+            "raw private key bytes leaked: {debug}"
+        );
+        assert!(
+            !debug.contains(&BASE64_STANDARD.encode(&bytes)),
+            "base64 private key leaked: {debug}"
+        );
     }
 
     #[test]
