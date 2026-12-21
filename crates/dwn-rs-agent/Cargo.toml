@@ -37,7 +37,7 @@ ssi-dids-core = "0.3.1"
 ssi-jwk = { version = "0.4.0", default-features = false, features = ["secp256r1", "secp256k1", "ed25519"] }
 ssi-jws = { version = "0.5.0", default-features = false }
 ssi-claims-core = { version = "0.2.0", default-features = false }
-tokio = { version = "1.39.2", features = ["rt", "sync"] }
+tokio = { version = "1.39.2", features = ["rt", "sync", "time"] }
 tokio-util = { version = "0.7.12", features = ["rt"] }
 ulid = { version = "3.0.0", features = ["serde"] }
 url = { version = "2.5.0", features = ["serde"] }
