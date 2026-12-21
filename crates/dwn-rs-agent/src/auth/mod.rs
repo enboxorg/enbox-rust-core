@@ -3,6 +3,7 @@
 pub mod auth_manager;
 pub mod connect;
 pub mod delegate_keys;
+pub mod discovery;
 pub mod identity;
 pub mod password_provider;
 pub mod session_state;
@@ -11,6 +12,7 @@ pub mod storage;
 
 pub use self::auth_manager::*;
 pub use self::delegate_keys::*;
+pub use self::discovery::*;
 pub use self::identity::*;
 pub use self::password_provider::*;
 pub use self::session_state::*;
