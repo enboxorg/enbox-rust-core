@@ -118,19 +118,30 @@ pub struct ResolutionInput<'a> {
 
 /// A key the resolution boundary releases: id plus private material plus the
 /// scope it was verified for.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct VerifiedGrantKey {
     pub key_id: String,
     pub private_key_jwk: JWK,
     pub scope: GrantedScope,
 }
 
+impl fmt::Debug for VerifiedGrantKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("VerifiedGrantKey")
+            .field("key_id", &self.key_id)
+            .field("private_key_jwk", &"<redacted>")
+            .field("scope", &self.scope)
+            .finish()
+    }
+}
+
 #[derive(Error, Debug, PartialEq, Eq)]
 pub enum ResolutionError {
-    #[error("grant-key payload is not JSON: {0}")]
-    Malformed(String),
-    #[error("grant-key payload fails its schema: {0}")]
-    SchemaInvalid(String),
+    #[error("grant-key payload is not JSON")]
+    Malformed,
+    #[error("grant-key payload fails its schema")]
+    SchemaInvalid,
     #[error("delivery is not a grant-key record: {0}")]
     Representation(String),
     #[error("grant-key payload does not match record tags")]
@@ -159,11 +170,12 @@ pub enum ResolutionError {
 /// representation. Schema first, then typed: the schema owns shapes the types
 /// cannot express, mirroring admission order.
 pub fn parse_grant_key_payload(bytes: &[u8]) -> Result<GrantKeyPayload, ResolutionError> {
-    let raw: serde_json::Value = serde_json::from_slice(bytes)
-        .map_err(|error| ResolutionError::Malformed(error.to_string()))?;
+    // Parser and schema details can echo input values; keep errors content-free.
+    let raw: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| ResolutionError::Malformed)?;
     crate::validation::validate_against_schema(GRANT_KEY_PAYLOAD_SCHEMA_URI, &raw)
-        .map_err(|error| ResolutionError::SchemaInvalid(error.to_string()))?;
-    serde_json::from_value(raw).map_err(|error| ResolutionError::Malformed(error.to_string()))
+        .map_err(|_| ResolutionError::SchemaInvalid)?;
+    serde_json::from_value(raw).map_err(|_| ResolutionError::Malformed)
 }
 
 /// Verifies a delivered key is usable now, for the target record. Any failure
@@ -391,6 +403,58 @@ mod tests {
     }
 
     #[test]
+    fn verified_grant_key_debug_and_parse_errors_hide_private_key_values() {
+        use base64::prelude::{Engine as _, BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD};
+
+        let (public, private, key_id) = keypair();
+        let payload = make_payload(&key_id, public, private.clone());
+        let grant = grant();
+        let verified = verify_grant_key_resolution(input(&grant, &payload, &key_id))
+            .expect("valid resolution");
+        let debug = format!("{verified:?}");
+        assert!(debug.contains(&key_id), "{debug}");
+        assert!(debug.contains("redacted"), "{debug}");
+
+        let value = serde_json::to_value(&private).expect("private JWK json");
+        let d = value["d"].as_str().expect("private d");
+        let bytes = BASE64_URL_SAFE_NO_PAD.decode(d).expect("decoded d");
+        assert!(!debug.contains(d), "private key leaked: {debug}");
+        assert!(
+            !debug.contains(&format!("{bytes:?}")),
+            "raw private bytes leaked: {debug}"
+        );
+        assert!(
+            !debug.contains(&BASE64_STANDARD.encode(&bytes)),
+            "base64 private key leaked: {debug}"
+        );
+
+        const SECRET_D: &str = "SECRET_D_VALUE_4f3a";
+
+        let malformed_bytes = format!("{{\"privateKeyJwk\":{{\"d\":\"{SECRET_D}\"}}}} trailing");
+        let malformed = parse_grant_key_payload(malformed_bytes.as_bytes()).unwrap_err();
+        assert_eq!(malformed, ResolutionError::Malformed);
+        assert!(!malformed.to_string().contains(SECRET_D), "{malformed}");
+
+        let mut schema_value = valid_payload_json(&key_id);
+        schema_value["scope"]["scheme"] = serde_json::json!(SECRET_D);
+        let schema_error =
+            parse_grant_key_payload(&serde_json::to_vec(&schema_value).unwrap()).unwrap_err();
+        assert_eq!(schema_error, ResolutionError::SchemaInvalid);
+        assert!(
+            !schema_error.to_string().contains(SECRET_D),
+            "{schema_error}"
+        );
+
+        let mut typed_value = valid_payload_json(&key_id);
+        typed_value["keyMaterial"]["privateKeyJwk"] =
+            serde_json::json!({"kty": "OKP", "crv": "X25519", "x": "AAAA", "alg": SECRET_D});
+        let typed_error =
+            parse_grant_key_payload(&serde_json::to_vec(&typed_value).unwrap()).unwrap_err();
+        assert_eq!(typed_error, ResolutionError::Malformed);
+        assert!(!typed_error.to_string().contains(SECRET_D), "{typed_error}");
+    }
+
+    #[test]
     fn grant_key_payload_debug_redacts_private_key() {
         use base64::prelude::{Engine as _, BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD};
 
@@ -608,7 +672,7 @@ mod tests {
     fn payload_parsing_rejects_malformed_and_schema_invalid() {
         assert!(matches!(
             parse_grant_key_payload(b"not json{{{"),
-            Err(ResolutionError::Malformed(_))
+            Err(ResolutionError::Malformed)
         ));
 
         let (_, _, key_id) = keypair();
@@ -616,7 +680,7 @@ mod tests {
         raw.as_object_mut().unwrap().remove("keyMaterial");
         assert!(matches!(
             parse_grant_key_payload(&serde_json::to_vec(&raw).unwrap()),
-            Err(ResolutionError::SchemaInvalid(_))
+            Err(ResolutionError::SchemaInvalid)
         ));
 
         let parsed =
