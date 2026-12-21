@@ -25,6 +25,7 @@ pub struct RegistrationTokenData {
     pub refresh_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expires_at: Option<i64>,
+    #[serde(default)]
     pub token_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refresh_url: Option<String>,
@@ -130,6 +131,21 @@ pub trait TenantRegistrationClient: Send + Sync + 'static {
         refresh_url: &'a str,
         refresh_token: &'a str,
     ) -> SetupFuture<'a, RegistrationTokenData>;
+
+    /// Exchange a provider authorization code for registration credentials.
+    fn exchange_auth_code<'a>(
+        &'a self,
+        _token_url: &'a str,
+        _code: &'a str,
+        _dwn_endpoint: &'a str,
+    ) -> SetupFuture<'a, RegistrationTokenData> {
+        Box::pin(async move {
+            Err(AgentIdentityError::new(
+                "TenantRegistrationUnsupported",
+                "provider auth code exchange is not supported by this registration client",
+            ))
+        })
+    }
 }
 
 impl<T: ?Sized + TenantRegistrationClient> TenantRegistrationClient for Arc<T> {
@@ -156,6 +172,15 @@ impl<T: ?Sized + TenantRegistrationClient> TenantRegistrationClient for Arc<T> {
         refresh_token: &'a str,
     ) -> SetupFuture<'a, RegistrationTokenData> {
         (**self).refresh_registration_token(refresh_url, refresh_token)
+    }
+
+    fn exchange_auth_code<'a>(
+        &'a self,
+        token_url: &'a str,
+        code: &'a str,
+        dwn_endpoint: &'a str,
+    ) -> SetupFuture<'a, RegistrationTokenData> {
+        (**self).exchange_auth_code(token_url, code, dwn_endpoint)
     }
 }
 
