@@ -4,7 +4,9 @@
 //! `records::control`; the tests are split the same way, and everything they
 //! all need to build a tenant, a module and a control record lives here.
 
-use crate::auth::PrivateJwkSigner;
+use crate::auth::{Jws, PrivateJwkSigner, StaticPublicKeyResolver};
+use crate::cid::generate_cid_from_json;
+use crate::handlers::records::common::message_cid;
 
 use super::*;
 
@@ -201,12 +203,30 @@ async fn control_fixture_on(mut message_store: MemoryMessageStore) -> ControlFix
         handler: RecordsWriteHandler::new(
             message_store.clone(),
             data_store,
-            Some(Arc::new(test_resolver())),
+            Some(Arc::new(control_resolver(&[
+                "did:example:alice",
+                "did:example:bob",
+                "did:example:carol",
+                "did:example:dave",
+                "did:example:erin",
+                "did:example:frank",
+                "did:example:grace",
+                "did:example:mallory",
+                "did:example:eve",
+            ]))),
         ),
         message_store,
         audience_key_id: audience_key_jwk().thumbprint().unwrap(),
         seal_key_id: role_key_jwk().thumbprint().unwrap(),
     }
+}
+
+fn control_resolver(dids: &[&str]) -> StaticPublicKeyResolver {
+    StaticPublicKeyResolver::new(BTreeMap::from_iter(dids.iter().map(|did| {
+        let key_id = format!("{did}#key1");
+        let jwk = test_public_jwk(&key_id);
+        (key_id, jwk)
+    })))
 }
 
 /// Builds a control write, letting each test perturb exactly one thing.
@@ -253,9 +273,18 @@ fn delivery_tags(role_path: &str, context_id: &str, key_id: &str, authority: &st
 /// Grants `recipient` the `member` role by storing a role record directly:
 /// role membership is the module's business, not the control plane's.
 async fn grant_member_role(message_store: &MemoryMessageStore, recipient: &str, timestamp: &str) {
+    grant_role(message_store, recipient, "member", timestamp).await;
+}
+
+async fn grant_role(
+    message_store: &MemoryMessageStore,
+    recipient: &str,
+    module_path: &str,
+    timestamp: &str,
+) {
     let role = signed_write_message(WriteSpec {
         module: CONTROL_MODULE.to_string(),
-        module_path: "member".to_string(),
+        module_path: module_path.to_string(),
         recipient: Some(recipient.to_string()),
         ..WriteSpec::new(timestamp)
     })
@@ -273,7 +302,7 @@ async fn grant_member_role(message_store: &MemoryMessageStore, recipient: &str, 
         ),
         (
             "modulePath".to_string(),
-            Value::String("member".to_string()),
+            Value::String(module_path.to_string()),
         ),
         (
             "recipient".to_string(),
@@ -394,6 +423,106 @@ async fn signed_request(
     let signature = signature_for_descriptor(&descriptor, extra, signer).await;
     request["authorization"] = json!({ "signature": signature });
     request
+}
+
+/// Builds an embedded (not necessarily stored) delegated grant signed by
+/// `grantor`, with inline data so `authorDelegatedGrant` validation can parse
+/// its scope.
+async fn embedded_control_grant(
+    grantor: &str,
+    grantor_signer: PrivateJwkSigner,
+    grantee: &str,
+    method: &str,
+    module_path: &str,
+    timestamp: &str,
+) -> (String, serde_json::Value) {
+    let data = Bytes::from(
+        serde_json::to_vec(&json!({
+            "dateExpires": "2099-01-01T00:00:00.000000Z",
+            "scope": {
+                "interface": "Records",
+                "method": method,
+                "module": CONTROL_MODULE,
+                "modulePath": module_path
+            },
+            "delegated": true
+        }))
+        .unwrap(),
+    );
+    let grant = signed_write_message(WriteSpec {
+        author: grantor.to_string(),
+        signer: grantor_signer,
+        module: permissions::PERMISSIONS_MODULE_URI.to_string(),
+        module_path: permissions::PERMISSIONS_GRANT_PATH.to_string(),
+        recipient: Some(grantee.to_string()),
+        tags: Some(MapValue::from([(
+            "module".to_string(),
+            Value::String(CONTROL_MODULE.to_string()),
+        )])),
+        data_cid: generate_dag_pb_cid_from_bytes(&data).to_string(),
+        data_size: data.len() as u64,
+        data_format: "application/json".to_string(),
+        ..WriteSpec::new(timestamp)
+    })
+    .await;
+    let grant_id = grant["recordId"].as_str().unwrap().to_string();
+    let mut embedded = grant;
+    embedded["encodedData"] = json!(URL_SAFE_NO_PAD.encode(&data));
+    (grant_id, embedded)
+}
+
+/// Attaches an embedded author-delegated grant, re-signing with the existing
+/// signature payload preserved (moduleRole, permissionGrantId, encryptionCid).
+async fn attach_author_delegated_grant(
+    mut message: serde_json::Value,
+    grant: &serde_json::Value,
+    signer: PrivateJwkSigner,
+) -> serde_json::Value {
+    let grant_message: Message<Descriptor> = serde_json::from_value(grant.clone()).unwrap();
+    let grant_cid = message_cid(&grant_message).unwrap();
+    let descriptor = message["descriptor"].clone();
+    let payload = message["authorization"]["signature"]["payload"]
+        .as_str()
+        .expect("signed control write must carry a payload");
+    let mut payload: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).unwrap()).unwrap();
+    payload.insert("delegatedGrantId".to_string(), json!(grant_cid));
+    let signature =
+        signature_for_descriptor(&descriptor, serde_json::Value::Object(payload), signer).await;
+    message["authorization"] = json!({
+        "signature": signature,
+        "authorDelegatedGrant": grant.clone(),
+    });
+    message
+}
+
+/// Countersigns `message` with an owner-delegated grant.
+async fn attach_owner_delegated_grant(
+    mut message: serde_json::Value,
+    grant: &serde_json::Value,
+    owner_signer: PrivateJwkSigner,
+) -> serde_json::Value {
+    let grant_message: Message<Descriptor> = serde_json::from_value(grant.clone()).unwrap();
+    let grant_cid = message_cid(&grant_message).unwrap();
+    let descriptor = message["descriptor"].clone();
+    let descriptor_cid = generate_cid_from_json(&descriptor).unwrap().to_string();
+    let payload = serde_json::to_vec(&json!({
+        "descriptorCid": descriptor_cid,
+        "delegatedGrantId": grant_cid,
+    }))
+    .unwrap();
+    let signature = Jws::create(payload.as_slice(), &[owner_signer])
+        .await
+        .unwrap();
+    let authorization = message["authorization"]
+        .as_object_mut()
+        .expect("authorization object");
+    authorization.insert(
+        "ownerSignature".to_string(),
+        serde_json::to_value(signature).unwrap(),
+    );
+    authorization.insert("ownerDelegatedGrant".to_string(), grant.clone());
+    message
 }
 
 fn exact_tuple_filter(key_id: Option<&str>) -> serde_json::Value {

@@ -45,7 +45,7 @@ use crate::filters::message_filters::Records as RecordsFilter;
 use crate::filters::query::Cursor;
 use crate::filters::{FilterKey, Filters};
 use crate::interfaces::messages::modules::{Action, Can, Definition, RuleSet, Who};
-use crate::permissions::control::{resolve_control_actor, ControlActor};
+use crate::permissions::control::{grant_covers_role_create, resolve_control_actor, ControlActor};
 use crate::permissions::scopes::ModuleScopeTarget;
 use crate::permissions::{
     fetch_grant, perform_base_validation, AuthorizationContext, PermissionGrant, PermissionScope,

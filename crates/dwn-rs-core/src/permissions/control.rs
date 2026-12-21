@@ -3,24 +3,26 @@
 //! A control record is admitted on behalf of exactly one actor, and which DID
 //! that is does not follow from any single field. A message can be signed by a
 //! delegate, countersigned by the owner, countersigned by an *owner's*
-//! delegate, or simply signed by its author — and each of those establishes a
-//! different actor, sometimes backed by a grant that must hold on its own.
+//! delegate, or simply signed by its author — each of those resolves to the
+//! grantor whose authority is evaluated as if it had signed directly.
 //!
-//! Delegation never launders identity. A delegate acting for the tenant is
-//! still the delegate: it acts with whatever its grant covers, and does not
-//! inherit the tenant's standing by having the tenant as semantic author.
+//! A delegated grant only proves that its grantee signed for its grantor: it
+//! must be valid and cover the referenced role path, but it never confers
+//! authority of its own.
 
 use super::{
     fetch_grant, perform_base_validation, verify_records_write_conditions, AuthorizationContext,
-    AuthorizationValidationError, PermissionError, PermissionGrant,
+    AuthorizationValidationError, PermissionError, PermissionGrant, PermissionScope, RecordsMethod,
 };
+use crate::permissions::scopes::ModuleScopeTarget;
 use crate::{Descriptor, Message};
 
 /// The DID a control write acts as, with the grant that established it.
 ///
 /// `grant` is `None` when the actor stands on its own identity (a verified
-/// owner, or a plain author); it is `Some` when authority was delegated, and
-/// then the grant bounds what the actor may do.
+/// owner, a tenant, an author acting directly, or a delegated write evaluated
+/// against its grantor); it is `Some` when the actor invokes a tenant-issued
+/// grant directly, and then the grant bounds what the actor may do.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ControlActor {
     pub did: String,
@@ -38,21 +40,26 @@ impl ControlActor {
 
 /// Resolves the actor for a control write, verifying every grant it leans on.
 ///
-/// Precedence, highest first:
+/// Delegated grants (author or owner) are validated and must cover the role
+/// path, but authority is evaluated for the grantor. Precedence, highest
+/// first:
 ///
-/// 1. **author-delegate** — signed by a delegate of the semantic author;
-/// 2. **owner-delegate** — countersigned by a delegate of the owner;
-/// 3. **verified owner** — countersigned by the owner directly;
-/// 4. **author** — plain, optionally invoking a tenant-issued grant.
+/// 1. **verified owner** — countersigned by the owner directly or through a
+///    validated covering owner-delegated grant;
+/// 2. **tenant author** — the semantic author is the tenant, which needs no
+///    grant;
+/// 3. **author with direct tenant grant** — plain author invoking a
+///    tenant-issued grant;
+/// 4. **plain author** — standing on its own identity.
 ///
-/// A grant reached along the way is validated before it is allowed to confer
-/// anything. An *absent* grant leaves the actor standing on its own identity;
-/// an *invalid* one fails the write rather than quietly demoting it, so a
+/// An *invalid* grant fails the write rather than quietly demoting it, so a
 /// writer cannot improve its position by invoking a grant that does not hold.
 pub async fn resolve_control_actor<MessageStore>(
     tenant: &str,
     message: &Message<Descriptor>,
     signature: &AuthorizationContext,
+    module: &str,
+    role_path: &str,
     message_store: &MessageStore,
 ) -> Result<ControlActor, PermissionError>
 where
@@ -74,7 +81,6 @@ where
     }
 
     if let Some(grant) = &signature.author_delegated_grant {
-        // The author delegated to whoever signed.
         validate_control_grant(
             message,
             &signature.author,
@@ -83,17 +89,22 @@ where
             message_store,
         )
         .await?;
-        return Ok(ControlActor::new(&signature.signer, Some(grant.clone())));
+        verify_delegated_grant_covers_role(grant, module, role_path)?;
     }
 
     if let Some(owner) = &signature.owner {
         if let Some(grant) = &owner.delegated_grant {
-            // The owner delegated to whoever countersigned.
             validate_control_grant(message, &owner.owner, &owner.signer, grant, message_store)
                 .await?;
-            return Ok(ControlActor::new(&owner.signer, Some(grant.clone())));
+            verify_delegated_grant_covers_role(grant, module, role_path)?;
         }
         return Ok(ControlActor::new(&owner.owner, None));
+    }
+
+    // As in ordinary write authorization, the tenant needs no grant, so a
+    // grant it invokes is not evaluated.
+    if signature.author == tenant {
+        return Ok(ControlActor::new(tenant, None));
     }
 
     // A plain author may still invoke a grant the tenant issued it directly.
@@ -103,6 +114,44 @@ where
     let grant = fetch_grant(tenant, message_store, grant_id).await?;
     validate_control_grant(message, tenant, &signature.author, &grant, message_store).await?;
     Ok(ControlActor::new(&signature.author, Some(grant)))
+}
+
+fn verify_delegated_grant_covers_role(
+    grant: &PermissionGrant,
+    module: &str,
+    role_path: &str,
+) -> Result<(), PermissionError> {
+    if !grant_covers_role_create(&grant.scope, module, role_path) {
+        return Err(AuthorizationValidationError::Unauthorized(
+            "a delegated grant for a control record must cover the referenced role path."
+                .to_string(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Whether a Records Write grant scope covers creating a role at this path.
+///
+/// Scope comparison is exact module plus a path-boundary subtree, and a
+/// context-scoped grant does not match: the target has no context dimension
+/// to compare against.
+pub(crate) fn grant_covers_role_create(
+    scope: &PermissionScope,
+    module: &str,
+    role_path: &str,
+) -> bool {
+    let PermissionScope::Records(records) = scope else {
+        return false;
+    };
+    if records.method != RecordsMethod::Write {
+        return false;
+    }
+    scope.matches_module_target(&ModuleScopeTarget {
+        module: Some(module),
+        module_path: Some(role_path),
+        context_id: None,
+    })
 }
 
 /// Validates a grant a control write leans on.
@@ -209,35 +258,48 @@ mod tests {
         }
     }
 
-    // Covers: DWN-AUTH-001, DWN-PROTO-003
+    async fn resolve_actor(
+        message: &Message<Descriptor>,
+        signature: &AuthorizationContext,
+        store: &MemoryMessageStore,
+    ) -> Result<ControlActor, PermissionError> {
+        resolve_control_actor(TENANT, message, signature, MODULE, "member", store).await
+    }
+
+    // Covers: DWN-AUTH-001, DWN-AUTH-002, DWN-PROTO-003
     // Signer, semantic author and owner stay distinct. Each branch resolves to
-    // the DID that actually acted, never to whoever the message names.
+    // the grantor whose authority is evaluated, never to a delegate's own
+    // position.
     #[tokio::test]
-    async fn actor_precedence_resolves_who_actually_acted() {
+    async fn actor_precedence_resolves_grantor_not_delegate() {
         let store = MemoryMessageStore::default();
         let message = control_write();
 
-        // 1. Author-delegate: the delegate acted, bounded by the author's grant.
+        // 1. Author-delegate resolves to the grantor; the delegated grant
+        // proves signature authority but is not attached as the actor's grant.
         let mut delegated = context(DELEGATE, AUTHOR);
         delegated.author_delegated_grant = Some(grant("g1", AUTHOR, DELEGATE));
-        let actor = resolve_control_actor(TENANT, &message, &delegated, &store)
+        let actor = resolve_actor(&message, &delegated, &store)
             .await
             .expect("author delegation resolves");
-        assert_eq!(actor.did, DELEGATE, "the delegate acted, not the author");
-        assert!(actor.grant.is_some(), "delegation is bounded by its grant");
+        assert_eq!(actor.did, AUTHOR, "the grantor is the effective actor");
+        assert!(
+            actor.grant.is_none(),
+            "delegated grant confers no authority"
+        );
 
-        // 2. Owner-delegate outranks a plain owner countersignature.
+        // 2. Owner-delegate resolves to the owner, with no grant attached.
         let mut owner_delegated = context(AUTHOR, AUTHOR);
         owner_delegated.owner = Some(OwnerAuthorization {
             owner: TENANT.to_string(),
             signer: DELEGATE.to_string(),
             delegated_grant: Some(grant("g2", TENANT, DELEGATE)),
         });
-        let actor = resolve_control_actor(TENANT, &message, &owner_delegated, &store)
+        let actor = resolve_actor(&message, &owner_delegated, &store)
             .await
             .expect("owner delegation resolves");
-        assert_eq!(actor.did, DELEGATE);
-        assert!(actor.grant.is_some());
+        assert_eq!(actor.did, TENANT);
+        assert!(actor.grant.is_none());
 
         // 3. Verified owner stands on its own identity, with no grant.
         let mut owned = context(AUTHOR, AUTHOR);
@@ -246,44 +308,68 @@ mod tests {
             signer: TENANT.to_string(),
             delegated_grant: None,
         });
-        let actor = resolve_control_actor(TENANT, &message, &owned, &store)
+        let actor = resolve_actor(&message, &owned, &store)
             .await
             .expect("verified owner resolves");
         assert_eq!(actor.did, TENANT);
         assert!(actor.grant.is_none());
 
         // 4. Plain author, nothing invoked.
-        let actor = resolve_control_actor(TENANT, &message, &context(AUTHOR, AUTHOR), &store)
+        let actor = resolve_actor(&message, &context(AUTHOR, AUTHOR), &store)
             .await
             .expect("plain author resolves");
         assert_eq!(actor.did, AUTHOR);
         assert!(actor.grant.is_none());
     }
 
-    // Covers: DWN-AUTH-001
-    // Delegation must not launder identity: a delegate acting for the tenant is
-    // still the delegate, and does not inherit the tenant's standing.
+    // Covers: DWN-AUTH-002
+    // A delegate acting for the tenant is evaluated as the tenant grantor, not
+    // as the delegate's own identity.
     #[tokio::test]
-    async fn delegation_does_not_confer_the_tenants_identity() {
+    async fn tenant_delegate_resolves_to_the_tenant_grantor() {
         let store = MemoryMessageStore::default();
         let message = control_write();
 
         let mut tenant_delegated = context(DELEGATE, TENANT);
         tenant_delegated.author_delegated_grant = Some(grant("g3", TENANT, DELEGATE));
-        let actor = resolve_control_actor(TENANT, &message, &tenant_delegated, &store)
+        let actor = resolve_actor(&message, &tenant_delegated, &store)
             .await
             .expect("tenant delegation resolves");
         assert_eq!(
-            actor.did, DELEGATE,
-            "a delegate of the tenant acts as itself, not as the tenant"
+            actor.did, TENANT,
+            "a delegate of the tenant resolves to the tenant grantor"
+        );
+    }
+
+    // Covers: DWN-AUTH-002
+    // A delegated grant that does not cover the referenced role path fails the
+    // write rather than falling through to role-action checks.
+    #[tokio::test]
+    async fn delegated_grant_must_cover_the_role_path() {
+        let store = MemoryMessageStore::default();
+        let message = control_write();
+
+        let mut unrelated = grant("g11", AUTHOR, DELEGATE);
+        unrelated.scope = PermissionScope::Records(RecordsScope {
+            method: RecordsMethod::Write,
+            module: MODULE.to_string(),
+            selector: Some(crate::permissions::RecordsSelector::ModulePath(
+                crate::permissions::ModulePath("other".to_string()),
+            )),
+        });
+        let mut delegated = context(DELEGATE, AUTHOR);
+        delegated.author_delegated_grant = Some(unrelated);
+        assert!(
+            resolve_actor(&message, &delegated, &store).await.is_err(),
+            "a delegated grant over another module path must not cover the role"
         );
     }
 
     // Covers: DWN-AUTH-001, DWN-PROTO-003
     // Requirement 8: an asserted owner must be the tenant. The author-delegate
-    // branch outranks the owner branch, so without an up-front check a write
-    // asserting a foreign owner would be admitted with that assertion never
-    // examined.
+    // branch is validated before owner selection, so without an up-front check
+    // a write asserting a foreign owner would be admitted with that assertion
+    // never examined.
     #[tokio::test]
     async fn an_owner_that_is_not_the_tenant_is_rejected_whichever_branch_would_win() {
         let store = MemoryMessageStore::default();
@@ -300,21 +386,17 @@ mod tests {
         let mut owned = context(AUTHOR, AUTHOR);
         foreign(&mut owned);
         assert!(
-            resolve_control_actor(TENANT, &message, &owned, &store)
-                .await
-                .is_err(),
+            resolve_actor(&message, &owned, &store).await.is_err(),
             "an owner from another tenant must not authorize a control write"
         );
 
-        // Author-delegate branch, which outranks it: the foreign owner must
-        // still be rejected rather than shadowed by a valid delegation.
+        // Author-delegate branch, which validates before owner selection: the
+        // foreign owner must still be rejected rather than shadowed.
         let mut shadowed = context(DELEGATE, AUTHOR);
         shadowed.author_delegated_grant = Some(grant("g7", AUTHOR, DELEGATE));
         foreign(&mut shadowed);
         assert!(
-            resolve_control_actor(TENANT, &message, &shadowed, &store)
-                .await
-                .is_err(),
+            resolve_actor(&message, &shadowed, &store).await.is_err(),
             "a foreign owner assertion must not be ignored because another branch wins"
         );
 
@@ -323,9 +405,7 @@ mod tests {
         let mut clean = context(DELEGATE, AUTHOR);
         clean.author_delegated_grant = Some(grant("g7", AUTHOR, DELEGATE));
         assert!(
-            resolve_control_actor(TENANT, &message, &clean, &store)
-                .await
-                .is_ok(),
+            resolve_actor(&message, &clean, &store).await.is_ok(),
             "the delegation itself is valid"
         );
     }
@@ -347,9 +427,7 @@ mod tests {
         let mut future = context(DELEGATE, AUTHOR);
         future.author_delegated_grant = Some(not_yet);
         assert!(
-            resolve_control_actor(TENANT, &message, &future, &store)
-                .await
-                .is_err(),
+            resolve_actor(&message, &future, &store).await.is_err(),
             "a grant that had not started confers nothing"
         );
 
@@ -360,9 +438,7 @@ mod tests {
         let mut boundary = context(DELEGATE, AUTHOR);
         boundary.author_delegated_grant = Some(at_expiry);
         assert!(
-            resolve_control_actor(TENANT, &message, &boundary, &store)
-                .await
-                .is_err(),
+            resolve_actor(&message, &boundary, &store).await.is_err(),
             "a grant expiring at the message timestamp does not cover it"
         );
 
@@ -372,9 +448,7 @@ mod tests {
         let mut inside = context(DELEGATE, AUTHOR);
         inside.author_delegated_grant = Some(just_before);
         assert!(
-            resolve_control_actor(TENANT, &message, &inside, &store)
-                .await
-                .is_ok(),
+            resolve_actor(&message, &inside, &store).await.is_ok(),
             "a timestamp inside the window remains valid"
         );
     }
@@ -389,7 +463,7 @@ mod tests {
         let mut wrong_grantee = context(DELEGATE, AUTHOR);
         wrong_grantee.author_delegated_grant = Some(grant("g4", AUTHOR, "did:example:mallory"));
         assert!(
-            resolve_control_actor(TENANT, &message, &wrong_grantee, &store)
+            resolve_actor(&message, &wrong_grantee, &store)
                 .await
                 .is_err(),
             "a grant issued to someone else must not authorize this signer"
@@ -401,9 +475,7 @@ mod tests {
         let mut expired = context(DELEGATE, AUTHOR);
         expired.author_delegated_grant = Some(expired_grant);
         assert!(
-            resolve_control_actor(TENANT, &message, &expired, &store)
-                .await
-                .is_err(),
+            resolve_actor(&message, &expired, &store).await.is_err(),
             "an expired grant confers nothing"
         );
 
@@ -416,9 +488,7 @@ mod tests {
         let mut conditioned = context(DELEGATE, AUTHOR);
         conditioned.author_delegated_grant = Some(publish_required);
         assert!(
-            resolve_control_actor(TENANT, &message, &conditioned, &store)
-                .await
-                .is_err(),
+            resolve_actor(&message, &conditioned, &store).await.is_err(),
             "a grant requiring publication cannot authorize an unpublished control"
         );
     }
