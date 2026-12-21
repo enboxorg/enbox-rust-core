@@ -14,7 +14,7 @@ use base64::prelude::{Engine as _, BASE64_URL_SAFE_NO_PAD as base64url};
 use chrono::{DateTime, Utc};
 use dwn_rs_core::cid::generate_dag_pb_cid_from_bytes;
 use dwn_rs_core::descriptors::modules::QueryFilter;
-use dwn_rs_core::descriptors::records::{QueryDescriptor, ReadDescriptor};
+use dwn_rs_core::descriptors::records::{DateSort, QueryDescriptor, ReadDescriptor};
 use dwn_rs_core::descriptors::{Descriptor, MessageDescriptor, ModulesQueryDescriptor, Records};
 use dwn_rs_core::encryption::resolution::{
     parse_grant_key_payload, verify_grant_key_resolution, DeliveryTags, GrantKeyPayload,
@@ -720,9 +720,17 @@ impl DelegateDecryption {
                 detail: "delegated grant does not authorize the delivery signer".to_string(),
             });
         }
-        if now < grant.date_granted || now >= grant.date_expires {
+        let delivery_timestamp = record.message_timestamp;
+        if delivery_timestamp < grant.date_granted {
             return Err(DelegateDecryptError::InvalidDelivery {
-                detail: "delegated grant for grant-key delivery is not active".to_string(),
+                detail: "delegated grant for grant-key delivery is not active at delivery time"
+                    .to_string(),
+            });
+        }
+        if delivery_timestamp >= grant.date_expires {
+            return Err(DelegateDecryptError::InvalidDelivery {
+                detail: "delegated grant for grant-key delivery is expired at delivery time"
+                    .to_string(),
             });
         }
         let scope_matches = matches!(
@@ -738,13 +746,16 @@ impl DelegateDecryption {
                 detail: "delegated grant does not cover the grant-key delivery".to_string(),
             });
         }
-        if self
-            .grant_revoked(grantee_did, grantor_did, &grant.id, now)
+        if let Some(revoked_at) = self
+            .oldest_grant_revocation(grantee_did, grantor_did, &grant.id, now)
             .await?
         {
-            return Err(DelegateDecryptError::InvalidDelivery {
-                detail: "delegated grant for grant-key delivery is revoked".to_string(),
-            });
+            if revoked_at <= delivery_timestamp {
+                return Err(DelegateDecryptError::InvalidDelivery {
+                    detail: "delegated grant for grant-key delivery is revoked at delivery time"
+                        .to_string(),
+                });
+            }
         }
         Ok(())
     }
@@ -904,8 +915,21 @@ impl DelegateDecryption {
         grant_id: &str,
         now: DateTime<Utc>,
     ) -> Result<bool, DelegateDecryptError> {
+        Ok(self
+            .oldest_grant_revocation(grantee_did, grantor_did, grant_id, now)
+            .await?
+            .is_some())
+    }
+
+    async fn oldest_grant_revocation(
+        &self,
+        grantee_did: &str,
+        grantor_did: &str,
+        grant_id: &str,
+        request_timestamp: DateTime<Utc>,
+    ) -> Result<Option<DateTime<Utc>>, DelegateDecryptError> {
         let descriptor = ReadDescriptor {
-            message_timestamp: now,
+            message_timestamp: request_timestamp,
             filter: RecordsFilter {
                 parent_id: Some(grant_id.to_string()),
                 module: Some(PERMISSIONS_MODULE_URI.to_string()),
@@ -913,7 +937,7 @@ impl DelegateDecryption {
                 ..Default::default()
             },
             permission_grant_id: None,
-            date_sort: None,
+            date_sort: Some(DateSort::UpdatedAscending),
             include_replication_support: None,
         };
         let operation = "query permission grant revocations";
@@ -924,7 +948,7 @@ impl DelegateDecryption {
             .read_through_request(grantor_did, message, &revocation_usable, operation)
             .await?;
         if response.status.code == 404 {
-            return Ok(false);
+            return Ok(None);
         }
         if response.status.code != 200 {
             return Err(DelegateDecryptError::Lookup {
@@ -939,7 +963,22 @@ impl DelegateDecryption {
                     detail: format!("invalid read reply body: {error}"),
                 }
             })?;
-        Ok(reply.entry.and_then(|entry| entry.records_write).is_some())
+        let Some(message) = reply.entry.and_then(|entry| entry.records_write) else {
+            return Ok(None);
+        };
+        let Descriptor::Records(records) = &message.descriptor else {
+            return Err(DelegateDecryptError::Lookup {
+                operation,
+                detail: "permission revocation is not a Records message".to_string(),
+            });
+        };
+        let Records::Write(descriptor) = records.as_ref() else {
+            return Err(DelegateDecryptError::Lookup {
+                operation,
+                detail: "permission revocation is not a RecordsWrite".to_string(),
+            });
+        };
+        Ok(Some(descriptor.message_timestamp))
     }
 
     async fn query_records(
@@ -1396,6 +1435,7 @@ struct DeliveryRecord {
     record_id: String,
     signer: Option<String>,
     context_id: Option<String>,
+    message_timestamp: DateTime<Utc>,
     author_delegated_grant: Option<Message<Descriptor>>,
     module: String,
     module_path: String,
@@ -1441,6 +1481,7 @@ impl DeliveryRecord {
             record_id,
             signer: message_signer(&entry.message),
             context_id: fields.context_id.clone(),
+            message_timestamp: descriptor.message_timestamp,
             author_delegated_grant,
             module: descriptor.module.clone(),
             module_path: descriptor.module_path.clone(),
@@ -1753,7 +1794,7 @@ mod tests {
         grant_message: Option<JsonValue>,
         grant_encoded: Option<String>,
         revoked: bool,
-        revoked_ids: std::collections::BTreeSet<String>,
+        revoked_ids: BTreeMap<String, DateTime<Utc>>,
         fail_revocation: bool,
         local_delivery_empty: bool,
         delivery_queries: Arc<AtomicUsize>,
@@ -1804,10 +1845,19 @@ mod tests {
                             let parent_id = descriptor["filter"]["parentId"]
                                 .as_str()
                                 .unwrap_or_default();
-                            if state.revoked || state.revoked_ids.contains(parent_id) {
+                            let revoked_at =
+                                state.revoked_ids.get(parent_id).copied().or_else(|| {
+                                    state.revoked.then(|| {
+                                        "2000-01-01T00:00:00Z".parse::<DateTime<Utc>>().unwrap()
+                                    })
+                                });
+                            if let Some(revoked_at) = revoked_at {
+                                let mut revocation = state.grant_message.clone().unwrap();
+                                revocation["descriptor"]["messageTimestamp"] =
+                                    serde_json::to_value(revoked_at).unwrap();
                                 let body = json!({
                                     "entry": {
-                                        "recordsWrite": state.grant_message,
+                                        "recordsWrite": revocation,
                                     }
                                 });
                                 return Ok(response(200, body));
@@ -3119,9 +3169,46 @@ mod tests {
         }
     }
 
-    // Covers: DWN-AUTH-002, DWN-AUTH-005, ENBOX-ENC-002
+    #[allow(clippy::too_many_arguments)]
+    async fn delegated_delivery_case(
+        start: DateTime<Utc>,
+        delegation_scope: PermissionScope,
+        delegation_created: DateTime<Utc>,
+        delegation_expires: DateTime<Utc>,
+        delivery_time: DateTime<Utc>,
+        revocation_at: Option<DateTime<Utc>>,
+        service_now: DateTime<Utc>,
+        seed: u8,
+    ) -> (DelegateDecryption, TestEnv) {
+        let env = TestEnv::new(start, start + chrono::Duration::hours(5), Some(GRANT_PATH)).await;
+        let (delegation, delegation_id, _) = build_grant_message(
+            OWNER,
+            DELEGATE,
+            delegation_scope,
+            delegation_created,
+            delegation_expires,
+            true,
+        )
+        .await;
+        *env.now.lock().unwrap() = delivery_time;
+        let payload = env.payload(Some(GRANT_PATH), seed).await;
+        let entry = env
+            .delivery_entry_delegated(&payload, DeliveryKind::Encrypted, DELEGATE, &delegation)
+            .await;
+        {
+            let mut state = env.state.lock().unwrap();
+            state.delivery_entries = vec![entry];
+            if let Some(revocation_at) = revocation_at {
+                state.revoked_ids.insert(delegation_id, revocation_at);
+            }
+        }
+        *env.now.lock().unwrap() = service_now;
+        (env.service(), env)
+    }
+
+    // Covers: DWN-AUTH-002, DWN-AUTH-004, DWN-AUTH-005, ENBOX-ENC-002
     #[tokio::test]
-    async fn author_delegated_deliveries_with_invalid_delegated_grant_are_rejected() {
+    async fn author_delegated_deliveries_judge_delegated_grant_at_delivery_time() {
         let start: DateTime<Utc> = "2025-01-01T00:00:00Z".parse().unwrap();
         let write_scope = PermissionScope::Records(RecordsScope {
             method: RecordsMethod::Write,
@@ -3129,65 +3216,105 @@ mod tests {
             selector: None,
         });
 
-        // Expired delegated grant, while the key grant itself is still active.
-        let env = TestEnv::new(start, start + chrono::Duration::hours(5), Some(GRANT_PATH)).await;
-        let (delegation, _, _) = build_grant_message(
-            OWNER,
-            DELEGATE,
+        // Expired after the delivery: still resolves.
+        let (service, _env) = delegated_delivery_case(
+            start,
             write_scope.clone(),
             start,
             start + chrono::Duration::hours(1),
-            true,
+            start,
+            None,
+            start + chrono::Duration::hours(2),
+            32,
         )
         .await;
-        let payload = env.payload(Some(GRANT_PATH), 32).await;
-        let entry = env
-            .delivery_entry_delegated(&payload, DeliveryKind::Encrypted, DELEGATE, &delegation)
-            .await;
-        env.state.lock().unwrap().delivery_entries = vec![entry];
-        *env.now.lock().unwrap() = start + chrono::Duration::hours(2);
-        let service = env.service();
+        service
+            .resolve_key(GRANTEE, OWNER, MODULE, Some("team/doc"))
+            .await
+            .expect("delegation expired after delivery still authorizes the delivery");
+        assert_eq!(service.cache().entry_count(), 1);
+
+        // Revoked after the delivery: still resolves.
+        let (service, _env) = delegated_delivery_case(
+            start,
+            write_scope.clone(),
+            start,
+            start + chrono::Duration::hours(1),
+            start,
+            Some(start + chrono::Duration::hours(1)),
+            start + chrono::Duration::minutes(30),
+            33,
+        )
+        .await;
+        service
+            .resolve_key(GRANTEE, OWNER, MODULE, Some("team/doc"))
+            .await
+            .expect("delegation revoked after delivery still authorizes the delivery");
+        assert_eq!(service.cache().entry_count(), 1);
+
+        // Not yet active at delivery time: rejected.
+        let (service, _env) = delegated_delivery_case(
+            start,
+            write_scope.clone(),
+            start + chrono::Duration::hours(1),
+            start + chrono::Duration::hours(2),
+            start,
+            None,
+            start + chrono::Duration::minutes(30),
+            34,
+        )
+        .await;
         let error = service
             .resolve_key(GRANTEE, OWNER, MODULE, Some("team/doc"))
             .await
             .unwrap_err();
         assert_eq!(error.code(), "DelegateKeyDeliveryInvalid");
-        assert!(error.to_string().contains("not active"));
+        assert!(error.to_string().contains("not active at delivery time"));
         assert_eq!(service.cache().entry_count(), 0);
 
-        // Revoked delegated grant.
-        *env.now.lock().unwrap() = start;
-        let (delegation, delegation_id, _) = build_grant_message(
-            OWNER,
-            DELEGATE,
+        // Already expired at delivery time: rejected.
+        let (service, _env) = delegated_delivery_case(
+            start,
             write_scope.clone(),
             start,
+            start + chrono::Duration::minutes(30),
             start + chrono::Duration::hours(1),
-            true,
+            None,
+            start + chrono::Duration::hours(1),
+            35,
         )
         .await;
-        let payload = env.payload(Some(GRANT_PATH), 33).await;
-        let entry = env
-            .delivery_entry_delegated(&payload, DeliveryKind::Encrypted, DELEGATE, &delegation)
-            .await;
-        {
-            let mut state = env.state.lock().unwrap();
-            state.delivery_entries = vec![entry];
-            state.revoked_ids.insert(delegation_id);
-        }
-        let service = env.service();
         let error = service
             .resolve_key(GRANTEE, OWNER, MODULE, Some("team/doc"))
             .await
             .unwrap_err();
         assert_eq!(error.code(), "DelegateKeyDeliveryInvalid");
-        assert!(error.to_string().contains("revoked"));
+        assert!(error.to_string().contains("expired at delivery time"));
         assert_eq!(service.cache().entry_count(), 0);
 
-        // Out-of-scope delegated grant: Write only on another module path.
-        let (delegation, _, _) = build_grant_message(
-            OWNER,
-            DELEGATE,
+        // Already revoked at delivery time: rejected.
+        let (service, _env) = delegated_delivery_case(
+            start,
+            write_scope.clone(),
+            start,
+            start + chrono::Duration::hours(1),
+            start,
+            Some(start),
+            start + chrono::Duration::minutes(30),
+            36,
+        )
+        .await;
+        let error = service
+            .resolve_key(GRANTEE, OWNER, MODULE, Some("team/doc"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "DelegateKeyDeliveryInvalid");
+        assert!(error.to_string().contains("revoked at delivery time"));
+        assert_eq!(service.cache().entry_count(), 0);
+
+        // Out-of-scope delegated grant: rejected.
+        let (service, _env) = delegated_delivery_case(
+            start,
             PermissionScope::Records(RecordsScope {
                 method: RecordsMethod::Write,
                 module: ENCRYPTION_MODULE_URI.to_string(),
@@ -3195,15 +3322,12 @@ mod tests {
             }),
             start,
             start + chrono::Duration::hours(1),
-            true,
+            start,
+            None,
+            start + chrono::Duration::minutes(30),
+            37,
         )
         .await;
-        let payload = env.payload(Some(GRANT_PATH), 34).await;
-        let entry = env
-            .delivery_entry_delegated(&payload, DeliveryKind::Encrypted, DELEGATE, &delegation)
-            .await;
-        env.state.lock().unwrap().delivery_entries = vec![entry];
-        let service = env.service();
         let error = service
             .resolve_key(GRANTEE, OWNER, MODULE, Some("team/doc"))
             .await
