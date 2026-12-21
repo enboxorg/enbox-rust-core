@@ -4014,6 +4014,8 @@ mod tests {
             pub registration_calls: Vec<RegistrationCall>,
             pub refresh_calls: Vec<String>,
             pub refresh_response: Option<JsonValue>,
+            pub exchange_calls: Vec<JsonValue>,
+            pub exchange_response: Option<JsonValue>,
             pub dwn_replies: Vec<JsonValue>,
             pub dwn_calls: Vec<JsonValue>,
         }
@@ -4108,6 +4110,21 @@ mod tests {
             (StatusCode::OK, Json(response))
         }
 
+        async fn exchange_handler(
+            State(state): State<Arc<Mutex<MockState>>>,
+            Json(body): Json<JsonValue>,
+        ) -> impl IntoResponse {
+            let mut guard = state.lock().unwrap();
+            guard.exchange_calls.push(body);
+            let response = guard.exchange_response.clone().unwrap_or_else(|| {
+                serde_json::json!({
+                    "registrationToken": "exchanged-token",
+                    "tokenType": "bearer"
+                })
+            });
+            (StatusCode::OK, Json(response))
+        }
+
         async fn dwn_handler(
             State(state): State<Arc<Mutex<MockState>>>,
             headers: HeaderMap,
@@ -4167,6 +4184,7 @@ mod tests {
                         .route("/info", get(info_handler))
                         .route("/registration", post(registration_handler))
                         .route("/refresh", post(refresh_handler))
+                        .route("/token", post(exchange_handler))
                         .route("/", post(dwn_handler))
                         .with_state(state_clone);
                     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -4195,6 +4213,59 @@ mod tests {
 
         fn portable_did_uri(portable_did: &JsonValue) -> String {
             portable_did["uri"].as_str().expect("did uri").to_string()
+        }
+
+        #[test]
+        fn http_registration_client_exchanges_provider_auth_code() {
+            use crate::http_registration::HttpTenantRegistrationClient;
+            use dwn_rs_agent::auth::setup::TenantRegistrationClient;
+
+            let server = start_mock_server();
+            {
+                let mut guard = server.state.lock().unwrap();
+                guard.exchange_response = Some(serde_json::json!({
+                    "registrationToken": "exchanged-token",
+                    "refreshToken": "refresh-token",
+                    "expiresIn": 3600,
+                    "tokenType": "bearer"
+                }));
+            }
+            let token_url = format!("{}/token", server.url);
+            let client = HttpTenantRegistrationClient::new().expect("client");
+            let token = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(client.exchange_auth_code(
+                    &token_url,
+                    "auth-code",
+                    "http://127.0.0.1:55500",
+                ))
+                .expect("token exchange");
+            assert_eq!(token.registration_token, "exchanged-token");
+            assert_eq!(token.refresh_token.as_deref(), Some("refresh-token"));
+            assert_eq!(token.token_url, token_url);
+            assert!(token.expires_at.is_some());
+            let guard = server.state.lock().unwrap();
+            assert_eq!(guard.exchange_calls.len(), 1);
+            assert_eq!(
+                guard.exchange_calls[0]
+                    .get("grantType")
+                    .and_then(JsonValue::as_str),
+                Some("authorization_code")
+            );
+            assert_eq!(
+                guard.exchange_calls[0]
+                    .get("code")
+                    .and_then(JsonValue::as_str),
+                Some("auth-code")
+            );
+            assert_eq!(
+                guard.exchange_calls[0]
+                    .get("redirectUri")
+                    .and_then(JsonValue::as_str),
+                Some("http://127.0.0.1:55500")
+            );
         }
 
         #[test]
