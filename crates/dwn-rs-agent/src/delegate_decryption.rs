@@ -38,6 +38,11 @@ use serde_json::{json, Value as JsonValue};
 use ssi_jwk::{Base64urlUInt, OctetParams, Params, JWK};
 use thiserror::Error;
 
+use crate::record_encryption::{
+    decrypt_record, RecordDecryptionKey, RecordEncryptionError, RecordEncryptionKey,
+    RecordKeyFuture, RecordKeySource,
+};
+
 use crate::agent::{key_agreement_root_key_id, AgentClock, AgentIdentityError, AgentKeyManager};
 use crate::dwn::{
     DwnData, DwnReadThrough, DwnRequest, DwnResponse, RemoteFailureKind, RemoteReadOutcome,
@@ -70,6 +75,8 @@ pub enum DelegateDecryptError {
     RoleAudienceUnsupported { detail: String },
     #[error("DelegateKeyMaterialUnavailable: {detail}")]
     KeyMaterial { detail: String },
+    #[error("DelegateDecryptFailed: {detail}")]
+    Decrypt { detail: String },
 }
 
 impl DelegateDecryptError {
@@ -82,6 +89,7 @@ impl DelegateDecryptError {
             Self::NoCoveringKey { .. } => "DelegateKeyNotFound",
             Self::RoleAudienceUnsupported { .. } => "DelegateKeyRoleAudienceUnsupported",
             Self::KeyMaterial { .. } => "DelegateKeyMaterialUnavailable",
+            Self::Decrypt { .. } => "DelegateDecryptFailed",
         }
     }
 }
@@ -380,6 +388,86 @@ impl DelegateDecryption {
             });
         };
         derive_key_for_target(&entry.payload, module, module_path)
+    }
+
+    /// Decrypts one record payload with a verified delegate key.
+    ///
+    /// A record with no matching module-path key-encryption entry whose
+    /// envelope carries any role-audience entry yields the typed
+    /// [`DelegateDecryptError::RoleAudienceUnsupported`] result.
+    pub async fn decrypt_record_data(
+        &self,
+        grantee_did: &str,
+        grantor_did: &str,
+        module: &str,
+        module_path: &str,
+        encryption: &EncryptionEnvelope,
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, DelegateDecryptError> {
+        let has_role_audience = encryption
+            .key_encryption
+            .iter()
+            .any(|entry| entry.derivation_scheme() == DerivationScheme::RoleAudience);
+        let has_module_path = encryption
+            .key_encryption
+            .iter()
+            .any(|entry| entry.derivation_scheme() == DerivationScheme::ModulePath);
+        if has_role_audience && !has_module_path {
+            return Err(role_audience_unsupported(module, module_path));
+        }
+
+        let resolved = match self
+            .resolve_key(grantee_did, grantor_did, module, Some(module_path))
+            .await
+        {
+            Ok(key) => key,
+            Err(DelegateDecryptError::NoCoveringKey { .. }) if has_role_audience => {
+                return Err(role_audience_unsupported(module, module_path));
+            }
+            Err(error) => return Err(error),
+        };
+
+        let matching_entry = encryption.key_encryption.iter().any(|entry| {
+            entry.derivation_scheme() == DerivationScheme::ModulePath
+                && entry.key_id() == resolved.key_id
+        });
+        if !matching_entry {
+            if has_role_audience {
+                return Err(role_audience_unsupported(module, module_path));
+            }
+            return Err(DelegateDecryptError::NoCoveringKey {
+                detail: format!(
+                    "no modulePath key-encryption entry matches derived delegate key '{}'",
+                    resolved.key_id
+                ),
+            });
+        }
+
+        let source = ResolvedRecordKeySource { key: &resolved };
+        match decrypt_record(&source, module, module_path, encryption, ciphertext).await {
+            Ok(plaintext) => Ok(plaintext),
+            Err(RecordEncryptionError::NoMatchingKey) if has_role_audience => {
+                Err(role_audience_unsupported(module, module_path))
+            }
+            Err(RecordEncryptionError::NoMatchingKey) => {
+                Err(DelegateDecryptError::NoCoveringKey {
+                    detail: format!(
+                        "no verified delegate key matches an encryption entry for '{module}' path '{module_path}'"
+                    ),
+                })
+            }
+            Err(RecordEncryptionError::KeySource(error)) => {
+                Err(DelegateDecryptError::KeyMaterial {
+                    detail: error.to_string(),
+                })
+            }
+            Err(error @ RecordEncryptionError::Decrypt(_))
+            | Err(error @ RecordEncryptionError::Random(_)) => {
+                Err(DelegateDecryptError::Decrypt {
+                    detail: error.to_string(),
+                })
+            }
+        }
     }
 
     async fn verify_entry(
@@ -997,6 +1085,47 @@ fn resolution_target(module: &str, module_path: Option<&str>) -> ResolutionTarge
     ResolutionTarget {
         module: module.to_string(),
         module_path: module_path.map(str::to_string),
+    }
+}
+
+fn role_audience_unsupported(module: &str, module_path: &str) -> DelegateDecryptError {
+    DelegateDecryptError::RoleAudienceUnsupported {
+        detail: format!(
+            "record '{module}' path '{module_path}' has no usable modulePath key entry and role-audience decryption is unsupported"
+        ),
+    }
+}
+
+struct ResolvedRecordKeySource<'a> {
+    key: &'a DelegateDecryptionKey,
+}
+
+impl RecordKeySource for ResolvedRecordKeySource<'_> {
+    fn encryption_key<'a>(
+        &'a self,
+        _module: &'a str,
+        _module_path: &'a str,
+    ) -> RecordKeyFuture<'a, RecordEncryptionKey> {
+        Box::pin(async move {
+            Err(AgentIdentityError::key_manager(
+                "resolved delegate source does not encrypt",
+            ))
+        })
+    }
+
+    fn decryption_keys<'a>(
+        &'a self,
+        _module: &'a str,
+        _module_path: &'a str,
+    ) -> RecordKeyFuture<'a, Vec<RecordDecryptionKey>> {
+        let key_id = self.key.key_id.clone();
+        let private_key = self.key.private_key_jwk.clone();
+        Box::pin(async move {
+            Ok(vec![RecordDecryptionKey {
+                key_id,
+                private_key,
+            }])
+        })
     }
 }
 
@@ -2381,5 +2510,234 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code(), "DelegateKeyDeliveryInvalid");
         assert_eq!(service.cache().entry_count(), 0);
+    }
+
+    fn encrypt_for_key(
+        key_id: &str,
+        public_key: JWK,
+        plaintext: &[u8],
+    ) -> (EncryptionEnvelope, Vec<u8>) {
+        let cek = [31_u8; 32];
+        let iv = [37_u8; 16];
+        let encryption = EncryptionEnvelope::build_encryption(&EncryptionInput {
+            algorithm: None,
+            key: cek.to_vec(),
+            initialization_vector: iv.to_vec(),
+            key_encryption_inputs: vec![KeyEncryptionInput::ModulePath {
+                algorithm: KeyAgreementAlgorithm::X25519HkdfSha256A256Kw,
+                key_id: key_id.to_string(),
+                public_key,
+            }],
+        })
+        .unwrap();
+        let ciphertext = EncryptionEnvelope::ctr_encrypt(&cek, &iv, plaintext).unwrap();
+        (encryption, ciphertext)
+    }
+
+    // Covers: DWN-ENC-001, ENBOX-ENC-002, ENBOX-ENC-003
+    #[tokio::test]
+    async fn decrypts_records_for_both_delivery_forms_and_re_resolves_after_restart() {
+        for (seed, kind) in [
+            (23_u8, DeliveryKind::Encrypted),
+            (24_u8, DeliveryKind::Wrapped),
+        ] {
+            let start: DateTime<Utc> = "2025-01-01T00:00:00Z".parse().unwrap();
+            let env =
+                TestEnv::new(start, start + chrono::Duration::hours(1), Some(GRANT_PATH)).await;
+            let payload = env.payload(Some(GRANT_PATH), seed).await;
+            let entry = env.delivery_entry(&payload, kind).await;
+            env.state.lock().unwrap().delivery_entries = vec![entry];
+
+            let service = env.service();
+            let resolved = service
+                .resolve_key(GRANTEE, OWNER, MODULE, Some("team/doc"))
+                .await
+                .unwrap();
+            let plaintext = b"delegate readable record";
+            let (encryption, ciphertext) = encrypt_for_key(
+                &resolved.key_id,
+                resolved.private_key_jwk().to_public(),
+                plaintext,
+            );
+            assert_eq!(
+                service
+                    .decrypt_record_data(
+                        GRANTEE,
+                        OWNER,
+                        MODULE,
+                        "team/doc",
+                        &encryption,
+                        &ciphertext,
+                    )
+                    .await
+                    .unwrap(),
+                plaintext
+            );
+            assert_eq!(
+                env.state
+                    .lock()
+                    .unwrap()
+                    .delivery_queries
+                    .load(Ordering::SeqCst),
+                1
+            );
+
+            // A fresh service has an empty cache and re-resolves the retained delivery.
+            let restarted = env.service();
+            assert_eq!(
+                restarted
+                    .decrypt_record_data(
+                        GRANTEE,
+                        OWNER,
+                        MODULE,
+                        "team/doc",
+                        &encryption,
+                        &ciphertext,
+                    )
+                    .await
+                    .unwrap(),
+                plaintext
+            );
+            assert_eq!(
+                env.state
+                    .lock()
+                    .unwrap()
+                    .delivery_queries
+                    .load(Ordering::SeqCst),
+                2
+            );
+        }
+    }
+
+    // Covers: DWN-ENC-001
+    #[tokio::test]
+    async fn role_audience_only_returns_typed_unsupported_and_mixed_envelopes_decrypt() {
+        let start: DateTime<Utc> = "2025-01-01T00:00:00Z".parse().unwrap();
+        let env = TestEnv::new(start, start + chrono::Duration::hours(1), Some(GRANT_PATH)).await;
+        let payload = env.payload(Some(GRANT_PATH), 25).await;
+        let entry = env.delivery_entry(&payload, DeliveryKind::Encrypted).await;
+        env.state.lock().unwrap().delivery_entries = vec![entry];
+        let service = env.service();
+
+        let (_, role_public) = x25519_keypair(26, None);
+        let role_input = KeyEncryptionInput::RoleAudience {
+            algorithm: KeyAgreementAlgorithm::X25519HkdfSha256A256Kw,
+            key_id: "role-audience-key-id".to_string(),
+            public_key: role_public.clone(),
+            module: MODULE.to_string(),
+            role_path: "member".to_string(),
+        };
+        let cek = [41_u8; 32];
+        let iv = [43_u8; 16];
+        let role_only = EncryptionEnvelope::build_encryption(&EncryptionInput {
+            algorithm: None,
+            key: cek.to_vec(),
+            initialization_vector: iv.to_vec(),
+            key_encryption_inputs: vec![role_input.clone()],
+        })
+        .unwrap();
+        let ciphertext = EncryptionEnvelope::ctr_encrypt(&cek, &iv, b"role secret").unwrap();
+        let error = service
+            .decrypt_record_data(GRANTEE, OWNER, MODULE, "team/doc", &role_only, &ciphertext)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "DelegateKeyRoleAudienceUnsupported");
+        assert_eq!(
+            env.state
+                .lock()
+                .unwrap()
+                .delivery_queries
+                .load(Ordering::SeqCst),
+            0
+        );
+
+        let resolved = service
+            .resolve_key(GRANTEE, OWNER, MODULE, Some("team/doc"))
+            .await
+            .unwrap();
+        let module_input = KeyEncryptionInput::ModulePath {
+            algorithm: KeyAgreementAlgorithm::X25519HkdfSha256A256Kw,
+            key_id: resolved.key_id.clone(),
+            public_key: resolved.private_key_jwk().to_public(),
+        };
+        let mixed = EncryptionEnvelope::build_encryption(&EncryptionInput {
+            algorithm: None,
+            key: cek.to_vec(),
+            initialization_vector: iv.to_vec(),
+            key_encryption_inputs: vec![role_input.clone(), module_input.clone()],
+        })
+        .unwrap();
+        assert_eq!(
+            service
+                .decrypt_record_data(GRANTEE, OWNER, MODULE, "team/doc", &mixed, &ciphertext,)
+                .await
+                .unwrap(),
+            b"role secret"
+        );
+
+        // A non-matching modulePath entry alongside roleAudience is unsupported,
+        // while without roleAudience it is a distinct no-covering-key failure.
+        let (_, other_public) = x25519_keypair(27, Some("other-key"));
+        let other_id = other_public.thumbprint().unwrap();
+        let non_matching_input = KeyEncryptionInput::ModulePath {
+            algorithm: KeyAgreementAlgorithm::X25519HkdfSha256A256Kw,
+            key_id: other_id.clone(),
+            public_key: other_public.clone(),
+        };
+        let with_role = EncryptionEnvelope::build_encryption(&EncryptionInput {
+            algorithm: None,
+            key: cek.to_vec(),
+            initialization_vector: iv.to_vec(),
+            key_encryption_inputs: vec![role_input, non_matching_input.clone()],
+        })
+        .unwrap();
+        let error = service
+            .decrypt_record_data(GRANTEE, OWNER, MODULE, "team/doc", &with_role, &ciphertext)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "DelegateKeyRoleAudienceUnsupported");
+
+        let without_role = EncryptionEnvelope::build_encryption(&EncryptionInput {
+            algorithm: None,
+            key: cek.to_vec(),
+            initialization_vector: iv.to_vec(),
+            key_encryption_inputs: vec![non_matching_input],
+        })
+        .unwrap();
+        let error = service
+            .decrypt_record_data(
+                GRANTEE,
+                OWNER,
+                MODULE,
+                "team/doc",
+                &without_role,
+                &ciphertext,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "DelegateKeyNotFound");
+
+        // A matching modulePath entry with wrong wrapped key material is a decrypt failure.
+        let (mut bad_envelope, bad_ciphertext) = encrypt_for_key(
+            &resolved.key_id,
+            resolved.private_key_jwk().to_public(),
+            b"tampered",
+        );
+        if let KeyEncryption::ModulePath { encrypted_key, .. } = &mut bad_envelope.key_encryption[0]
+        {
+            *encrypted_key = base64url.encode([0_u8; 24]);
+        }
+        let error = service
+            .decrypt_record_data(
+                GRANTEE,
+                OWNER,
+                MODULE,
+                "team/doc",
+                &bad_envelope,
+                &bad_ciphertext,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "DelegateDecryptFailed");
     }
 }
