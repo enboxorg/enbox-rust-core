@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use zeroize::Zeroizing;
 
 use crate::agent::{
-    normalize_dwn_endpoints, system_clock, AgentClock, AgentIdentityError, IdentityMetadata,
-    IdentityVault,
+    normalize_dwn_endpoints, system_clock, AgentClock, AgentIdentityError, CredentialStore,
+    IdentityMetadata, IdentityVault,
 };
 use crate::session::{
     AgentSession, AgentSessionIdentity, AgentSessionOwner, AgentSessionParams, SessionEndReason,
@@ -40,9 +40,9 @@ use super::recovery::{
 use super::registration::{
     load_validated_registration_tokens, normalize_registration_dids,
     normalize_registration_endpoints, persist_registration_tokens,
-    resolve_provider_registration_token, validate_registration_tokens_map,
-    DwnTenantRegistrationFailure, DwnTenantRegistrationOptions, DwnTenantRegistrationPair,
-    DwnTenantRegistrationResult, TenantRegistrationOptions,
+    resolve_provider_registration_token, validate_registration_token,
+    validate_registration_tokens_map, DwnTenantRegistrationFailure, DwnTenantRegistrationOptions,
+    DwnTenantRegistrationPair, DwnTenantRegistrationResult, TenantRegistrationOptions,
 };
 use super::remote_grants::{
     collect_added_modules, derive_sync_scope_from_grants, extract_session_revocations,
@@ -55,7 +55,7 @@ use super::session_state::{
     stage_revocation_retry_entry, PendingSyncAction, PersistedSession, RetryEntry,
     SessionStateError,
 };
-use super::setup::{RegistrationTokenData, TenantRegistrationClient};
+use super::setup::{RegistrationTokenData, TenantRegistrationClient, REGISTRATION_TOKENS_KEY};
 use super::storage::{
     StorageAdapter, StorageError, STORAGE_KEY_REVOCATION_RETRY_CONTEXT, STORAGE_KEY_SESSION,
 };
@@ -1010,6 +1010,7 @@ impl AuthManager {
         if self.is_shutting_down_or_down() {
             return Ok(());
         }
+        self.clear_registration_tokens_cache();
         let session = self.current_session();
         let did = session.as_ref().map(|session| session.did().to_string());
         let lock_result = self.sessions.lock().await;
@@ -1060,6 +1061,7 @@ impl AuthManager {
         }
         self.invalidate_connection_attempts();
         let _operations = self.operations.lock().await;
+        self.clear_registration_tokens_cache();
         let session = self.current_session();
         let did = session.as_ref().map(|session| session.did().to_string());
         let delegate = session
@@ -1068,6 +1070,7 @@ impl AuthManager {
         let _ = self.sessions.shutdown().await;
         let vault_lock_result = self.vault.lock().await;
         let _ = self.storage.close().await;
+        self.clear_registration_tokens_cache();
         if let Some(delegate) = &delegate {
             self.delegate_key_cleaner
                 .clear_delegate_decryption_keys(delegate);
@@ -1275,6 +1278,7 @@ impl AuthManager {
             }
             tokens
         };
+        *lock_unpoisoned(&self.registration_tokens) = tokens.clone();
 
         let now_ms = (self.clock)().timestamp_millis();
         let mut result = DwnTenantRegistrationResult::default();
@@ -1351,7 +1355,17 @@ impl AuthManager {
                 }
             };
             if let Some(token) = &token {
-                tokens.insert(endpoint.clone(), token.clone());
+                if tokens.get(endpoint) != Some(token) {
+                    tokens.insert(endpoint.clone(), token.clone());
+                    tokens = self
+                        .persist_registration_token_update(
+                            endpoint,
+                            token,
+                            registration.persist_tokens,
+                            credential_store.as_deref(),
+                        )
+                        .await?;
+                }
             }
             for did in &dids {
                 let outcome = if let Some(token) = &token {
@@ -1376,16 +1390,6 @@ impl AuthManager {
             }
         }
 
-        *lock_unpoisoned(&self.registration_tokens) = tokens.clone();
-        if registration.persist_tokens {
-            if let Some(store) = credential_store.as_deref() {
-                persist_registration_tokens(store, &tokens)
-                    .await
-                    .map_err(|error| AuthManagerError::RegistrationPersistence {
-                        detail: error.to_string(),
-                    })?;
-            }
-        }
         if let Some(callback) = &registration.on_registration_tokens {
             callback(tokens)
                 .await
@@ -1399,6 +1403,52 @@ impl AuthManager {
             });
         }
         Ok(result)
+    }
+
+    async fn persist_registration_token_update(
+        &self,
+        endpoint: &str,
+        token: &RegistrationTokenData,
+        persist_tokens: bool,
+        credential_store: Option<&dyn CredentialStore>,
+    ) -> Result<BTreeMap<String, RegistrationTokenData>, AuthManagerError> {
+        let persistence_error =
+            |error: AgentIdentityError| AuthManagerError::RegistrationPersistence {
+                detail: error.to_string(),
+            };
+        if !persist_tokens {
+            let mut cache = lock_unpoisoned(&self.registration_tokens);
+            if cache.get(endpoint) != Some(token) {
+                cache.insert(endpoint.to_string(), token.clone());
+            }
+            return Ok(cache.clone());
+        }
+        if let Some(store) = credential_store {
+            let mut stored = load_validated_registration_tokens(store)
+                .await
+                .map_err(persistence_error)?;
+            if stored.get(endpoint) != Some(token) {
+                validate_registration_token(token).map_err(persistence_error)?;
+                stored.insert(endpoint.to_string(), token.clone());
+                persist_registration_tokens(store, &stored)
+                    .await
+                    .map_err(persistence_error)?;
+            }
+            let mut cache = lock_unpoisoned(&self.registration_tokens);
+            for (cached_endpoint, cached_token) in &stored {
+                cache.insert(cached_endpoint.clone(), cached_token.clone());
+            }
+            return Ok(stored);
+        }
+        let mut cache = lock_unpoisoned(&self.registration_tokens);
+        if cache.get(endpoint) != Some(token) {
+            cache.insert(endpoint.to_string(), token.clone());
+        }
+        Ok(cache.clone())
+    }
+
+    fn clear_registration_tokens_cache(&self) {
+        lock_unpoisoned(&self.registration_tokens).clear();
     }
 
     /// Synchronizes out-of-band remote grants for the active delegated session.
@@ -1885,6 +1935,7 @@ impl AuthManager {
     }
 
     async fn disconnect_inner(&self, options: &DisconnectOptions) -> Result<(), AuthManagerError> {
+        self.clear_registration_tokens_cache();
         let session = self.current_session();
         let did = session.as_ref().map(|session| session.did().to_string());
         let delegate = session
@@ -1902,6 +1953,9 @@ impl AuthManager {
                 .await;
             if let Err(error) = self.storage.clear().await {
                 stored_error = Some(error.into());
+            }
+            if let Some(store) = self.session_runtime.credentials.as_deref() {
+                let _ = store.delete(REGISTRATION_TOKENS_KEY).await;
             }
             if let Some(delegate) = &delegate {
                 self.retire_delegate_best_effort(delegate, &mut pending)
@@ -1930,6 +1984,7 @@ impl AuthManager {
             self.delegate_key_cleaner
                 .clear_delegate_decryption_keys(delegate);
         }
+        self.clear_registration_tokens_cache();
         lock_unpoisoned(&self.inner).session = None;
         let next = self.vault_state().await;
         self.set_state(next);
@@ -3649,6 +3704,13 @@ mod tests {
     #[derive(Clone, Default)]
     struct MemoryCredentialStore {
         values: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+        puts: Arc<AtomicUsize>,
+    }
+
+    impl MemoryCredentialStore {
+        fn put_count(&self) -> usize {
+            self.puts.load(Ordering::SeqCst)
+        }
     }
 
     impl CredentialStore for MemoryCredentialStore {
@@ -3659,6 +3721,7 @@ mod tests {
             _expires_at: Option<String>,
         ) -> AgentIdentityFuture<'a, ()> {
             Box::pin(async move {
+                self.puts.fetch_add(1, Ordering::SeqCst);
                 self.values.lock().unwrap().insert(key.to_string(), value);
                 Ok(())
             })
@@ -4778,6 +4841,190 @@ mod tests {
             .unwrap();
         assert_eq!(result.imported_count, 1);
         assert!(!result.sync_scope_updated);
+    }
+
+    #[tokio::test]
+    async fn register_dwn_tenants_persists_rotated_tokens_incrementally_and_merges_stored_map() {
+        let fixture = fixture_with_vault(true).await;
+        let endpoint = "https://dwn.example".to_string();
+        let other_endpoint = "https://other.example".to_string();
+        let store = Arc::new(MemoryCredentialStore::default());
+        let client = Arc::new(RegistrationClientMock::default());
+        client.set_server_info(&endpoint, provider_server_info());
+        client.set_exchange_result(registration_token(
+            "token-1",
+            Some(Utc::now().timestamp_millis() + 60_000),
+            None,
+        ));
+        let manager = registration_manager(&fixture, client.clone(), Some(store.clone())).await;
+        let store_for_callback = store.clone();
+        let other_endpoint_for_callback = other_endpoint.clone();
+        let provider_callback: ProviderAuthCallback = Arc::new(move |params| {
+            let state = params.state;
+            let store = store_for_callback.clone();
+            let other_endpoint = other_endpoint_for_callback.clone();
+            Box::pin(async move {
+                persist_registration_tokens(
+                    store.as_ref(),
+                    &BTreeMap::from([(
+                        other_endpoint,
+                        RegistrationTokenData {
+                            registration_token: "other-token".to_string(),
+                            refresh_token: None,
+                            expires_at: Some(Utc::now().timestamp_millis() + 60_000),
+                            token_url: "https://auth.example/token".to_string(),
+                            refresh_url: None,
+                        },
+                    )]),
+                )
+                .await
+                .unwrap();
+                Ok(ProviderAuthResult {
+                    code: "auth-code".to_string(),
+                    state,
+                })
+            })
+        });
+        manager
+            .register_dwn_tenants(
+                DwnTenantRegistrationOptions::new(
+                    vec![fixture.tenant.clone()],
+                    vec![endpoint.clone()],
+                ),
+                TenantRegistrationOptions {
+                    on_provider_auth_required: Some(provider_callback),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let stored = load_validated_registration_tokens(store.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(stored.len(), 2);
+        assert_eq!(stored[&endpoint].registration_token, "token-1");
+        assert_eq!(stored[&other_endpoint].registration_token, "other-token");
+        assert_eq!(store.put_count(), 2);
+
+        manager
+            .register_dwn_tenants(
+                DwnTenantRegistrationOptions::new(vec![fixture.tenant.clone()], vec![endpoint]),
+                TenantRegistrationOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.put_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn lifecycle_clears_registration_token_cache_and_clear_storage_deletes_tokens() {
+        let fixture = fixture_with_vault(true).await;
+        let endpoint = "https://dwn.example".to_string();
+        let store = Arc::new(MemoryCredentialStore::default());
+        let client = Arc::new(RegistrationClientMock::default());
+        client.set_server_info(&endpoint, provider_server_info());
+        client.set_exchange_result(registration_token(
+            "token-1",
+            Some(Utc::now().timestamp_millis() + 60_000),
+            None,
+        ));
+        let manager = registration_manager(&fixture, client.clone(), Some(store.clone())).await;
+        let provider_callback: ProviderAuthCallback = Arc::new(|params| {
+            let state = params.state;
+            Box::pin(async move {
+                Ok(ProviderAuthResult {
+                    code: "auth-code".to_string(),
+                    state,
+                })
+            })
+        });
+        manager
+            .register_dwn_tenants(
+                DwnTenantRegistrationOptions::new(
+                    vec![fixture.tenant.clone()],
+                    vec![endpoint.clone()],
+                ),
+                TenantRegistrationOptions {
+                    on_provider_auth_required: Some(provider_callback),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!lock_unpoisoned(&manager.registration_tokens).is_empty());
+        manager.lock().await.unwrap();
+        assert!(lock_unpoisoned(&manager.registration_tokens).is_empty());
+
+        fixture.vault.unlock(PASSWORD).await.unwrap();
+        manager
+            .register_dwn_tenants(
+                DwnTenantRegistrationOptions::new(
+                    vec![fixture.tenant.clone()],
+                    vec![endpoint.clone()],
+                ),
+                TenantRegistrationOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert!(!lock_unpoisoned(&manager.registration_tokens).is_empty());
+        manager
+            .disconnect(DisconnectOptions::default())
+            .await
+            .unwrap();
+        assert!(lock_unpoisoned(&manager.registration_tokens).is_empty());
+        assert!(!load_validated_registration_tokens(store.as_ref())
+            .await
+            .unwrap()
+            .is_empty());
+        manager
+            .register_dwn_tenants(
+                DwnTenantRegistrationOptions::new(vec![fixture.tenant.clone()], vec![endpoint]),
+                TenantRegistrationOptions::default(),
+            )
+            .await
+            .unwrap();
+        manager.shutdown().await.unwrap();
+        assert!(lock_unpoisoned(&manager.registration_tokens).is_empty());
+
+        let fixture = fixture_with_vault(true).await;
+        let endpoint = "https://dwn.example".to_string();
+        let store = Arc::new(MemoryCredentialStore::default());
+        let client = Arc::new(RegistrationClientMock::default());
+        client.set_server_info(&endpoint, provider_server_info());
+        client.set_exchange_result(registration_token(
+            "token-clear",
+            Some(Utc::now().timestamp_millis() + 60_000),
+            None,
+        ));
+        let manager = registration_manager(&fixture, client, Some(store.clone())).await;
+        let provider_callback: ProviderAuthCallback = Arc::new(|params| {
+            let state = params.state;
+            Box::pin(async move {
+                Ok(ProviderAuthResult {
+                    code: "auth-code".to_string(),
+                    state,
+                })
+            })
+        });
+        manager
+            .register_dwn_tenants(
+                DwnTenantRegistrationOptions::new(vec![fixture.tenant.clone()], vec![endpoint]),
+                TenantRegistrationOptions {
+                    on_provider_auth_required: Some(provider_callback),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!lock_unpoisoned(&manager.registration_tokens).is_empty());
+        manager
+            .disconnect(DisconnectOptions {
+                clear_storage: true,
+            })
+            .await
+            .unwrap();
+        assert!(lock_unpoisoned(&manager.registration_tokens).is_empty());
+        assert_eq!(store.get(REGISTRATION_TOKENS_KEY).await.unwrap(), None);
     }
 
     #[tokio::test]
