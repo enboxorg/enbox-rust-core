@@ -23,14 +23,21 @@ where
     let timestamp = canonical_rfc3339(descriptor.message_timestamp);
     let role = resolve_role_audience_definition(tenant, &id, &timestamp, message_store).await?;
 
-    let actor = resolve_control_actor(tenant, message, signature, message_store)
-        .await
-        .map_err(|error| {
-            control_error(
-                DwnErrorCode::EncryptionControlValidateAudienceWriterUnauthorized,
-                error.to_string(),
-            )
-        })?;
+    let actor = resolve_control_actor(
+        tenant,
+        message,
+        signature,
+        &id.scope.module,
+        &id.scope.role_path,
+        message_store,
+    )
+    .await
+    .map_err(|error| {
+        control_error(
+            DwnErrorCode::EncryptionControlValidateAudienceWriterUnauthorized,
+            error.to_string(),
+        )
+    })?;
 
     if actor_can_create_role(tenant, &actor, &id, &role, signature, message_store).await? {
         return Ok(());
@@ -64,7 +71,7 @@ where
     }
 
     if let Some(grant) = &actor.grant {
-        if grant_covers_role_create(&grant.scope, id) {
+        if grant_covers_role_create(&grant.scope, &id.scope.module, &id.scope.role_path) {
             return Ok(true);
         }
     }
@@ -117,25 +124,6 @@ where
         }
     }
     Ok(false)
-}
-
-/// Whether a Records Write grant covers creating this role.
-///
-/// Scope comparison is exact module plus a path-boundary subtree, so a grant
-/// over `message` never reaches `member`. A context-scoped grant matches
-/// nothing here: the target has no context dimension to compare against.
-fn grant_covers_role_create(scope: &PermissionScope, id: &AudienceId) -> bool {
-    let PermissionScope::Records(records) = scope else {
-        return false;
-    };
-    if records.method != RecordsMethod::Write {
-        return false;
-    }
-    scope.matches_module_target(&ModuleScopeTarget {
-        module: Some(&id.scope.module),
-        module_path: Some(&id.scope.role_path),
-        context_id: None,
-    })
 }
 
 async fn invoked_role_is_held<MessageStore>(
