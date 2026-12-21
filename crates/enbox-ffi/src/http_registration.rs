@@ -7,6 +7,7 @@
 //! |---|---|---|
 //! | `GET` | `/info` | — (returns [`DwnServerInfo`]) |
 //! | `POST` | `/registration` | `{ "did": "..." }` (anonymous) or `{ "did": "...", "registrationToken": "..." }` (provider-auth-v0) |
+//! | `POST` | `<token_url>` | `{ "grantType": "authorization_code", "code": "...", "redirectUri": "..." }` (returns [`RegistrationTokenData`]) |
 //! | `POST` | `<refresh_url>` | `{ "refreshToken": "..." }` (returns [`RegistrationTokenData`]) |
 //!
 //! All non-2xx responses surface as `AgentIdentityError` with a stable
@@ -104,6 +105,83 @@ impl TenantRegistrationClient for HttpTenantRegistrationClient {
             "registrationToken": registration_token,
         });
         Box::pin(async move { self.post_registration(endpoint, &body).await })
+    }
+
+    fn exchange_auth_code<'a>(
+        &'a self,
+        token_url: &'a str,
+        code: &'a str,
+        dwn_endpoint: &'a str,
+    ) -> SetupFuture<'a, RegistrationTokenData> {
+        Box::pin(async move {
+            let response = self
+                .client
+                .post(token_url)
+                .json(&serde_json::json!({
+                    "grantType": "authorization_code",
+                    "code": code,
+                    "redirectUri": dwn_endpoint,
+                }))
+                .send()
+                .await
+                .map_err(|err| {
+                    AgentIdentityError::new("HttpRegistrationTransportFailed", err.to_string())
+                })?;
+            if response.status().as_u16() != 200 {
+                let status = response.status();
+                let body = response.text().await.unwrap_or_default();
+                return Err(AgentIdentityError::new(
+                    "HttpRegistrationExchangeFailed",
+                    format!("token exchange returned HTTP {status} for {token_url}: {body}"),
+                ));
+            }
+            let body: serde_json::Value = response.json().await.map_err(|err| {
+                AgentIdentityError::new("HttpRegistrationExchangeFailed", err.to_string())
+            })?;
+            let registration_token = body
+                .get("registrationToken")
+                .and_then(serde_json::Value::as_str)
+                .filter(|token| !token.is_empty())
+                .ok_or_else(|| {
+                    AgentIdentityError::new(
+                        "HttpRegistrationExchangeFailed",
+                        "token exchange response is missing registrationToken",
+                    )
+                })?
+                .to_string();
+            let refresh_token = match body.get("refreshToken") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(token)) => Some(token.clone()),
+                Some(_) => {
+                    return Err(AgentIdentityError::new(
+                        "HttpRegistrationExchangeFailed",
+                        "token exchange refreshToken must be a string",
+                    ));
+                }
+            };
+            let expires_at = match body.get("expiresIn") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(value) => {
+                    let seconds = value
+                        .as_f64()
+                        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+                        .ok_or_else(|| {
+                            AgentIdentityError::new(
+                                "HttpRegistrationExchangeFailed",
+                                "token exchange expiresIn must be a non-negative finite number",
+                            )
+                        })?;
+                    Some(chrono::Utc::now().timestamp_millis() + (seconds * 1000.0).round() as i64)
+                }
+            };
+            Ok(RegistrationTokenData {
+                registration_token,
+                refresh_token,
+                expires_at,
+                token_url: token_url.to_string(),
+                refresh_url: None,
+            })
+        })
     }
 
     fn refresh_registration_token<'a>(
