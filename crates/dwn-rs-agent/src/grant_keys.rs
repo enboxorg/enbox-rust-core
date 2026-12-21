@@ -573,6 +573,13 @@ fn resolve_delivery_target(
             }))
         }
         GranteeRootKey::PublicKey(root_public) => {
+            if !root_public.is_public() {
+                return Err(GrantKeyCreationError::KeyManager(
+                    AgentIdentityError::invalid_key_material(
+                        "grantee root public key must not contain private key material",
+                    ),
+                ));
+            }
             x25519_public_bytes(root_public).map_err(GrantKeyCreationError::KeyManager)?;
             let public_key = root_public.to_public();
             let key_id = public_key.thumbprint().map_err(|error| {
@@ -638,6 +645,19 @@ mod tests {
         ) -> crate::stores::StoreFuture<'a, Result<Jws, StoreError>> {
             Box::pin(async move { unreachable!("not called in payload unit test") })
         }
+    }
+
+    #[test]
+    fn public_grantee_root_key_with_private_members_is_rejected() {
+        let private_key = crate::agent::x25519_private_jwk([7; 32]);
+        let error = resolve_delivery_target(&GranteeRootKey::PublicKey(private_key))
+            .err()
+            .expect("private JWK must not be accepted as a public root key");
+        assert_eq!(error.code(), "AgentIdentityInvalidKeyMaterial");
+        assert!(matches!(
+            error,
+            GrantKeyCreationError::KeyManager(AgentIdentityError::InvalidKeyMaterial { .. })
+        ));
     }
 
     #[tokio::test]
