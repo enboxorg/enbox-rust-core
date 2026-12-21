@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use zeroize::Zeroizing;
 
-use crate::agent::{AgentIdentityError, IdentityMetadata, IdentityVault};
+use crate::agent::{normalize_dwn_endpoints, AgentIdentityError, IdentityMetadata, IdentityVault};
 use crate::session::{
     AgentSession, AgentSessionIdentity, AgentSessionOwner, AgentSessionParams, SessionEndReason,
     SessionError, SessionRuntime,
@@ -25,12 +25,19 @@ use super::identity::{
 use super::password_provider::{
     PasswordContext, PasswordProvider, PasswordProviderError, PasswordReason,
 };
-use super::session_state::{
-    has_session_binding, persist_session_binding, read_persisted_session,
-    read_revocation_retry_entries, stage_revocation_retry_entry, PendingSyncAction, RetryEntry,
-    SessionStateError,
+use super::recovery::{
+    AuthSyncStatus, RecoveryPullRequest, RecoveryPullStatus, RemoteIdentityPull,
+    RestoreFromPhraseOptions, RestoreFromPhraseOutcome, RestoreSessionOptions,
+    RestoreSessionOutcome, RestoreStatus,
 };
-use super::storage::{StorageAdapter, StorageError, STORAGE_KEY_SESSION};
+use super::session_state::{
+    has_session_binding, parse_revocation_retry_entries, persist_session_binding,
+    read_persisted_session, read_revocation_retry_entries, stage_revocation_retry_entry,
+    PendingSyncAction, PersistedSession, RetryEntry, SessionStateError,
+};
+use super::storage::{
+    StorageAdapter, StorageError, STORAGE_KEY_REVOCATION_RETRY_CONTEXT, STORAGE_KEY_SESSION,
+};
 
 /// Auth lifecycle state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +91,10 @@ pub enum AuthManagerError {
     PendingRevocations { detail: String },
     #[error("AuthManagerLifecycleChanged: {detail}")]
     LifecycleChanged { detail: String },
+    #[error("AuthManagerInvalidOptions: {detail}")]
+    InvalidOptions { detail: String },
+    #[error("AuthManagerSessionIdentityMismatch: {detail}")]
+    SessionIdentityMismatch { detail: String },
     #[error(transparent)]
     Session(#[from] SessionError),
     #[error(transparent)]
@@ -110,6 +121,8 @@ impl AuthManagerError {
             Self::VaultLocked { .. } => "AuthManagerVaultLocked",
             Self::PendingRevocations { .. } => "AuthManagerPendingRevocations",
             Self::LifecycleChanged { .. } => "AuthManagerLifecycleChanged",
+            Self::InvalidOptions { .. } => "AuthManagerInvalidOptions",
+            Self::SessionIdentityMismatch { .. } => "AuthManagerSessionIdentityMismatch",
             Self::Session(error) => error.code(),
             Self::Vault(error) => error.code(),
             Self::Storage(error) => error.code(),
@@ -203,6 +216,7 @@ pub struct AuthManagerOptions {
     pub password_provider: Option<Arc<dyn PasswordProvider>>,
     pub default_password: Option<String>,
     pub delegate_key_cleaner: Option<Arc<dyn DelegateKeyCleaner>>,
+    pub remote_identity_pull: Option<Arc<dyn RemoteIdentityPull>>,
 }
 
 impl AuthManagerOptions {
@@ -219,6 +233,7 @@ impl AuthManagerOptions {
             password_provider: None,
             default_password: None,
             delegate_key_cleaner: None,
+            remote_identity_pull: None,
         }
     }
 }
@@ -236,6 +251,10 @@ impl fmt::Debug for AuthManagerOptions {
             .field(
                 "has_delegate_key_cleaner",
                 &self.delegate_key_cleaner.is_some(),
+            )
+            .field(
+                "has_remote_identity_pull",
+                &self.remote_identity_pull.is_some(),
             )
             .finish()
     }
@@ -260,6 +279,7 @@ pub struct AuthManager {
     default_password: Option<Zeroizing<String>>,
     session_runtime: SessionRuntime,
     delegate_key_cleaner: Arc<dyn DelegateKeyCleaner>,
+    remote_identity_pull: Option<Arc<dyn RemoteIdentityPull>>,
     inner: Mutex<ManagerState>,
     generation: AtomicU64,
     operations: tokio::sync::Mutex<()>,
@@ -297,6 +317,42 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn find_interrupted_disconnect(
+    session: Option<&PersistedSession>,
+    entries: &[RetryEntry],
+) -> Result<Option<RetryEntry>, SessionStateError> {
+    let Some(session) = session else {
+        return Ok(None);
+    };
+    let Some(delegate_did) = &session.delegate_did else {
+        return Ok(None);
+    };
+    let Some(entry) = entries
+        .iter()
+        .find(|entry| &entry.delegate_did == delegate_did)
+    else {
+        return Ok(None);
+    };
+    if entry.connected_did != session.connected_did {
+        return Err(SessionStateError::InconsistentRevocationBinding {
+            detail: "Revocation retry binding is inconsistent.".to_string(),
+        });
+    }
+    if session.revocations.is_empty() {
+        return Ok(None);
+    }
+    let staged: BTreeMap<&str, &str> = entry
+        .revocations
+        .iter()
+        .map(|entry| (entry.grant_id.as_str(), entry.revocation_grant_id.as_str()))
+        .collect();
+    let matches = session.revocations.iter().all(|revocation| {
+        staged.get(revocation.grant_id.as_str()).copied()
+            == Some(revocation.revocation_grant_id.as_str())
+    });
+    Ok(matches.then(|| entry.clone()))
+}
+
 impl AuthManager {
     /// Builds a manager and derives its initial state from the vault.
     pub async fn create(options: AuthManagerOptions) -> Result<Self, AuthManagerError> {
@@ -325,6 +381,7 @@ impl AuthManager {
             default_password,
             session_runtime: options.session_runtime,
             delegate_key_cleaner,
+            remote_identity_pull: options.remote_identity_pull,
             inner: Mutex::new(ManagerState {
                 auth_state,
                 session: None,
@@ -464,6 +521,289 @@ impl AuthManager {
             }
         };
         Ok(session)
+    }
+
+    /// Restores a previously persisted session.
+    ///
+    /// Sync repair and orphaned revocation retries are reported as skipped or
+    /// pending because the sync engine is not present.
+    pub async fn restore_session(
+        &self,
+        options: RestoreSessionOptions,
+    ) -> Result<RestoreSessionOutcome, AuthManagerError> {
+        let attempt = self.begin_attempt()?;
+        let persisted = read_persisted_session(self.storage.as_ref()).await?;
+        let retry_context_json = self
+            .storage
+            .get(STORAGE_KEY_REVOCATION_RETRY_CONTEXT)
+            .await?;
+        let has_retry_context = retry_context_json.is_some();
+        let initial_entries = match &retry_context_json {
+            Some(json) => parse_revocation_retry_entries(json)?,
+            None => Vec::new(),
+        };
+        self.assert_attempt_active(&attempt)?;
+        if persisted.is_none() && !has_retry_context {
+            return Ok(RestoreSessionOutcome::without_session(
+                RestoreStatus::NoPersistedSession,
+                false,
+            ));
+        }
+        let status = self.vault.status().await?;
+        self.assert_attempt_active(&attempt)?;
+        if !status.initialized {
+            let had_session = persisted.is_some();
+            if had_session {
+                self.storage.remove(STORAGE_KEY_SESSION).await?;
+            }
+            return Ok(RestoreSessionOutcome::without_session(
+                if had_session {
+                    RestoreStatus::StaleSessionCleared
+                } else {
+                    RestoreStatus::NoPersistedSession
+                },
+                !initial_entries.is_empty(),
+            ));
+        }
+        let password = self
+            .resolve_password(options.password.as_deref(), false)
+            .await?;
+        self.assert_attempt_active(&attempt)?;
+        let _operations = self.operations.lock().await;
+        self.assert_attempt_active(&attempt)?;
+        if let Err(error) = self.vault.unlock(password.as_str()).await {
+            self.on_auth_failure().await;
+            return Err(error.into());
+        }
+        self.assert_attempt_active(&attempt)?;
+        self.emit(AuthEvent::VaultUnlocked);
+        let tenant = self.vault.get_did().await?.uri;
+
+        let mut revocation_retry_pending = false;
+        let mut interrupted = false;
+        if has_retry_context {
+            let entries = read_revocation_retry_entries(self.storage.as_ref()).await?;
+            revocation_retry_pending = !entries.is_empty();
+            let current = read_persisted_session(self.storage.as_ref()).await?;
+            if let Some(entry) = find_interrupted_disconnect(current.as_ref(), &entries)? {
+                self.storage.remove(STORAGE_KEY_SESSION).await?;
+                self.delegate_key_cleaner
+                    .clear_delegate_decryption_keys(&entry.delegate_did);
+                interrupted = true;
+                revocation_retry_pending = true;
+            }
+        }
+        if interrupted {
+            self.update_state_after_unlock_failure().await;
+            return Ok(RestoreSessionOutcome::without_session(
+                RestoreStatus::InterruptedDisconnect,
+                revocation_retry_pending,
+            ));
+        }
+
+        let Some(snapshot) = read_persisted_session(self.storage.as_ref()).await? else {
+            self.update_state_after_unlock_failure().await;
+            return Ok(RestoreSessionOutcome::without_session(
+                RestoreStatus::NoPersistedSession,
+                revocation_retry_pending,
+            ));
+        };
+        let lookup_did = snapshot
+            .delegate_did
+            .clone()
+            .unwrap_or_else(|| snapshot.connected_did.clone());
+        let identity = self.identity_discovery.get(&tenant, &lookup_did).await?;
+        if let Some(identity) = identity {
+            let dids = resolve_identity_dids(&identity);
+            if !has_session_binding(
+                Some(&snapshot),
+                Some(dids.connected_did.as_str()),
+                dids.delegate_did.as_deref(),
+            ) {
+                self.update_state_after_unlock_failure().await;
+                return Err(AuthManagerError::SessionIdentityMismatch {
+                    detail: "AuthManager: Stored identity does not match the persisted session."
+                        .to_string(),
+                });
+            }
+            let binding = self
+                .persist_restored_binding(&dids.connected_did, dids.delegate_did.as_deref())
+                .await?;
+            self.push_pending_sync_actions(binding.pending_sync_actions.clone());
+            self.assert_attempt_active(&attempt)?;
+            let session = self.commit_session(&identity, dids).await?;
+            self.emit(AuthEvent::SessionStart);
+            return Ok(RestoreSessionOutcome {
+                session: Some(session),
+                status: RestoreStatus::Restored,
+                sync_repair: AuthSyncStatus::SkippedNoSyncEngine,
+                revocation_retry_pending,
+                pending_sync_actions: binding.pending_sync_actions,
+            });
+        }
+
+        let is_agent_only = snapshot.delegate_did.is_none() && snapshot.connected_did == tenant;
+        if !is_agent_only {
+            self.storage.remove(STORAGE_KEY_SESSION).await?;
+            self.update_state_after_unlock_failure().await;
+            return Ok(RestoreSessionOutcome::without_session(
+                RestoreStatus::StaleSessionCleared,
+                revocation_retry_pending,
+            ));
+        }
+        let binding = self.persist_restored_binding(&tenant, None).await?;
+        self.push_pending_sync_actions(binding.pending_sync_actions.clone());
+        self.assert_attempt_active(&attempt)?;
+        let dids = ResolvedIdentityDids {
+            connected_did: tenant.clone(),
+            delegate_did: None,
+        };
+        let session_identity = AgentSessionIdentity {
+            did_uri: tenant.clone(),
+            name: "Agent".to_string(),
+            connected_did: None,
+        };
+        let session = self.commit_session_identity(session_identity, dids).await?;
+        self.emit(AuthEvent::SessionStart);
+        Ok(RestoreSessionOutcome {
+            session: Some(session),
+            status: RestoreStatus::Restored,
+            sync_repair: AuthSyncStatus::SkippedNoSyncEngine,
+            revocation_retry_pending,
+            pending_sync_actions: binding.pending_sync_actions,
+        })
+    }
+
+    /// Restores the local vault from a BIP-39 recovery phrase.
+    ///
+    /// Remote identity recovery is delegated to the injected
+    /// [`RemoteIdentityPull`] seam and reported pending when absent. The
+    /// recovery callback runs only after the password change commits.
+    pub async fn restore_from_phrase(
+        &self,
+        options: RestoreFromPhraseOptions,
+    ) -> Result<RestoreFromPhraseOutcome, AuthManagerError> {
+        if options.recovery_phrase.trim().is_empty() {
+            return Err(AuthManagerError::InvalidOptions {
+                detail: "AuthManager.restoreFromPhrase: recoveryPhrase must be a non-empty string."
+                    .to_string(),
+            });
+        }
+        let dwn_endpoints = match &options.dwn_endpoints {
+            Some(values) => Some(normalize_dwn_endpoints(values).ok_or_else(|| {
+                AuthManagerError::InvalidOptions {
+                    detail: "AuthManager.restoreFromPhrase: dwnEndpoints must be a non-empty array of HTTP(S) URLs without queries or fragments."
+                        .to_string(),
+                }
+            })?),
+            None => None,
+        };
+        let attempt = self.begin_attempt()?;
+        let status = self.vault.status().await?;
+        self.assert_attempt_active(&attempt)?;
+        let is_first_launch = !status.initialized;
+        let password = self
+            .resolve_password(Some(&options.password), is_first_launch)
+            .await?;
+        self.assert_attempt_active(&attempt)?;
+        let _operations = self.operations.lock().await;
+        self.assert_attempt_active(&attempt)?;
+        let is_first_launch = !self.vault.status().await?.initialized;
+        let vault_result = if is_first_launch {
+            self.vault
+                .initialize(
+                    password.as_str(),
+                    Some(&options.recovery_phrase),
+                    dwn_endpoints.clone().unwrap_or_default(),
+                )
+                .await
+                .map(|_| ())
+        } else {
+            self.vault
+                .reset_password_with_recovery_phrase(
+                    &options.recovery_phrase,
+                    password.as_str(),
+                    dwn_endpoints.clone(),
+                )
+                .await
+        };
+        if let Err(error) = vault_result {
+            self.on_auth_failure().await;
+            return Err(error.into());
+        }
+        if let Some(callback) = &options.on_vault_password_committed {
+            callback();
+        }
+        self.assert_attempt_active(&attempt)?;
+        self.emit(AuthEvent::VaultUnlocked);
+        let tenant = self.vault.get_did().await?.uri;
+
+        let recovery_pull = match &self.remote_identity_pull {
+            Some(pull) => {
+                if let Err(error) = pull
+                    .pull_identities(RecoveryPullRequest {
+                        agent_did: tenant.clone(),
+                    })
+                    .await
+                {
+                    self.update_state_after_unlock_failure().await;
+                    return Err(error.into());
+                }
+                RecoveryPullStatus::Completed
+            }
+            None => RecoveryPullStatus::PendingNoSyncEngine,
+        };
+        let identities = match self.identity_discovery.list(&tenant).await {
+            Ok(identities) => identities,
+            Err(error) => {
+                self.update_state_after_unlock_failure().await;
+                return Err(error.into());
+            }
+        };
+        let identity = identities.into_iter().next();
+        let (dids, session_identity, emit_identity_added) = match identity {
+            Some(identity) => {
+                let dids = resolve_identity_dids(&identity);
+                let session_identity = AgentSessionIdentity {
+                    did_uri: dids.connected_did.clone(),
+                    name: identity.name.clone(),
+                    connected_did: identity.connected_did.clone(),
+                };
+                (dids, session_identity, true)
+            }
+            None => (
+                ResolvedIdentityDids {
+                    connected_did: tenant.clone(),
+                    delegate_did: None,
+                },
+                AgentSessionIdentity {
+                    did_uri: tenant.clone(),
+                    name: "Agent".to_string(),
+                    connected_did: None,
+                },
+                false,
+            ),
+        };
+        let binding = self
+            .persist_restored_binding(&dids.connected_did, dids.delegate_did.as_deref())
+            .await?;
+        self.push_pending_sync_actions(binding.pending_sync_actions.clone());
+        self.assert_attempt_active(&attempt)?;
+        let session = self
+            .commit_session_identity(session_identity.clone(), dids)
+            .await?;
+        if emit_identity_added {
+            self.emit(AuthEvent::IdentityAdded {
+                identity: session_identity,
+            });
+        }
+        self.emit(AuthEvent::SessionStart);
+        Ok(RestoreFromPhraseOutcome {
+            session,
+            recovery_pull,
+            sync_registration: AuthSyncStatus::PendingNoSyncEngine,
+            pending_sync_actions: binding.pending_sync_actions,
+        })
     }
 
     /// Locks the vault, ending the active session but preserving persisted state.
@@ -817,9 +1157,38 @@ impl AuthManager {
         }
     }
 
+    async fn persist_restored_binding(
+        &self,
+        connected_did: &str,
+        delegate_did: Option<&str>,
+    ) -> Result<super::session_state::PersistSessionBindingOutcome, AuthManagerError> {
+        match persist_session_binding(self.storage.as_ref(), connected_did, delegate_did, None)
+            .await
+        {
+            Ok(outcome) => Ok(outcome),
+            Err(error) => {
+                self.update_state_after_unlock_failure().await;
+                Err(error.into())
+            }
+        }
+    }
+
     async fn commit_session(
         &self,
         identity: &IdentityMetadata,
+        dids: ResolvedIdentityDids,
+    ) -> Result<AgentSession, AuthManagerError> {
+        let session_identity = AgentSessionIdentity {
+            did_uri: dids.connected_did.clone(),
+            name: identity.name.clone(),
+            connected_did: identity.connected_did.clone(),
+        };
+        self.commit_session_identity(session_identity, dids).await
+    }
+
+    async fn commit_session_identity(
+        &self,
+        session_identity: AgentSessionIdentity,
         dids: ResolvedIdentityDids,
     ) -> Result<AgentSession, AuthManagerError> {
         let previous_delegate = self
@@ -828,11 +1197,7 @@ impl AuthManager {
         let params = AgentSessionParams {
             did: dids.connected_did.clone(),
             delegate_did: dids.delegate_did.clone(),
-            identity: AgentSessionIdentity {
-                did_uri: dids.connected_did.clone(),
-                name: identity.name.clone(),
-                connected_did: identity.connected_did.clone(),
-            },
+            identity: session_identity,
             recovery_phrase: None,
             credential_keys: Vec::new(),
             retained_credential_keys: Vec::new(),
@@ -1026,8 +1391,12 @@ mod tests {
     };
     use base64::prelude::{Engine, BASE64_URL_SAFE_NO_PAD as base64url};
     use serde_json::json;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
     use tokio::sync::Notify;
+
+    use crate::agent::RECOVERY_PHRASE;
+    use crate::auth::RemoteIdentityPullFuture;
 
     const PASSWORD: &str = "correct horse battery staple";
     const TENANT_FALLBACK: &str = "did:example:agent";
@@ -1953,5 +2322,617 @@ mod tests {
         assert!(fixture.vault.is_locked().await);
         assert!(manager.session().is_none());
         assert!(!manager.is_connecting());
+    }
+
+    const MISMATCH_RECOVERY_PHRASE: &str =
+        "legal winner thank year wave sausage worth useful legal winner thank yellow";
+
+    async fn fixture_from_phrase() -> Fixture {
+        let vault = offline_vault(
+            Arc::new(MemorySecretStore::default()),
+            Arc::new(DeterministicDidJwkProvider::default()),
+            1,
+        );
+        let initialization = vault
+            .initialize(PASSWORD, Some(RECOVERY_PHRASE), Vec::new())
+            .await
+            .unwrap();
+        let tenant = initialization.portable_did.uri;
+        finish_fixture(Arc::new(vault), tenant).await
+    }
+
+    #[tokio::test]
+    async fn restore_session_without_persisted_state_returns_no_session_without_password() {
+        let fixture = fixture_with_vault(true).await;
+        fixture.manager.lock().await.unwrap();
+        let outcome = fixture
+            .manager
+            .restore_session(RestoreSessionOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, RestoreStatus::NoPersistedSession);
+        assert!(outcome.session.is_none());
+        assert_eq!(outcome.sync_repair, AuthSyncStatus::NotRequired);
+        assert!(!outcome.revocation_retry_pending);
+        assert!(outcome.pending_sync_actions.is_empty());
+        assert!(fixture.vault.is_locked().await);
+    }
+
+    #[tokio::test]
+    async fn restore_session_restores_identity_and_reports_sync_repair_skipped() {
+        let fixture = fixture_with_vault(true).await;
+        fixture
+            .add_identity("did:example:local", "Local", None, 1)
+            .await;
+        persist_session_binding(fixture.storage.as_ref(), "did:example:local", None, None)
+            .await
+            .unwrap();
+        fixture.manager.lock().await.unwrap();
+        let error = fixture
+            .manager
+            .restore_session(RestoreSessionOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "AuthManagerPasswordRequired");
+        assert!(fixture.vault.is_locked().await);
+        assert!(fixture.manager.session().is_none());
+        let error = fixture
+            .manager
+            .restore_session(RestoreSessionOptions::with_password("wrong password"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "AgentVaultInvalidPassword");
+        assert!(fixture.vault.is_locked().await);
+        assert!(fixture.manager.session().is_none());
+        assert_eq!(fixture.manager.state(), AuthState::Locked);
+
+        fixture.clear_events();
+        let outcome = fixture
+            .manager
+            .restore_session(RestoreSessionOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, RestoreStatus::Restored);
+        assert_eq!(outcome.sync_repair, AuthSyncStatus::SkippedNoSyncEngine);
+        assert!(!outcome.revocation_retry_pending);
+        assert!(outcome.pending_sync_actions.is_empty());
+        let session = outcome.session.unwrap();
+        assert_eq!(session.did(), "did:example:local");
+        assert_eq!(session.identity().name, "Local");
+        assert_eq!(fixture.manager.state(), AuthState::Connected);
+        assert!(!fixture.vault.is_locked().await);
+        let events = fixture.events();
+        assert!(events.contains(&AuthEvent::VaultUnlocked));
+        assert!(events.contains(&AuthEvent::SessionStart));
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, AuthEvent::IdentityAdded { .. })));
+    }
+
+    #[tokio::test]
+    async fn restore_session_agent_only_persisted_session_restores_agent_context() {
+        let fixture = fixture_with_vault(true).await;
+        persist_session_binding(fixture.storage.as_ref(), &fixture.tenant, None, None)
+            .await
+            .unwrap();
+        fixture.manager.lock().await.unwrap();
+        let outcome = fixture
+            .manager
+            .restore_session(RestoreSessionOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, RestoreStatus::Restored);
+        let session = outcome.session.unwrap();
+        assert_eq!(session.did(), fixture.tenant);
+        assert_eq!(session.delegate_did(), None);
+        assert_eq!(session.identity().name, "Agent");
+        assert_eq!(outcome.sync_repair, AuthSyncStatus::SkippedNoSyncEngine);
+    }
+
+    #[tokio::test]
+    async fn restore_session_clears_stale_session_and_preserves_retry_journal() {
+        let fixture = fixture_with_vault(true).await;
+        persist_session_binding(fixture.storage.as_ref(), "did:example:missing", None, None)
+            .await
+            .unwrap();
+        let entry = RetryEntry {
+            delegate_did: "did:example:other".to_string(),
+            connected_did: "did:example:owner".to_string(),
+            revocations: vec![crate::auth::RevocationEntry {
+                grant_id: "g".to_string(),
+                revocation_grant_id: "r".to_string(),
+            }],
+        };
+        stage_revocation_retry_entry(fixture.storage.as_ref(), Vec::new(), entry)
+            .await
+            .unwrap();
+        fixture.manager.lock().await.unwrap();
+        let outcome = fixture
+            .manager
+            .restore_session(RestoreSessionOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, RestoreStatus::StaleSessionCleared);
+        assert!(outcome.session.is_none());
+        assert_eq!(outcome.sync_repair, AuthSyncStatus::NotRequired);
+        assert!(outcome.revocation_retry_pending);
+        assert_eq!(
+            fixture.storage.get(STORAGE_KEY_SESSION).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            read_revocation_retry_entries(fixture.storage.as_ref())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(fixture.manager.state(), AuthState::Unlocked);
+    }
+
+    #[tokio::test]
+    async fn restore_session_stale_when_vault_never_initialized_does_not_need_password() {
+        let fixture = fixture_with_vault(false).await;
+        fixture
+            .storage
+            .set(
+                STORAGE_KEY_SESSION,
+                r#"{"connectedDid":"did:example:local","revocations":[]}"#,
+            )
+            .await
+            .unwrap();
+        let outcome = fixture
+            .manager
+            .restore_session(RestoreSessionOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, RestoreStatus::StaleSessionCleared);
+        assert!(outcome.session.is_none());
+        assert_eq!(
+            fixture.storage.get(STORAGE_KEY_SESSION).await.unwrap(),
+            None
+        );
+        assert_eq!(fixture.manager.state(), AuthState::Uninitialized);
+    }
+
+    #[tokio::test]
+    async fn restore_session_holds_back_interrupted_disconnect_and_reports_retry_pending() {
+        let fixture = fixture_with_vault(true).await;
+        fixture
+            .add_identity(
+                "did:example:delegate",
+                "Delegate",
+                Some("did:example:owner"),
+                2,
+            )
+            .await;
+        let revocation = crate::auth::RevocationEntry {
+            grant_id: "g".to_string(),
+            revocation_grant_id: "r".to_string(),
+        };
+        persist_session_binding(
+            fixture.storage.as_ref(),
+            "did:example:owner",
+            Some("did:example:delegate"),
+            Some(vec![revocation.clone()]),
+        )
+        .await
+        .unwrap();
+        stage_revocation_retry_entry(
+            fixture.storage.as_ref(),
+            Vec::new(),
+            RetryEntry {
+                delegate_did: "did:example:delegate".to_string(),
+                connected_did: "did:example:owner".to_string(),
+                revocations: vec![revocation],
+            },
+        )
+        .await
+        .unwrap();
+        fixture.manager.lock().await.unwrap();
+        fixture.clear_events();
+        let outcome = fixture
+            .manager
+            .restore_session(RestoreSessionOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, RestoreStatus::InterruptedDisconnect);
+        assert!(outcome.session.is_none());
+        assert_eq!(outcome.sync_repair, AuthSyncStatus::NotRequired);
+        assert!(outcome.revocation_retry_pending);
+        assert_eq!(
+            fixture.storage.get(STORAGE_KEY_SESSION).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            read_revocation_retry_entries(fixture.storage.as_ref())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(fixture.cleaner.cleared(), vec!["did:example:delegate"]);
+        assert!(!fixture
+            .events()
+            .iter()
+            .any(|event| matches!(event, AuthEvent::SessionStart)));
+    }
+
+    #[tokio::test]
+    async fn restore_session_rejects_inconsistent_interrupted_retry_binding() {
+        let fixture = fixture_with_vault(true).await;
+        fixture
+            .add_identity(
+                "did:example:delegate",
+                "Delegate",
+                Some("did:example:owner"),
+                2,
+            )
+            .await;
+        persist_session_binding(
+            fixture.storage.as_ref(),
+            "did:example:owner",
+            Some("did:example:delegate"),
+            Some(vec![crate::auth::RevocationEntry {
+                grant_id: "g".to_string(),
+                revocation_grant_id: "r".to_string(),
+            }]),
+        )
+        .await
+        .unwrap();
+        stage_revocation_retry_entry(
+            fixture.storage.as_ref(),
+            Vec::new(),
+            RetryEntry {
+                delegate_did: "did:example:delegate".to_string(),
+                connected_did: "did:example:other-owner".to_string(),
+                revocations: vec![crate::auth::RevocationEntry {
+                    grant_id: "g".to_string(),
+                    revocation_grant_id: "r".to_string(),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        fixture.manager.lock().await.unwrap();
+        let error = fixture
+            .manager
+            .restore_session(RestoreSessionOptions::with_password(PASSWORD))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "AuthRevocationBindingInconsistent");
+        assert!(fixture
+            .storage
+            .get(STORAGE_KEY_SESSION)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn restore_session_reports_other_delegate_retry_pending_but_restores() {
+        let fixture = fixture_with_vault(true).await;
+        fixture
+            .add_identity("did:example:local", "Local", None, 1)
+            .await;
+        persist_session_binding(fixture.storage.as_ref(), "did:example:local", None, None)
+            .await
+            .unwrap();
+        stage_revocation_retry_entry(
+            fixture.storage.as_ref(),
+            Vec::new(),
+            RetryEntry {
+                delegate_did: "did:example:other".to_string(),
+                connected_did: "did:example:owner".to_string(),
+                revocations: vec![crate::auth::RevocationEntry {
+                    grant_id: "g".to_string(),
+                    revocation_grant_id: "r".to_string(),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        fixture.manager.lock().await.unwrap();
+        let outcome = fixture
+            .manager
+            .restore_session(RestoreSessionOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, RestoreStatus::Restored);
+        assert_eq!(outcome.session.unwrap().did(), "did:example:local");
+        assert!(outcome.revocation_retry_pending);
+        assert_eq!(
+            read_revocation_retry_entries(fixture.storage.as_ref())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_from_phrase_initializes_fresh_vault_and_reports_remote_pull_pending() {
+        let fixture = fixture_with_vault(false).await;
+        let committed = Arc::new(AtomicUsize::new(0));
+        let counter = committed.clone();
+        let outcome = fixture
+            .manager
+            .restore_from_phrase(
+                RestoreFromPhraseOptions::new(RECOVERY_PHRASE, PASSWORD)
+                    .with_on_vault_password_committed(Arc::new(move || {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(committed.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            outcome.recovery_pull,
+            RecoveryPullStatus::PendingNoSyncEngine
+        );
+        assert_eq!(
+            outcome.sync_registration,
+            AuthSyncStatus::PendingNoSyncEngine
+        );
+        let agent_did = fixture.vault.get_did().await.unwrap().uri;
+        assert_eq!(outcome.session.did(), agent_did);
+        assert_eq!(outcome.session.identity().name, "Agent");
+        assert!(!fixture.vault.is_locked().await);
+        assert_eq!(fixture.manager.state(), AuthState::Connected);
+        let events = fixture.events();
+        assert!(events.contains(&AuthEvent::VaultUnlocked));
+        assert!(events.contains(&AuthEvent::SessionStart));
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event, AuthEvent::IdentityAdded { .. })));
+        let persisted = read_persisted_session(fixture.storage.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.connected_did, agent_did);
+        assert!(persisted.delegate_did.is_none());
+    }
+
+    #[tokio::test]
+    async fn restore_from_phrase_same_vault_resets_password_and_keeps_identities() {
+        let fixture = fixture_from_phrase().await;
+        fixture
+            .add_identity("did:example:local", "Local", None, 1)
+            .await;
+        let committed = Arc::new(AtomicUsize::new(0));
+        let counter = committed.clone();
+        let new_password = "new vault password";
+        fixture.clear_events();
+        let outcome = fixture
+            .manager
+            .restore_from_phrase(
+                RestoreFromPhraseOptions::new(RECOVERY_PHRASE, new_password)
+                    .with_on_vault_password_committed(Arc::new(move || {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    })),
+            )
+            .await
+            .unwrap();
+        assert_eq!(committed.load(Ordering::SeqCst), 1);
+        assert_eq!(outcome.session.did(), "did:example:local");
+        assert_eq!(
+            outcome.recovery_pull,
+            RecoveryPullStatus::PendingNoSyncEngine
+        );
+        let events = fixture.events();
+        assert!(events.contains(&AuthEvent::IdentityAdded {
+            identity: outcome.session.identity().clone(),
+        }));
+        assert!(events.contains(&AuthEvent::SessionStart));
+
+        fixture.manager.shutdown().await.unwrap();
+        assert_eq!(
+            fixture.vault.unlock(PASSWORD).await.unwrap_err().code(),
+            "AgentVaultInvalidPassword"
+        );
+        fixture.vault.unlock(new_password).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn restore_from_phrase_mismatch_locks_vault_ends_session_and_skips_callback() {
+        let fixture = fixture_from_phrase().await;
+        fixture
+            .add_identity("did:example:local", "Local", None, 1)
+            .await;
+        let session = fixture
+            .manager
+            .connect_headless(HeadlessConnectOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        let committed = Arc::new(AtomicUsize::new(0));
+        let counter = committed.clone();
+        let error = fixture
+            .manager
+            .restore_from_phrase(
+                RestoreFromPhraseOptions::new(MISMATCH_RECOVERY_PHRASE, PASSWORD)
+                    .with_on_vault_password_committed(Arc::new(move || {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    })),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "HD_IDENTITY_VAULT_RECOVERY_PHRASE_MISMATCH");
+        assert_eq!(committed.load(Ordering::SeqCst), 0);
+        assert!(fixture.vault.is_locked().await);
+        assert!(fixture.manager.session().is_none());
+        assert_eq!(fixture.manager.state(), AuthState::Locked);
+        assert_eq!(
+            session.ensure_active().await.unwrap_err().code(),
+            "AgentSessionEnded"
+        );
+    }
+
+    struct RecoveryHook {
+        identities: Arc<InMemoryIdentityStore>,
+        dids: Arc<InMemoryDidStore>,
+        keys: Arc<InMemoryKeyStore>,
+        calls: Arc<Mutex<Vec<RecoveryPullRequest>>>,
+        fail: bool,
+        add_identity: bool,
+    }
+
+    impl RemoteIdentityPull for RecoveryHook {
+        fn pull_identities<'a>(
+            &'a self,
+            request: RecoveryPullRequest,
+        ) -> RemoteIdentityPullFuture<'a, ()> {
+            Box::pin(async move {
+                lock_unpoisoned(&self.calls).push(request.clone());
+                if self.fail {
+                    return Err(crate::agent::AgentIdentityError::new(
+                        "RecoveryPullFailed",
+                        "remote unavailable",
+                    ));
+                }
+                if self.add_identity {
+                    let tenant = request.agent_did;
+                    let metadata = IdentityMetadata {
+                        name: "Recovered".to_string(),
+                        tenant: tenant.clone(),
+                        uri: "did:example:recovered".to_string(),
+                        connected_did: None,
+                    };
+                    let (portable, key) = portable_did("did:example:recovered", 5);
+                    let portable_uri = portable.uri.clone();
+                    let metadata_uri = metadata.uri.clone();
+                    let key_id = format!("{KEY_URI_PREFIX_JWK}{}", key.thumbprint().unwrap());
+                    self.keys
+                        .set(Some(&tenant), &key_id, key, SetOptions::default())
+                        .await
+                        .unwrap();
+                    self.dids
+                        .set(
+                            Some(&tenant),
+                            &portable_uri,
+                            portable,
+                            SetOptions::default(),
+                        )
+                        .await
+                        .unwrap();
+                    self.identities
+                        .set(
+                            Some(&tenant),
+                            &metadata_uri,
+                            metadata,
+                            SetOptions::default(),
+                        )
+                        .await
+                        .unwrap();
+                }
+                Ok(())
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn restore_from_phrase_calls_remote_pull_seam_and_restores_recovered_identity() {
+        let fixture = fixture_with_vault(false).await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let hook = Arc::new(RecoveryHook {
+            identities: fixture.identities.clone(),
+            dids: fixture.dids.clone(),
+            keys: fixture.keys.clone(),
+            calls: calls.clone(),
+            fail: false,
+            add_identity: true,
+        });
+        let mut options = AuthManagerOptions::new(
+            fixture.vault.clone(),
+            fixture.storage.clone(),
+            IdentityDiscovery::new(
+                fixture.identities.clone(),
+                fixture.dids.clone(),
+                fixture.keys.clone(),
+            ),
+        );
+        options.remote_identity_pull = Some(hook);
+        let manager = AuthManager::create(options).await.unwrap();
+        let outcome = manager
+            .restore_from_phrase(RestoreFromPhraseOptions::new(RECOVERY_PHRASE, PASSWORD))
+            .await
+            .unwrap();
+        assert_eq!(outcome.recovery_pull, RecoveryPullStatus::Completed);
+        assert_eq!(outcome.session.did(), "did:example:recovered");
+        assert_eq!(outcome.session.identity().name, "Recovered");
+        let agent_did = fixture.vault.get_did().await.unwrap().uri;
+        let calls = lock_unpoisoned(&calls);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].agent_did, agent_did);
+    }
+
+    #[tokio::test]
+    async fn restore_from_phrase_commits_password_before_remote_pull_failure() {
+        let fixture = fixture_with_vault(false).await;
+        let committed = Arc::new(AtomicUsize::new(0));
+        let counter = committed.clone();
+        let hook = Arc::new(RecoveryHook {
+            identities: fixture.identities.clone(),
+            dids: fixture.dids.clone(),
+            keys: fixture.keys.clone(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+            fail: true,
+            add_identity: false,
+        });
+        let mut options = AuthManagerOptions::new(
+            fixture.vault.clone(),
+            fixture.storage.clone(),
+            IdentityDiscovery::new(
+                fixture.identities.clone(),
+                fixture.dids.clone(),
+                fixture.keys.clone(),
+            ),
+        );
+        options.remote_identity_pull = Some(hook);
+        let manager = AuthManager::create(options).await.unwrap();
+        let error = manager
+            .restore_from_phrase(
+                RestoreFromPhraseOptions::new(RECOVERY_PHRASE, PASSWORD)
+                    .with_on_vault_password_committed(Arc::new(move || {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                    })),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "RecoveryPullFailed");
+        assert_eq!(committed.load(Ordering::SeqCst), 1);
+        assert!(manager.session().is_none());
+        assert_eq!(manager.state(), AuthState::Unlocked);
+        assert!(!fixture.vault.is_locked().await);
+        fixture.vault.lock().await.unwrap();
+        fixture.vault.unlock(PASSWORD).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn restore_from_phrase_validates_options_and_requires_password_without_fallback() {
+        let fixture = fixture_with_vault(false).await;
+        let error = fixture
+            .manager
+            .restore_from_phrase(RestoreFromPhraseOptions::new("   ", PASSWORD))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "AuthManagerInvalidOptions");
+        let error = fixture
+            .manager
+            .restore_from_phrase(
+                RestoreFromPhraseOptions::new(RECOVERY_PHRASE, PASSWORD)
+                    .with_dwn_endpoints(vec!["ftp://invalid.example".to_string()]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "AuthManagerInvalidOptions");
+        let error = fixture
+            .manager
+            .restore_from_phrase(RestoreFromPhraseOptions::new(RECOVERY_PHRASE, ""))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "AuthManagerPasswordRequired");
+        assert_eq!(fixture.manager.state(), AuthState::Uninitialized);
+        assert!(fixture.vault.is_locked().await);
+        assert!(fixture.manager.session().is_none());
     }
 }
