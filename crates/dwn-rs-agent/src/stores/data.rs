@@ -21,6 +21,7 @@ use serde_json::{json, Value};
 
 use crate::agent::{key_agreement_root_key_id, AgentIdentityError, AgentKeyManager, PortableDid};
 use crate::auth::setup::inject_module_encryption;
+use crate::record_encryption::{decrypt_record, encrypt_record, OwnerModuleKeySource};
 
 use super::{
     partition_key, AgentDataStore, AgentDwnClient, DwnStatus, EncryptedPayload, ModulesQueryReply,
@@ -649,17 +650,6 @@ impl NativeDwnStoreClient {
             .ok_or_else(|| StoreError::Client(format!("tenant DID document not found: {tenant}")))
     }
 
-    fn derivation_path(module: &str, module_path: &str) -> Vec<String> {
-        let mut path = vec!["modulePath".to_string(), module.to_string()];
-        path.extend(
-            module_path
-                .split('/')
-                .filter(|segment| !segment.is_empty())
-                .map(ToString::to_string),
-        );
-        path
-    }
-
     async fn root_key_id(&self, tenant: &str) -> Result<String, StoreError> {
         let did = self.tenant_did(tenant)?;
         key_agreement_root_key_id(
@@ -1016,38 +1006,10 @@ impl AgentDwnClient for NativeDwnStoreClient {
     ) -> StoreFuture<'a, Result<EncryptedPayload, StoreError>> {
         Box::pin(async move {
             let root_key_id = self.root_key_id(tenant).await?;
-            let path = Self::derivation_path(module, module_path);
-            let public_key = self
-                .key_manager
-                .derive_public_jwk(&root_key_id, path)
+            let source = OwnerModuleKeySource::new(self.key_manager.clone(), root_key_id);
+            encrypt_record(&source, module, module_path, &plaintext)
                 .await
-                .map_err(Self::client_error)?;
-            let key_id = public_key.thumbprint().map_err(Self::client_error)?;
-            let mut key = vec![0_u8; 32];
-            let mut iv = vec![0_u8; 16];
-            getrandom::fill(&mut key).map_err(Self::client_error)?;
-            getrandom::fill(&mut iv).map_err(Self::client_error)?;
-
-            let encryption = dwn_rs_core::encryption::EncryptionEnvelope::build_encryption(
-                &dwn_rs_core::encryption::EncryptionInput {
-                    algorithm: None,
-                    key: key.clone(),
-                    initialization_vector: iv.clone(),
-                    key_encryption_inputs: vec![
-                        dwn_rs_core::encryption::KeyEncryptionInput::ModulePath {
-                            algorithm:
-                                dwn_rs_core::encryption::KeyAgreementAlgorithm::X25519HkdfSha256A256Kw,
-                            key_id,
-                            public_key,
-                        },
-                    ],
-                },
-            )
-            .map_err(Self::client_error)?;
-            let data =
-                dwn_rs_core::encryption::EncryptionEnvelope::ctr_encrypt(&key, &iv, &plaintext)
-                    .map_err(Self::client_error)?;
-            Ok(EncryptedPayload { data, encryption })
+                .map_err(Self::client_error)
         })
     }
 
@@ -1061,14 +1023,9 @@ impl AgentDwnClient for NativeDwnStoreClient {
     ) -> StoreFuture<'a, Result<Vec<u8>, StoreError>> {
         Box::pin(async move {
             let root_key_id = self.root_key_id(tenant).await?;
-            let path = Self::derivation_path(module, module_path);
-            let private_key = self
-                .key_manager
-                .derive_private_jwk(&root_key_id, path)
+            let source = OwnerModuleKeySource::new(self.key_manager.clone(), root_key_id);
+            decrypt_record(&source, module, module_path, encryption, ciphertext)
                 .await
-                .map_err(Self::client_error)?;
-            encryption
-                .decrypt(&private_key, ciphertext)
                 .map_err(Self::client_error)
         })
     }
@@ -1082,7 +1039,10 @@ mod tests {
     #[test]
     fn derivation_path_includes_module_and_path() {
         assert_eq!(
-            NativeDwnStoreClient::derivation_path("https://example.com/module", "privateJwk"),
+            crate::record_encryption::OwnerModuleKeySource::derivation_path(
+                "https://example.com/module",
+                "privateJwk"
+            ),
             vec![
                 "modulePath".to_string(),
                 "https://example.com/module".to_string(),
