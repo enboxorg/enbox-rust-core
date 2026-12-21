@@ -1,5 +1,6 @@
 //! Headless auth primitives, tenant registration/setup, and legacy connect/delegate helpers.
 
+pub mod auth_manager;
 pub mod connect;
 pub mod delegate_keys;
 pub mod identity;
@@ -8,6 +9,7 @@ pub mod session_state;
 pub mod setup;
 pub mod storage;
 
+pub use self::auth_manager::*;
 pub use self::delegate_keys::*;
 pub use self::identity::*;
 pub use self::password_provider::*;
