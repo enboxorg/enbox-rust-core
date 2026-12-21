@@ -76,7 +76,7 @@ impl fmt::Debug for KeyMaterial {
             .field("derivation_scheme", &self.derivation_scheme)
             .field("key_id", &self.key_id)
             .field("derivation_path", &self.derivation_path)
-            .field("public_key_jwk", &self.public_key_jwk)
+            .field("public_key_jwk", &self.public_key_jwk.to_public())
             .field("private_key_jwk", &"<redacted>")
             .finish()
     }
@@ -459,7 +459,8 @@ mod tests {
         use base64::prelude::{Engine as _, BASE64_STANDARD, BASE64_URL_SAFE_NO_PAD};
 
         let (public, private, key_id) = keypair();
-        let payload = make_payload(&key_id, public, private.clone());
+        let mut payload = make_payload(&key_id, public.clone(), public);
+        payload.key_material.public_key_jwk = private.clone();
         let debug = format!("{payload:?}");
         assert!(debug.contains(&key_id), "{debug}");
         assert!(debug.contains("redacted"), "{debug}");
