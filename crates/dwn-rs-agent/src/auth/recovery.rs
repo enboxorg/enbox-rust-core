@@ -137,6 +137,7 @@ pub enum RestoreStatus {
     NoPersistedSession,
     StaleSessionCleared,
     InterruptedDisconnect,
+    SnapshotChanged,
 }
 
 /// Result of a restore attempt.

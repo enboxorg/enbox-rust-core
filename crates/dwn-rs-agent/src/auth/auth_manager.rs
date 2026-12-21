@@ -274,12 +274,18 @@ impl fmt::Debug for AuthManagerOptions {
                 "has_remote_identity_pull",
                 &self.remote_identity_pull.is_some(),
             )
-            .field("has_local_dwn_transport", &self.local_dwn_transport.is_some())
+            .field(
+                "has_local_dwn_transport",
+                &self.local_dwn_transport.is_some(),
+            )
             .field(
                 "has_local_dwn_endpoint_sink",
                 &self.local_dwn_endpoint_sink.is_some(),
             )
-            .field("local_dwn_probe_timeout_ms", &self.local_dwn_probe_timeout_ms)
+            .field(
+                "local_dwn_probe_timeout_ms",
+                &self.local_dwn_probe_timeout_ms,
+            )
             .finish()
     }
 }
@@ -583,7 +589,13 @@ impl AuthManager {
         self.assert_attempt_active(&attempt)?;
         if !status.initialized {
             let had_session = persisted.is_some();
-            if had_session {
+            if let Some(expected) = persisted.as_ref() {
+                if !self.restore_snapshot_current(expected).await? {
+                    return Ok(RestoreSessionOutcome::without_session(
+                        RestoreStatus::SnapshotChanged,
+                        !initial_entries.is_empty(),
+                    ));
+                }
                 self.storage.remove(STORAGE_KEY_SESSION).await?;
             }
             return Ok(RestoreSessionOutcome::without_session(
@@ -658,11 +670,25 @@ impl AuthManager {
                         .to_string(),
                 });
             }
+            if !self.restore_snapshot_current(&snapshot).await? {
+                self.update_state_after_unlock_failure().await;
+                return Ok(RestoreSessionOutcome::without_session(
+                    RestoreStatus::SnapshotChanged,
+                    revocation_retry_pending,
+                ));
+            }
             let binding = self
                 .persist_restored_binding(&dids.connected_did, dids.delegate_did.as_deref())
                 .await?;
             self.push_pending_sync_actions(binding.pending_sync_actions.clone());
             self.assert_attempt_active(&attempt)?;
+            if !self.restore_snapshot_current(&snapshot).await? {
+                self.update_state_after_unlock_failure().await;
+                return Ok(RestoreSessionOutcome::without_session(
+                    RestoreStatus::SnapshotChanged,
+                    revocation_retry_pending,
+                ));
+            }
             let session = self.commit_session(&identity, dids).await?;
             self.emit(AuthEvent::SessionStart);
             return Ok(RestoreSessionOutcome {
@@ -676,16 +702,37 @@ impl AuthManager {
 
         let is_agent_only = snapshot.delegate_did.is_none() && snapshot.connected_did == tenant;
         if !is_agent_only {
-            self.storage.remove(STORAGE_KEY_SESSION).await?;
+            if self.restore_snapshot_current(&snapshot).await? {
+                self.storage.remove(STORAGE_KEY_SESSION).await?;
+                self.update_state_after_unlock_failure().await;
+                return Ok(RestoreSessionOutcome::without_session(
+                    RestoreStatus::StaleSessionCleared,
+                    revocation_retry_pending,
+                ));
+            }
             self.update_state_after_unlock_failure().await;
             return Ok(RestoreSessionOutcome::without_session(
-                RestoreStatus::StaleSessionCleared,
+                RestoreStatus::SnapshotChanged,
+                revocation_retry_pending,
+            ));
+        }
+        if !self.restore_snapshot_current(&snapshot).await? {
+            self.update_state_after_unlock_failure().await;
+            return Ok(RestoreSessionOutcome::without_session(
+                RestoreStatus::SnapshotChanged,
                 revocation_retry_pending,
             ));
         }
         let binding = self.persist_restored_binding(&tenant, None).await?;
         self.push_pending_sync_actions(binding.pending_sync_actions.clone());
         self.assert_attempt_active(&attempt)?;
+        if !self.restore_snapshot_current(&snapshot).await? {
+            self.update_state_after_unlock_failure().await;
+            return Ok(RestoreSessionOutcome::without_session(
+                RestoreStatus::SnapshotChanged,
+                revocation_retry_pending,
+            ));
+        }
         let dids = ResolvedIdentityDids {
             connected_did: tenant.clone(),
             delegate_did: None,
@@ -1147,6 +1194,21 @@ impl AuthManager {
         })
     }
 
+    async fn restore_snapshot_current(
+        &self,
+        expected: &PersistedSession,
+    ) -> Result<bool, AuthManagerError> {
+        let current = read_persisted_session(self.storage.as_ref()).await?;
+        if current.as_ref() != Some(expected) {
+            return Ok(false);
+        }
+        if expected.delegate_did.is_none() {
+            return Ok(true);
+        }
+        let entries = read_revocation_retry_entries(self.storage.as_ref()).await?;
+        Ok(find_interrupted_disconnect(Some(expected), &entries)?.is_none())
+    }
+
     async fn apply_local_dwn_discovery(&self) -> Result<bool, AuthManagerError> {
         let pairing = discover_local_dwn_pairing(
             self.storage.as_ref(),
@@ -1156,10 +1218,7 @@ impl AuthManager {
         .await?;
         if let Some(pairing) = pairing {
             if let Some(sink) = &self.local_dwn_endpoint_sink {
-                if sink
-                    .set_cached_local_dwn_endpoint(&pairing.endpoint)
-                    .await
-                {
+                if sink.set_cached_local_dwn_endpoint(&pairing.endpoint).await {
                     self.emit(AuthEvent::LocalDwnAvailable {
                         endpoint: pairing.endpoint.clone(),
                         paired: true,
@@ -1449,7 +1508,7 @@ mod tests {
         read_local_dwn_pairing_record, LocalDwnEjectionRecord, LocalDwnEndpointSink,
         LocalDwnEndpointSinkFuture, LocalDwnGetRequest, LocalDwnHttpResponse,
         LocalDwnPairingRecord, LocalDwnTransport, LocalDwnTransportError, LocalDwnTransportFuture,
-        MemoryStorage, StorageAdapter,
+        MemoryStorage, StorageAdapter, StorageFuture,
     };
     use crate::stores::{
         AgentDataStore, InMemoryDidStore, InMemoryIdentityStore, InMemoryKeyStore, SetOptions,
@@ -3057,6 +3116,69 @@ mod tests {
         }
     }
 
+    struct HookedStorage {
+        inner: Arc<MemoryStorage>,
+        session_reads: AtomicUsize,
+        retry_reads: AtomicUsize,
+        session_flip_at: Option<(usize, String)>,
+        retry_inject_at: Option<(usize, String)>,
+    }
+
+    impl HookedStorage {
+        fn new(
+            inner: Arc<MemoryStorage>,
+            session_flip_at: Option<(usize, String)>,
+            retry_inject_at: Option<(usize, String)>,
+        ) -> Self {
+            Self {
+                inner,
+                session_reads: AtomicUsize::new(0),
+                retry_reads: AtomicUsize::new(0),
+                session_flip_at,
+                retry_inject_at,
+            }
+        }
+    }
+
+    impl StorageAdapter for HookedStorage {
+        fn get<'a>(&'a self, key: &'a str) -> StorageFuture<'a, Option<String>> {
+            Box::pin(async move {
+                if key == STORAGE_KEY_SESSION {
+                    let read = self.session_reads.fetch_add(1, Ordering::SeqCst) + 1;
+                    if let Some((at, replacement)) = &self.session_flip_at {
+                        if read == *at {
+                            self.inner.set(key, replacement).await?;
+                        }
+                    }
+                } else if key == STORAGE_KEY_REVOCATION_RETRY_CONTEXT {
+                    let read = self.retry_reads.fetch_add(1, Ordering::SeqCst) + 1;
+                    if let Some((at, value)) = &self.retry_inject_at {
+                        if read == *at {
+                            self.inner.set(key, value).await?;
+                        }
+                    }
+                }
+                self.inner.get(key).await
+            })
+        }
+
+        fn set<'a>(&'a self, key: &'a str, value: &'a str) -> StorageFuture<'a, ()> {
+            self.inner.set(key, value)
+        }
+
+        fn remove<'a>(&'a self, key: &'a str) -> StorageFuture<'a, ()> {
+            self.inner.remove(key)
+        }
+
+        fn clear(&self) -> StorageFuture<'_, ()> {
+            self.inner.clear()
+        }
+
+        fn close(&self) -> StorageFuture<'_, ()> {
+            self.inner.close()
+        }
+    }
+
     async fn store_local_dwn_pairing(storage: &MemoryStorage) {
         persist_local_dwn_pairing_record(
             storage,
@@ -3138,12 +3260,18 @@ mod tests {
             *sink.endpoints.lock().unwrap(),
             vec!["http://127.0.0.1:55500".to_string()]
         );
-        assert!(events.lock().unwrap().contains(&AuthEvent::LocalDwnAvailable {
-            endpoint: "http://127.0.0.1:55500".to_string(),
-            paired: true,
-        }));
+        assert!(events
+            .lock()
+            .unwrap()
+            .contains(&AuthEvent::LocalDwnAvailable {
+                endpoint: "http://127.0.0.1:55500".to_string(),
+                paired: true,
+            }));
         let requests = transport.requests.lock().unwrap().clone();
-        let urls: Vec<&str> = requests.iter().map(|request| request.url.as_str()).collect();
+        let urls: Vec<&str> = requests
+            .iter()
+            .map(|request| request.url.as_str())
+            .collect();
         assert_eq!(
             urls,
             vec![
@@ -3209,4 +3337,127 @@ mod tests {
             .is_none());
     }
 
+    #[tokio::test]
+    async fn restore_session_skips_stale_removal_when_persisted_snapshot_changed() {
+        let fixture = fixture_with_vault(true).await;
+        persist_session_binding(fixture.storage.as_ref(), "did:example:missing", None, None)
+            .await
+            .unwrap();
+        fixture.vault.lock().await.unwrap();
+        let replacement = r#"{"connectedDid":"did:example:newer","revocations":[]}"#.to_string();
+        let storage = Arc::new(HookedStorage::new(
+            fixture.storage.clone(),
+            Some((3, replacement.clone())),
+            None,
+        ));
+        let mut options = manager_options(&fixture);
+        options.storage = storage.clone();
+        let manager = AuthManager::create(options).await.unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let _subscription = manager.on(move |event| captured.lock().unwrap().push(event.clone()));
+        let outcome = manager
+            .restore_session(RestoreSessionOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, RestoreStatus::SnapshotChanged);
+        assert!(outcome.session.is_none());
+        assert_eq!(
+            storage.get(STORAGE_KEY_SESSION).await.unwrap(),
+            Some(replacement)
+        );
+        assert!(!events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event, AuthEvent::SessionStart)));
+    }
+
+    #[tokio::test]
+    async fn restore_session_skips_commit_when_restored_snapshot_changed() {
+        let fixture = fixture_with_vault(true).await;
+        fixture
+            .add_identity("did:example:local", "Local", None, 1)
+            .await;
+        persist_session_binding(fixture.storage.as_ref(), "did:example:local", None, None)
+            .await
+            .unwrap();
+        fixture.vault.lock().await.unwrap();
+        let replacement = r#"{"connectedDid":"did:example:newer","revocations":[]}"#.to_string();
+        let storage = Arc::new(HookedStorage::new(
+            fixture.storage.clone(),
+            Some((3, replacement.clone())),
+            None,
+        ));
+        let mut options = manager_options(&fixture);
+        options.storage = storage.clone();
+        let manager = AuthManager::create(options).await.unwrap();
+        let outcome = manager
+            .restore_session(RestoreSessionOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, RestoreStatus::SnapshotChanged);
+        assert!(outcome.session.is_none());
+        assert!(manager.session().is_none());
+        assert_eq!(
+            storage.get(STORAGE_KEY_SESSION).await.unwrap(),
+            Some(replacement.clone())
+        );
+        assert_eq!(
+            read_persisted_session(storage.as_ref())
+                .await
+                .unwrap()
+                .unwrap()
+                .connected_did,
+            "did:example:newer"
+        );
+    }
+
+    #[tokio::test]
+    async fn restore_session_skips_commit_when_interrupted_disconnect_appears() {
+        let fixture = fixture_with_vault(true).await;
+        fixture
+            .add_identity(
+                "did:example:delegate",
+                "Delegate",
+                Some("did:example:owner"),
+                2,
+            )
+            .await;
+        persist_session_binding(
+            fixture.storage.as_ref(),
+            "did:example:owner",
+            Some("did:example:delegate"),
+            Some(vec![crate::auth::RevocationEntry {
+                grant_id: "g".to_string(),
+                revocation_grant_id: "r".to_string(),
+            }]),
+        )
+        .await
+        .unwrap();
+        let persisted_before = read_persisted_session(fixture.storage.as_ref())
+            .await
+            .unwrap();
+        fixture.vault.lock().await.unwrap();
+        let retry_json = r#"[{"delegateDid":"did:example:delegate","connectedDid":"did:example:owner","revocations":[{"grantId":"g","revocationGrantId":"r"}]}]"#.to_string();
+        let storage = Arc::new(HookedStorage::new(
+            fixture.storage.clone(),
+            None,
+            Some((2, retry_json)),
+        ));
+        let mut options = manager_options(&fixture);
+        options.storage = storage.clone();
+        let manager = AuthManager::create(options).await.unwrap();
+        let outcome = manager
+            .restore_session(RestoreSessionOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, RestoreStatus::SnapshotChanged);
+        assert!(outcome.session.is_none());
+        assert!(manager.session().is_none());
+        assert_eq!(
+            read_persisted_session(storage.as_ref()).await.unwrap(),
+            persisted_before
+        );
+    }
 }
