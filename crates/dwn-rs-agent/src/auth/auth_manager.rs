@@ -12,8 +12,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use zeroize::Zeroizing;
 
 use crate::agent::{
-    normalize_dwn_endpoints, system_clock, AgentClock, AgentIdentityError, CredentialStore,
-    IdentityMetadata, IdentityVault,
+    normalize_dwn_endpoints, system_clock, AgentClock, AgentIdentityError, AgentIdentityResult,
+    CredentialStore, IdentityMetadata, IdentityVault,
 };
 use crate::session::{
     AgentSession, AgentSessionIdentity, AgentSessionOwner, AgentSessionParams, SessionEndReason,
@@ -380,7 +380,7 @@ impl RemoteGrantFlight {
     }
 
     fn publish(&self, result: RemoteGrantSyncOutcome) {
-        let _ = self.outcome.send(Some(result));
+        self.outcome.send_replace(Some(result));
     }
 
     async fn wait(&self) -> RemoteGrantSyncOutcome {
@@ -400,6 +400,125 @@ impl RemoteGrantFlight {
 struct RemoteGrantSyncState {
     in_flight: Option<(u64, Arc<RemoteGrantFlight>)>,
     last: Option<(u64, i64)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RegistrationPairOutcome {
+    succeeded: bool,
+    failure_code: Option<String>,
+    failure_detail: Option<String>,
+}
+
+impl RegistrationPairOutcome {
+    fn succeeded() -> Self {
+        Self {
+            succeeded: true,
+            failure_code: None,
+            failure_detail: None,
+        }
+    }
+
+    fn failed(error: &AgentIdentityError) -> Self {
+        Self {
+            succeeded: false,
+            failure_code: Some(error.code().to_string()),
+            failure_detail: Some(error.detail().to_string()),
+        }
+    }
+
+    fn failed_parts(code: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            succeeded: false,
+            failure_code: Some(code.into()),
+            failure_detail: Some(detail.into()),
+        }
+    }
+}
+
+struct RegistrationPairFlight {
+    outcome: watch::Sender<Option<RegistrationPairOutcome>>,
+}
+
+impl RegistrationPairFlight {
+    fn new() -> Self {
+        let (outcome, _receiver) = watch::channel(None);
+        Self { outcome }
+    }
+
+    fn publish(&self, outcome: RegistrationPairOutcome) {
+        self.outcome.send_replace(Some(outcome));
+    }
+
+    async fn wait(&self) -> RegistrationPairOutcome {
+        let mut receiver = self.outcome.subscribe();
+        loop {
+            if let Some(outcome) = receiver.borrow().clone() {
+                return outcome;
+            }
+            if receiver.changed().await.is_err() {
+                return RegistrationPairOutcome::failed_parts(
+                    "RegistrationCancelled",
+                    "registration was cancelled",
+                );
+            }
+        }
+    }
+}
+
+type RegistrationFlightMap = Arc<Mutex<BTreeMap<(String, String), Arc<RegistrationPairFlight>>>>;
+
+struct RegistrationPairFlightGuard {
+    flights: RegistrationFlightMap,
+    key: (String, String),
+    flight: Arc<RegistrationPairFlight>,
+    completed: bool,
+}
+
+impl RegistrationPairFlightGuard {
+    fn new(
+        flights: RegistrationFlightMap,
+        did: &str,
+        endpoint: &str,
+        flight: Arc<RegistrationPairFlight>,
+    ) -> Self {
+        Self {
+            flights,
+            key: (did.to_string(), endpoint.to_string()),
+            flight,
+            completed: false,
+        }
+    }
+
+    fn complete(mut self, outcome: RegistrationPairOutcome) {
+        self.completed = true;
+        self.flight.publish(outcome);
+        let mut flights = lock_unpoisoned(&self.flights);
+        if flights
+            .get(&self.key)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.flight))
+        {
+            flights.remove(&self.key);
+        }
+    }
+}
+
+impl Drop for RegistrationPairFlightGuard {
+    fn drop(&mut self) {
+        if self.completed {
+            return;
+        }
+        self.flight.publish(RegistrationPairOutcome::failed_parts(
+            "RegistrationCancelled",
+            "registration was cancelled",
+        ));
+        let mut flights = lock_unpoisoned(&self.flights);
+        if flights
+            .get(&self.key)
+            .is_some_and(|current| Arc::ptr_eq(current, &self.flight))
+        {
+            flights.remove(&self.key);
+        }
+    }
 }
 
 struct RemoteGrantFlightGuard {
@@ -469,6 +588,8 @@ pub struct AuthManager {
     local_dwn_endpoint_sink: Option<Arc<dyn LocalDwnEndpointSink>>,
     local_dwn_probe_timeout_ms: Option<u64>,
     registration_tokens: Mutex<BTreeMap<String, RegistrationTokenData>>,
+    registration_token_write_lock: tokio::sync::Mutex<()>,
+    registration_flights: RegistrationFlightMap,
     remote_grant_sync: Arc<Mutex<RemoteGrantSyncState>>,
     inner: Mutex<ManagerState>,
     generation: AtomicU64,
@@ -580,6 +701,8 @@ impl AuthManager {
             local_dwn_endpoint_sink: options.local_dwn_endpoint_sink,
             local_dwn_probe_timeout_ms: options.local_dwn_probe_timeout_ms,
             registration_tokens: Mutex::new(BTreeMap::new()),
+            registration_token_write_lock: tokio::sync::Mutex::new(()),
+            registration_flights: Arc::new(Mutex::new(BTreeMap::new())),
             remote_grant_sync: Arc::new(Mutex::new(RemoteGrantSyncState::default())),
             inner: Mutex::new(ManagerState {
                 auth_state,
@@ -1287,15 +1410,16 @@ impl AuthManager {
             .map_err(|detail| AuthManagerError::InvalidOptions { detail })?;
         let endpoints = normalize_registration_endpoints(&request.dwn_endpoints)
             .map_err(|detail| AuthManagerError::InvalidOptions { detail })?;
-        let _operations = self.operations.lock().await;
-        self.guard_shutdown()?;
-        self.ensure_vault_unlocked().await?;
+        let generation = self.generation.load(Ordering::Acquire);
+        self.ensure_registration_active(generation).await?;
         let tenant = self.vault.get_did().await?.uri;
+        self.ensure_registration_active(generation).await?;
         for did in &dids {
             if did == &tenant {
                 continue;
             }
             let identity = self.identity_discovery.get(&tenant, did).await?;
+            self.ensure_registration_active(generation).await?;
             let is_owner = identity
                 .is_some_and(|identity| identity.uri == *did && identity.connected_did.is_none());
             if !is_owner {
@@ -1310,11 +1434,13 @@ impl AuthManager {
         let credential_store = self.session_runtime.credentials.clone();
         let mut tokens: BTreeMap<String, RegistrationTokenData> = if registration.persist_tokens {
             if let Some(store) = credential_store.as_deref() {
-                load_validated_registration_tokens(store)
+                let stored = load_validated_registration_tokens(store)
                     .await
                     .map_err(|error| AuthManagerError::RegistrationPersistence {
                         detail: error.to_string(),
-                    })?
+                    })?;
+                self.ensure_registration_active(generation).await?;
+                stored
             } else {
                 lock_unpoisoned(&self.registration_tokens).clone()
             }
@@ -1331,30 +1457,78 @@ impl AuthManager {
         };
         *lock_unpoisoned(&self.registration_tokens) = tokens.clone();
 
-        let now_ms = (self.clock)().timestamp_millis();
-        let mut result = DwnTenantRegistrationResult::default();
-        for endpoint in &endpoints {
-            let server_info = match client.server_info(endpoint).await {
-                Ok(server_info) => server_info,
-                Err(error) => {
-                    for did in &dids {
-                        result.failed.push(DwnTenantRegistrationFailure {
+        struct ReservedRegistrationPair {
+            did: String,
+            endpoint: String,
+            flight: Arc<RegistrationPairFlight>,
+            guard: Option<RegistrationPairFlightGuard>,
+        }
+
+        let mut reservations = Vec::new();
+        {
+            let mut flights = lock_unpoisoned(&self.registration_flights);
+            for endpoint in &endpoints {
+                for did in &dids {
+                    let key = (did.clone(), endpoint.clone());
+                    if let Some(existing) = flights.get(&key).cloned() {
+                        reservations.push(ReservedRegistrationPair {
                             did: did.clone(),
                             endpoint: endpoint.clone(),
-                            code: error.code().to_string(),
-                            detail: error.detail().to_string(),
+                            flight: existing,
+                            guard: None,
+                        });
+                    } else {
+                        let flight = Arc::new(RegistrationPairFlight::new());
+                        flights.insert(key, flight.clone());
+                        reservations.push(ReservedRegistrationPair {
+                            did: did.clone(),
+                            endpoint: endpoint.clone(),
+                            guard: Some(RegistrationPairFlightGuard::new(
+                                self.registration_flights.clone(),
+                                did,
+                                endpoint,
+                                flight.clone(),
+                            )),
+                            flight,
                         });
                     }
+                }
+            }
+        }
+
+        let now_ms = (self.clock)().timestamp_millis();
+        for endpoint in &endpoints {
+            let owned_indices: Vec<usize> = reservations
+                .iter()
+                .enumerate()
+                .filter(|(_, reserved)| &reserved.endpoint == endpoint && reserved.guard.is_some())
+                .map(|(index, _)| index)
+                .collect();
+            if owned_indices.is_empty() {
+                continue;
+            }
+            let complete_owned =
+                |reservations: &mut Vec<ReservedRegistrationPair>,
+                 outcome: RegistrationPairOutcome| {
+                    for index in &owned_indices {
+                        if let Some(guard) = reservations[*index].guard.take() {
+                            guard.complete(outcome.clone());
+                        }
+                    }
+                };
+            let server_info = match client.server_info(endpoint).await {
+                Ok(server_info) => {
+                    self.ensure_registration_active(generation).await?;
+                    server_info
+                }
+                Err(error) => {
+                    self.ensure_registration_active(generation).await?;
+                    complete_owned(&mut reservations, RegistrationPairOutcome::failed(&error));
                     continue;
                 }
             };
             if server_info.registration_requirements.is_empty() {
-                for did in &dids {
-                    result.registered.push(DwnTenantRegistrationPair {
-                        did: did.clone(),
-                        endpoint: endpoint.clone(),
-                    });
-                }
+                complete_owned(&mut reservations, RegistrationPairOutcome::succeeded());
                 continue;
             }
             let has_provider_auth = server_info
@@ -1371,17 +1545,11 @@ impl AuthManager {
                     "UnsupportedRegistrationMethod",
                     format!("DWN '{endpoint}' advertises no supported tenant registration method."),
                 );
-                for did in &dids {
-                    result.failed.push(DwnTenantRegistrationFailure {
-                        did: did.clone(),
-                        endpoint: endpoint.clone(),
-                        code: error.code().to_string(),
-                        detail: error.detail().to_string(),
-                    });
-                }
+                complete_owned(&mut reservations, RegistrationPairOutcome::failed(&error));
                 continue;
             }
             let existing_token = tokens.get(endpoint).cloned();
+            let assert_active = || self.registration_assert_active(generation);
             let token = match resolve_provider_registration_token(
                 client.as_ref(),
                 endpoint,
@@ -1389,19 +1557,22 @@ impl AuthManager {
                 existing_token.as_ref(),
                 &registration,
                 now_ms,
+                &assert_active,
             )
             .await
             {
-                Ok(token) => token,
+                Ok(token) => {
+                    self.ensure_registration_active(generation).await?;
+                    token
+                }
                 Err(error) => {
-                    for did in &dids {
-                        result.failed.push(DwnTenantRegistrationFailure {
-                            did: did.clone(),
-                            endpoint: endpoint.clone(),
-                            code: error.code().to_string(),
+                    if error.code() == "AuthManagerLifecycleChanged" {
+                        return Err(AuthManagerError::LifecycleChanged {
                             detail: error.detail().to_string(),
                         });
                     }
+                    self.ensure_registration_active(generation).await?;
+                    complete_owned(&mut reservations, RegistrationPairOutcome::failed(&error));
                     continue;
                 }
             };
@@ -1410,43 +1581,80 @@ impl AuthManager {
                     tokens.insert(endpoint.clone(), token.clone());
                     tokens = self
                         .persist_registration_token_update(
+                            generation,
                             endpoint,
                             token,
                             registration.persist_tokens,
                             credential_store.as_deref(),
                         )
                         .await?;
+                    self.ensure_registration_active(generation).await?;
                 }
             }
-            for did in &dids {
+            for index in &owned_indices {
+                let did = reservations[*index].did.clone();
                 let outcome = if let Some(token) = &token {
                     client
-                        .register_tenant_with_token(endpoint, did, &token.registration_token)
+                        .register_tenant_with_token(endpoint, &did, &token.registration_token)
                         .await
                 } else {
-                    client.register_tenant(endpoint, did).await
+                    client.register_tenant(endpoint, &did).await
                 };
-                match outcome {
-                    Ok(()) => result.registered.push(DwnTenantRegistrationPair {
-                        did: did.clone(),
-                        endpoint: endpoint.clone(),
-                    }),
-                    Err(error) => result.failed.push(DwnTenantRegistrationFailure {
-                        did: did.clone(),
-                        endpoint: endpoint.clone(),
-                        code: error.code().to_string(),
-                        detail: error.detail().to_string(),
-                    }),
+                self.ensure_registration_active(generation).await?;
+                let pair_outcome = match outcome {
+                    Ok(()) => RegistrationPairOutcome::succeeded(),
+                    Err(error) => RegistrationPairOutcome::failed(&error),
+                };
+                if let Some(guard) = reservations[*index].guard.take() {
+                    guard.complete(pair_outcome);
                 }
             }
         }
 
+        let mut result = DwnTenantRegistrationResult::default();
+        for reserved in reservations {
+            self.ensure_registration_active(generation).await?;
+            let outcome = reserved.flight.wait().await;
+            if outcome.succeeded {
+                result.registered.push(DwnTenantRegistrationPair {
+                    did: reserved.did,
+                    endpoint: reserved.endpoint,
+                });
+            } else {
+                result.failed.push(DwnTenantRegistrationFailure {
+                    did: reserved.did,
+                    endpoint: reserved.endpoint,
+                    code: outcome
+                        .failure_code
+                        .unwrap_or_else(|| "RegistrationFailed".to_string()),
+                    detail: outcome.failure_detail.unwrap_or_default(),
+                });
+            }
+        }
+        self.ensure_registration_active(generation).await?;
+        let callback_tokens = if registration.persist_tokens {
+            if let Some(store) = credential_store.as_deref() {
+                let stored = load_validated_registration_tokens(store)
+                    .await
+                    .map_err(|error| AuthManagerError::RegistrationPersistence {
+                        detail: error.to_string(),
+                    })?;
+                self.ensure_registration_active(generation).await?;
+                stored
+            } else {
+                lock_unpoisoned(&self.registration_tokens).clone()
+            }
+        } else {
+            lock_unpoisoned(&self.registration_tokens).clone()
+        };
         if let Some(callback) = &registration.on_registration_tokens {
-            callback(tokens)
-                .await
-                .map_err(|error| AuthManagerError::RegistrationPersistence {
+            self.ensure_registration_active(generation).await?;
+            callback(callback_tokens).await.map_err(|error| {
+                AuthManagerError::RegistrationPersistence {
                     detail: error.to_string(),
-                })?;
+                }
+            })?;
+            self.ensure_registration_active(generation).await?;
         }
         if !result.failed.is_empty() {
             return Err(AuthManagerError::TenantRegistration {
@@ -1456,8 +1664,42 @@ impl AuthManager {
         Ok(result)
     }
 
+    fn registration_active(&self, generation: u64) -> bool {
+        self.generation.load(Ordering::Acquire) == generation && !self.is_shutting_down_or_down()
+    }
+
+    fn registration_lifecycle_error() -> AuthManagerError {
+        AuthManagerError::LifecycleChanged {
+            detail: "DWN registration was invalidated by a session lifecycle change.".to_string(),
+        }
+    }
+
+    fn registration_assert_active(&self, generation: u64) -> AgentIdentityResult<()> {
+        if self.registration_active(generation) {
+            Ok(())
+        } else {
+            Err(AgentIdentityError::new(
+                "AuthManagerLifecycleChanged",
+                "DWN registration was invalidated by a session lifecycle change.",
+            ))
+        }
+    }
+
+    async fn ensure_registration_active(&self, generation: u64) -> Result<(), AuthManagerError> {
+        if !self.registration_active(generation) {
+            return Err(Self::registration_lifecycle_error());
+        }
+        if self.vault.is_locked().await {
+            return Err(AuthManagerError::VaultLocked {
+                detail: "DWN tenant registration requires an unlocked vault.".to_string(),
+            });
+        }
+        Ok(())
+    }
+
     async fn persist_registration_token_update(
         &self,
+        generation: u64,
         endpoint: &str,
         token: &RegistrationTokenData,
         persist_tokens: bool,
@@ -1467,6 +1709,13 @@ impl AuthManager {
             |error: AgentIdentityError| AuthManagerError::RegistrationPersistence {
                 detail: error.to_string(),
             };
+        if !self.registration_active(generation) {
+            return Err(Self::registration_lifecycle_error());
+        }
+        let _write_guard = self.registration_token_write_lock.lock().await;
+        if !self.registration_active(generation) {
+            return Err(Self::registration_lifecycle_error());
+        }
         if !persist_tokens {
             let mut cache = lock_unpoisoned(&self.registration_tokens);
             if cache.get(endpoint) != Some(token) {
@@ -1478,12 +1727,18 @@ impl AuthManager {
             let mut stored = load_validated_registration_tokens(store)
                 .await
                 .map_err(persistence_error)?;
+            if !self.registration_active(generation) {
+                return Err(Self::registration_lifecycle_error());
+            }
             if stored.get(endpoint) != Some(token) {
                 validate_registration_token(token).map_err(persistence_error)?;
                 stored.insert(endpoint.to_string(), token.clone());
                 persist_registration_tokens(store, &stored)
                     .await
                     .map_err(persistence_error)?;
+                if !self.registration_active(generation) {
+                    return Err(Self::registration_lifecycle_error());
+                }
             }
             let mut cache = lock_unpoisoned(&self.registration_tokens);
             for (cached_endpoint, cached_token) in &stored {
@@ -5272,6 +5527,140 @@ mod tests {
             .unwrap();
         assert!(lock_unpoisoned(&manager.registration_tokens).is_empty());
         assert_eq!(store.get(REGISTRATION_TOKENS_KEY).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn register_dwn_tenants_dedupes_concurrent_pairs() {
+        let fixture = fixture_with_vault(true).await;
+        let endpoint = "https://dwn.example".to_string();
+        let client = Arc::new(RegistrationClientMock::default());
+        client.set_server_info(&endpoint, provider_server_info());
+        client.set_exchange_result(registration_token(
+            "token-dedup",
+            Some(Utc::now().timestamp_millis() + 60_000),
+            None,
+        ));
+        let manager = Arc::new(registration_manager(&fixture, client.clone(), None).await);
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let callback_entered = entered.clone();
+        let callback_release = release.clone();
+        let callback_calls = calls.clone();
+        let provider_callback: ProviderAuthCallback = Arc::new(move |params| {
+            callback_calls.fetch_add(1, Ordering::SeqCst);
+            let entered = callback_entered.clone();
+            let release = callback_release.clone();
+            let state = params.state;
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+                Ok(ProviderAuthResult {
+                    code: "auth-code".to_string(),
+                    state,
+                })
+            })
+        });
+        let tenant = fixture.tenant.clone();
+        let first = {
+            let manager = manager.clone();
+            let endpoint = endpoint.clone();
+            let provider_callback = provider_callback.clone();
+            let tenant = tenant.clone();
+            tokio::spawn(async move {
+                manager
+                    .register_dwn_tenants(
+                        DwnTenantRegistrationOptions::new(vec![tenant], vec![endpoint]),
+                        TenantRegistrationOptions {
+                            on_provider_auth_required: Some(provider_callback),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+            })
+        };
+        entered.notified().await;
+        let second = {
+            let manager = manager.clone();
+            let endpoint = endpoint.clone();
+            tokio::spawn(async move {
+                manager
+                    .register_dwn_tenants(
+                        DwnTenantRegistrationOptions::new(vec![tenant], vec![endpoint]),
+                        TenantRegistrationOptions::default(),
+                    )
+                    .await
+            })
+        };
+        tokio::task::yield_now().await;
+        tokio::task::yield_now().await;
+        release.notify_one();
+        let first = first.await.unwrap().unwrap();
+        let second = second.await.unwrap().unwrap();
+        assert_eq!(first.registered.len(), 1);
+        assert_eq!(second.registered.len(), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(client.exchange_calls().len(), 1);
+        assert_eq!(client.token_registrations().len(), 1);
+        assert_eq!(client.server_info_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn register_dwn_tenants_lock_completes_while_provider_callback_is_pending() {
+        let fixture = fixture_with_vault(true).await;
+        let endpoint = "https://dwn.example".to_string();
+        let client = Arc::new(RegistrationClientMock::default());
+        client.set_server_info(&endpoint, provider_server_info());
+        client.set_exchange_result(registration_token(
+            "token-unused",
+            Some(Utc::now().timestamp_millis() + 60_000),
+            None,
+        ));
+        let manager = Arc::new(registration_manager(&fixture, client.clone(), None).await);
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let callback_entered = entered.clone();
+        let callback_release = release.clone();
+        let provider_callback: ProviderAuthCallback = Arc::new(move |params| {
+            let entered = callback_entered.clone();
+            let release = callback_release.clone();
+            let state = params.state;
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+                Ok(ProviderAuthResult {
+                    code: "auth-code".to_string(),
+                    state,
+                })
+            })
+        });
+        let tenant = fixture.tenant.clone();
+        let registration = {
+            let manager = manager.clone();
+            let endpoint = endpoint.clone();
+            tokio::spawn(async move {
+                manager
+                    .register_dwn_tenants(
+                        DwnTenantRegistrationOptions::new(vec![tenant], vec![endpoint]),
+                        TenantRegistrationOptions {
+                            on_provider_auth_required: Some(provider_callback),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+            })
+        };
+        entered.notified().await;
+        let lock = tokio::time::timeout(Duration::from_secs(1), manager.lock())
+            .await
+            .expect("lock must complete while provider callback is pending");
+        lock.unwrap();
+        release.notify_one();
+        let error = registration.await.unwrap().unwrap_err();
+        assert_eq!(error.code(), "AuthManagerLifecycleChanged");
+        assert!(client.exchange_calls().is_empty());
+        assert!(client.token_registrations().is_empty());
+        assert!(manager.session().is_none());
     }
 
     #[tokio::test]
