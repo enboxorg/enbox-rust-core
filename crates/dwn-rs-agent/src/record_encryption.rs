@@ -26,12 +26,22 @@ pub struct RecordEncryptionKey {
 }
 
 /// A private key candidate for decrypting a record payload.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RecordDecryptionKey {
     /// Key id the envelope's `keyEncryption` entry must carry.
     pub key_id: String,
     /// Recipient private key the content encryption key is unwrapped with.
     pub private_key: JWK,
+}
+
+impl fmt::Debug for RecordDecryptionKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RecordDecryptionKey")
+            .field("key_id", &self.key_id)
+            .field("private_key", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Ciphertext plus the envelope that describes it.
@@ -312,6 +322,37 @@ mod tests {
         ) -> RecordKeyFuture<'a, Vec<RecordDecryptionKey>> {
             Box::pin(async move { Ok(self.candidates.clone()) })
         }
+    }
+
+    #[test]
+    fn record_decryption_key_debug_redacts_private_key() {
+        use base64::prelude::{Engine as _, BASE64_STANDARD};
+
+        let (private, _public, key_id) = keypair(7);
+        let debug = format!(
+            "{:?}",
+            RecordDecryptionKey {
+                key_id: key_id.clone(),
+                private_key: private.clone(),
+            }
+        );
+        assert!(debug.contains(&key_id), "{debug}");
+        assert!(debug.contains("redacted"), "{debug}");
+
+        let value = serde_json::to_value(&private).expect("private JWK json");
+        let d = value["d"].as_str().expect("private d");
+        let bytes = base64::prelude::BASE64_URL_SAFE_NO_PAD
+            .decode(d)
+            .expect("decoded d");
+        assert!(!debug.contains(d), "base64url private key leaked: {debug}");
+        assert!(
+            !debug.contains(&format!("{bytes:?}")),
+            "raw private key bytes leaked: {debug}"
+        );
+        assert!(
+            !debug.contains(&BASE64_STANDARD.encode(&bytes)),
+            "base64 private key leaked: {debug}"
+        );
     }
 
     #[tokio::test]
