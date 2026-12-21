@@ -616,6 +616,19 @@ impl DelegateDecryption {
         now: DateTime<Utc>,
     ) -> Result<CachedDelegateKey, DelegateDecryptError> {
         let record = DeliveryRecord::from_query_entry(entry)?;
+        if record.module != ENCRYPTION_MODULE_URI {
+            return Err(DelegateDecryptError::InvalidDelivery {
+                detail: format!(
+                    "grant-key delivery is not in the encryption module: '{}'",
+                    record.module
+                ),
+            });
+        }
+        if record.recipient.as_deref() != Some(grantee_did) {
+            return Err(DelegateDecryptError::InvalidDelivery {
+                detail: "grant-key delivery is not addressed to the grantee".to_string(),
+            });
+        }
         self.verify_delivery_author(grantee_did, grantor_did, &record, now)
             .await?;
         let delivery_path = match record.module_path.as_str() {
@@ -1373,7 +1386,9 @@ struct DeliveryRecord {
     signer: Option<String>,
     context_id: Option<String>,
     author_delegated_grant: Option<Message<Descriptor>>,
+    module: String,
     module_path: String,
+    recipient: Option<String>,
     data_cid: String,
     data_size: u64,
     encryption: Option<EncryptionEnvelope>,
@@ -1416,7 +1431,9 @@ impl DeliveryRecord {
             signer: message_signer(&entry.message),
             context_id: fields.context_id.clone(),
             author_delegated_grant,
+            module: descriptor.module.clone(),
             module_path: descriptor.module_path.clone(),
+            recipient: descriptor.recipient.clone(),
             data_cid: descriptor.data_cid.clone(),
             data_size: descriptor.data_size,
             encryption: fields.encryption.clone(),
@@ -1476,6 +1493,11 @@ fn unwrap_wrapped_grant_key(
             detail: "wrapped grant-key envelope does not target the grantee root key".to_string(),
         });
     }
+    if !is_public_x25519_jwk(&envelope.key_encryption.ephemeral_public_key) {
+        return Err(DelegateDecryptError::InvalidDelivery {
+            detail: "wrapped grant-key envelope has an invalid ephemeral public key".to_string(),
+        });
+    }
     let ciphertext = base64url.decode(&envelope.ciphertext).map_err(|error| {
         DelegateDecryptError::InvalidDelivery {
             detail: format!("invalid wrapped grant-key ciphertext: {error}"),
@@ -1494,6 +1516,17 @@ fn unwrap_wrapped_grant_key(
     encryption
         .decrypt(root_private, &ciphertext)
         .map_err(invalid_encryption)
+}
+
+fn is_public_x25519_jwk(jwk: &JWK) -> bool {
+    match &jwk.params {
+        Params::OKP(params) => {
+            params.curve == "X25519"
+                && params.private_key.is_none()
+                && params.public_key.0.len() == 32
+        }
+        _ => false,
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -3210,6 +3243,67 @@ mod tests {
         let rendered = error.to_string();
         assert!(!rendered.contains("SECRET_D_SENTINEL_PRIVATE_KEY_MATERIAL"));
         assert!(!rendered.contains("privateKeyJwk"));
+        assert_eq!(service.cache().entry_count(), 0);
+    }
+
+    // Covers: ENBOX-ENC-002
+    #[tokio::test]
+    async fn delivery_record_must_match_grantee_and_encryption_module() {
+        let start: DateTime<Utc> = "2025-01-01T00:00:00Z".parse().unwrap();
+        for (seed, field, value, expected_detail) in [
+            (
+                39_u8,
+                "recipient",
+                json!("did:example:impostor"),
+                "addressed to the grantee",
+            ),
+            (
+                40_u8,
+                "module",
+                json!("https://example.com/other"),
+                "encryption module",
+            ),
+        ] {
+            let env =
+                TestEnv::new(start, start + chrono::Duration::hours(1), Some(GRANT_PATH)).await;
+            let payload = env.payload(Some(GRANT_PATH), seed).await;
+            let mut entry = env.delivery_entry(&payload, DeliveryKind::Encrypted).await;
+            entry["descriptor"][field] = value;
+            env.state.lock().unwrap().delivery_entries = vec![entry];
+            let service = env.service();
+            let error = service
+                .resolve_key(GRANTEE, OWNER, MODULE, Some("team/doc"))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), "DelegateKeyDeliveryInvalid");
+            assert!(error.to_string().contains(expected_detail));
+            assert_eq!(service.cache().entry_count(), 0);
+        }
+    }
+
+    // Covers: DWN-ENC-001
+    #[tokio::test]
+    async fn wrapped_grant_key_rejects_private_ephemeral_key_member() {
+        let start: DateTime<Utc> = "2025-01-01T00:00:00Z".parse().unwrap();
+        let env = TestEnv::new(start, start + chrono::Duration::hours(1), Some(GRANT_PATH)).await;
+        let payload = env.payload(Some(GRANT_PATH), 41).await;
+        let mut entry = env.delivery_entry(&payload, DeliveryKind::Wrapped).await;
+        let encoded = entry["encodedData"].as_str().unwrap();
+        let mut envelope: JsonValue =
+            serde_json::from_slice(&base64url.decode(encoded).unwrap()).unwrap();
+        envelope["keyEncryption"]["ephemeralPublicKey"]["d"] = json!(base64url.encode([5_u8; 32]));
+        let bytes = serde_json::to_vec(&envelope).unwrap();
+        entry["encodedData"] = json!(base64url.encode(&bytes));
+        entry["descriptor"]["dataCid"] = json!(generate_dag_pb_cid_from_bytes(&bytes).to_string());
+        entry["descriptor"]["dataSize"] = json!(bytes.len() as u64);
+        env.state.lock().unwrap().delivery_entries = vec![entry];
+        let service = env.service();
+        let error = service
+            .resolve_key(GRANTEE, OWNER, MODULE, Some("team/doc"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "DelegateKeyDeliveryInvalid");
+        assert!(error.to_string().contains("ephemeral public key"));
         assert_eq!(service.cache().entry_count(), 0);
     }
 
