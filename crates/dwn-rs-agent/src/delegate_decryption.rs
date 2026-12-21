@@ -1010,14 +1010,33 @@ impl DelegateDecryption {
                     detail: format!("invalid query reply body: {error}"),
                 }
             })?;
-        for message in reply.entries.unwrap_or_default() {
-            if let Descriptor::Modules(modules) = &message.descriptor {
-                if let dwn_rs_core::descriptors::Modules::Configure(configure) = modules.as_ref() {
-                    return Ok(Some(configure.definition.clone()));
-                }
-            }
+        let Some(message) = reply.entries.unwrap_or_default().into_iter().next() else {
+            return Ok(None);
+        };
+        let Descriptor::Modules(modules) = &message.descriptor else {
+            return Err(DelegateDecryptError::Verification {
+                detail: "module query entry is not a Modules message".to_string(),
+            });
+        };
+        let dwn_rs_core::descriptors::Modules::Configure(configure) = modules.as_ref() else {
+            return Err(DelegateDecryptError::Verification {
+                detail: "module query entry is not a ModulesConfigure message".to_string(),
+            });
+        };
+        if message_signer(&message).as_deref() != Some(grantor_did) {
+            return Err(DelegateDecryptError::Verification {
+                detail: "module definition is not signed by the grantor".to_string(),
+            });
         }
-        Ok(None)
+        if configure.definition.module != module {
+            return Err(DelegateDecryptError::Verification {
+                detail: format!(
+                    "module definition '{}' does not match requested module '{module}'",
+                    configure.definition.module
+                ),
+            });
+        }
+        Ok(Some(configure.definition.clone()))
     }
 
     async fn read_record(
@@ -1582,7 +1601,10 @@ mod tests {
     use serde_json::Value as JsonValue;
 
     use crate::agent::{DidMetadata, MemoryKeyManager, PortableDid};
-    use crate::dwn::test_support::{modules_body, query_body, resolver_for, response, signer_for};
+    use crate::dwn::test_support::{
+        modules_body, native_definition, query_body, resolver_for, response,
+        signed_modules_configure, signer_for,
+    };
     use crate::dwn::{
         DwnEndpointError, DwnFuture, DwnReadThroughExecutor, DwnTransportError, RemoteDwnTransport,
         RemoteResponseVerifier,
@@ -3097,6 +3119,43 @@ mod tests {
         assert_eq!(error.code(), "DelegateKeyDeliveryInvalid");
         assert!(error.to_string().contains("does not cover"));
         assert_eq!(service.cache().entry_count(), 0);
+    }
+
+    // Covers: DWN-AUTH-005, ENBOX-ENC-003
+    #[tokio::test]
+    async fn local_module_definition_must_match_requested_module_and_grantor() {
+        let start: DateTime<Utc> = "2025-01-01T00:00:00Z".parse().unwrap();
+        for (seed, signer, definition_module) in [
+            (36_u8, "did:example:impostor", MODULE),
+            (37_u8, OWNER, "https://example.com/other"),
+        ] {
+            let env =
+                TestEnv::new(start, start + chrono::Duration::hours(1), Some(GRANT_PATH)).await;
+            let payload = env.payload(Some("member"), seed).await;
+            let entry = env.delivery_entry(&payload, DeliveryKind::Encrypted).await;
+            let module_message =
+                signed_modules_configure(signer, native_definition(definition_module, true)).await;
+            {
+                let mut state = env.state.lock().unwrap();
+                state.delivery_entries = vec![entry];
+                state.modules = vec![module_message];
+            }
+            let service = env.service();
+            let error = service
+                .resolve_key(GRANTEE, OWNER, MODULE, Some("member/doc"))
+                .await
+                .unwrap_err();
+            assert_eq!(error.code(), "DelegateKeyVerificationFailed");
+            assert_eq!(service.cache().entry_count(), 0);
+            assert_eq!(
+                env.state
+                    .lock()
+                    .unwrap()
+                    .module_queries
+                    .load(Ordering::SeqCst),
+                1
+            );
+        }
     }
 
     // Covers: DWN-AUTH-001, DWN-AUTH-002
