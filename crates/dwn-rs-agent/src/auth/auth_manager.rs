@@ -467,6 +467,19 @@ impl RegistrationPairFlight {
 
 type RegistrationFlightMap = Arc<Mutex<BTreeMap<(String, String), Arc<RegistrationPairFlight>>>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RegistrationTokenStep {
+    StoreWrite,
+    CacheInsert,
+}
+
+#[cfg(test)]
+struct RegistrationTokenStepGate {
+    step: RegistrationTokenStep,
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
 struct RegistrationPairFlightGuard {
     flights: RegistrationFlightMap,
     key: (String, String),
@@ -589,6 +602,8 @@ pub struct AuthManager {
     local_dwn_probe_timeout_ms: Option<u64>,
     registration_tokens: Mutex<BTreeMap<String, RegistrationTokenData>>,
     registration_token_write_lock: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    registration_token_test_gate: Mutex<Option<Arc<RegistrationTokenStepGate>>>,
     registration_flights: RegistrationFlightMap,
     remote_grant_sync: Arc<Mutex<RemoteGrantSyncState>>,
     inner: Mutex<ManagerState>,
@@ -702,6 +717,8 @@ impl AuthManager {
             local_dwn_probe_timeout_ms: options.local_dwn_probe_timeout_ms,
             registration_tokens: Mutex::new(BTreeMap::new()),
             registration_token_write_lock: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            registration_token_test_gate: Mutex::new(None),
             registration_flights: Arc::new(Mutex::new(BTreeMap::new())),
             remote_grant_sync: Arc::new(Mutex::new(RemoteGrantSyncState::default())),
             inner: Mutex::new(ManagerState {
@@ -1184,7 +1201,7 @@ impl AuthManager {
         if self.is_shutting_down_or_down() {
             return Ok(());
         }
-        self.clear_registration_tokens_cache();
+        self.clear_registration_tokens_cache().await;
         let session = self.current_session();
         let did = session.as_ref().map(|session| session.did().to_string());
         let lock_result = self.sessions.lock().await;
@@ -1235,7 +1252,7 @@ impl AuthManager {
         }
         self.invalidate_connection_attempts();
         let _operations = self.operations.lock().await;
-        self.clear_registration_tokens_cache();
+        self.clear_registration_tokens_cache().await;
         let session = self.current_session();
         let did = session.as_ref().map(|session| session.did().to_string());
         let delegate = session
@@ -1244,7 +1261,7 @@ impl AuthManager {
         let _ = self.sessions.shutdown().await;
         let vault_lock_result = self.vault.lock().await;
         let _ = self.storage.close().await;
-        self.clear_registration_tokens_cache();
+        self.clear_registration_tokens_cache().await;
         if let Some(delegate) = &delegate {
             self.delegate_key_cleaner
                 .clear_delegate_decryption_keys(delegate);
@@ -1717,6 +1734,14 @@ impl AuthManager {
             return Err(Self::registration_lifecycle_error());
         }
         if !persist_tokens {
+            if !self.registration_active(generation) {
+                return Err(Self::registration_lifecycle_error());
+            }
+            self.pause_registration_token_step(RegistrationTokenStep::CacheInsert)
+                .await;
+            if !self.registration_active(generation) {
+                return Err(Self::registration_lifecycle_error());
+            }
             let mut cache = lock_unpoisoned(&self.registration_tokens);
             if cache.get(endpoint) != Some(token) {
                 cache.insert(endpoint.to_string(), token.clone());
@@ -1733,6 +1758,14 @@ impl AuthManager {
             if stored.get(endpoint) != Some(token) {
                 validate_registration_token(token).map_err(persistence_error)?;
                 stored.insert(endpoint.to_string(), token.clone());
+                if !self.registration_active(generation) {
+                    return Err(Self::registration_lifecycle_error());
+                }
+                self.pause_registration_token_step(RegistrationTokenStep::StoreWrite)
+                    .await;
+                if !self.registration_active(generation) {
+                    return Err(Self::registration_lifecycle_error());
+                }
                 persist_registration_tokens(store, &stored)
                     .await
                     .map_err(persistence_error)?;
@@ -1740,11 +1773,27 @@ impl AuthManager {
                     return Err(Self::registration_lifecycle_error());
                 }
             }
+            if !self.registration_active(generation) {
+                return Err(Self::registration_lifecycle_error());
+            }
+            self.pause_registration_token_step(RegistrationTokenStep::CacheInsert)
+                .await;
+            if !self.registration_active(generation) {
+                return Err(Self::registration_lifecycle_error());
+            }
             let mut cache = lock_unpoisoned(&self.registration_tokens);
             for (cached_endpoint, cached_token) in &stored {
                 cache.insert(cached_endpoint.clone(), cached_token.clone());
             }
             return Ok(stored);
+        }
+        if !self.registration_active(generation) {
+            return Err(Self::registration_lifecycle_error());
+        }
+        self.pause_registration_token_step(RegistrationTokenStep::CacheInsert)
+            .await;
+        if !self.registration_active(generation) {
+            return Err(Self::registration_lifecycle_error());
         }
         let mut cache = lock_unpoisoned(&self.registration_tokens);
         if cache.get(endpoint) != Some(token) {
@@ -1753,7 +1802,22 @@ impl AuthManager {
         Ok(cache.clone())
     }
 
-    fn clear_registration_tokens_cache(&self) {
+    #[cfg(test)]
+    async fn pause_registration_token_step(&self, step: RegistrationTokenStep) {
+        let gate = lock_unpoisoned(&self.registration_token_test_gate).clone();
+        if let Some(gate) = gate {
+            if gate.step == step {
+                gate.entered.notify_one();
+                gate.release.notified().await;
+            }
+        }
+    }
+
+    #[cfg(not(test))]
+    async fn pause_registration_token_step(&self, _step: RegistrationTokenStep) {}
+
+    async fn clear_registration_tokens_cache(&self) {
+        let _write_guard = self.registration_token_write_lock.lock().await;
         lock_unpoisoned(&self.registration_tokens).clear();
     }
 
@@ -2264,7 +2328,7 @@ impl AuthManager {
     }
 
     async fn disconnect_inner(&self, options: &DisconnectOptions) -> Result<(), AuthManagerError> {
-        self.clear_registration_tokens_cache();
+        self.clear_registration_tokens_cache().await;
         let session = self.current_session();
         let did = session.as_ref().map(|session| session.did().to_string());
         let delegate = session
@@ -2313,7 +2377,7 @@ impl AuthManager {
             self.delegate_key_cleaner
                 .clear_delegate_decryption_keys(delegate);
         }
-        self.clear_registration_tokens_cache();
+        self.clear_registration_tokens_cache().await;
         lock_unpoisoned(&self.inner).session = None;
         let next = self.vault_state().await;
         self.set_state(next);
@@ -5527,6 +5591,215 @@ mod tests {
             .unwrap();
         assert!(lock_unpoisoned(&manager.registration_tokens).is_empty());
         assert_eq!(store.get(REGISTRATION_TOKENS_KEY).await.unwrap(), None);
+    }
+
+    fn install_registration_token_step_gate(
+        manager: &AuthManager,
+        step: RegistrationTokenStep,
+    ) -> (Arc<Notify>, Arc<Notify>) {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        *lock_unpoisoned(&manager.registration_token_test_gate) =
+            Some(Arc::new(RegistrationTokenStepGate {
+                step,
+                entered: entered.clone(),
+                release: release.clone(),
+            }));
+        (entered, release)
+    }
+
+    fn immediate_provider_auth_callback() -> ProviderAuthCallback {
+        Arc::new(|params| {
+            let state = params.state;
+            Box::pin(async move {
+                Ok(ProviderAuthResult {
+                    code: "auth-code".to_string(),
+                    state,
+                })
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn registration_cache_insert_skips_after_lock() {
+        let fixture = fixture_with_vault(true).await;
+        let endpoint = "https://dwn.example".to_string();
+        let client = Arc::new(RegistrationClientMock::default());
+        client.set_server_info(&endpoint, provider_server_info());
+        client.set_exchange_result(registration_token(
+            "token-cache-race",
+            Some(Utc::now().timestamp_millis() + 60_000),
+            None,
+        ));
+        let manager = registration_manager(&fixture, client.clone(), None).await;
+        let (entered, release) =
+            install_registration_token_step_gate(&manager, RegistrationTokenStep::CacheInsert);
+        let manager = Arc::new(manager);
+        let generation = manager.generation.load(Ordering::Acquire);
+        let tenant = fixture.tenant.clone();
+        let registration = {
+            let manager = manager.clone();
+            let endpoint = endpoint.clone();
+            tokio::spawn(async move {
+                manager
+                    .register_dwn_tenants(
+                        DwnTenantRegistrationOptions::new(vec![tenant], vec![endpoint]),
+                        TenantRegistrationOptions {
+                            on_provider_auth_required: Some(immediate_provider_auth_callback()),
+                            persist_tokens: false,
+                            ..Default::default()
+                        },
+                    )
+                    .await
+            })
+        };
+        entered.notified().await;
+        let lock = {
+            let manager = manager.clone();
+            tokio::spawn(async move { manager.lock().await })
+        };
+        while manager.generation.load(Ordering::Acquire) == generation {
+            tokio::task::yield_now().await;
+        }
+        tokio::task::yield_now().await;
+        assert!(
+            !lock.is_finished(),
+            "lock must wait for the registration token writer"
+        );
+        release.notify_one();
+        let error = registration.await.unwrap().unwrap_err();
+        assert_eq!(error.code(), "AuthManagerLifecycleChanged");
+        lock.await.unwrap().unwrap();
+        assert!(lock_unpoisoned(&manager.registration_tokens).is_empty());
+        assert!(client.token_registrations().is_empty());
+    }
+
+    #[tokio::test]
+    async fn registration_store_write_skips_after_lock() {
+        let fixture = fixture_with_vault(true).await;
+        let endpoint = "https://dwn.example".to_string();
+        let store = Arc::new(MemoryCredentialStore::default());
+        let client = Arc::new(RegistrationClientMock::default());
+        client.set_server_info(&endpoint, provider_server_info());
+        client.set_exchange_result(registration_token(
+            "token-store-race",
+            Some(Utc::now().timestamp_millis() + 60_000),
+            None,
+        ));
+        let manager = registration_manager(&fixture, client.clone(), Some(store.clone())).await;
+        let (entered, release) =
+            install_registration_token_step_gate(&manager, RegistrationTokenStep::StoreWrite);
+        let manager = Arc::new(manager);
+        let generation = manager.generation.load(Ordering::Acquire);
+        let tenant = fixture.tenant.clone();
+        let registration = {
+            let manager = manager.clone();
+            let endpoint = endpoint.clone();
+            tokio::spawn(async move {
+                manager
+                    .register_dwn_tenants(
+                        DwnTenantRegistrationOptions::new(vec![tenant], vec![endpoint]),
+                        TenantRegistrationOptions {
+                            on_provider_auth_required: Some(immediate_provider_auth_callback()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+            })
+        };
+        entered.notified().await;
+        assert_eq!(store.put_count(), 0);
+        let lock = {
+            let manager = manager.clone();
+            tokio::spawn(async move { manager.lock().await })
+        };
+        while manager.generation.load(Ordering::Acquire) == generation {
+            tokio::task::yield_now().await;
+        }
+        tokio::task::yield_now().await;
+        assert!(!lock.is_finished());
+        release.notify_one();
+        let error = registration.await.unwrap().unwrap_err();
+        assert_eq!(error.code(), "AuthManagerLifecycleChanged");
+        lock.await.unwrap().unwrap();
+        assert_eq!(store.put_count(), 0);
+        assert_eq!(store.get(REGISTRATION_TOKENS_KEY).await.unwrap(), None);
+        assert!(lock_unpoisoned(&manager.registration_tokens).is_empty());
+    }
+
+    #[tokio::test]
+    async fn registration_store_write_skips_after_clear_storage_disconnect() {
+        let fixture = fixture_with_vault(true).await;
+        let endpoint = "https://dwn.example".to_string();
+        let other_endpoint = "https://other.example".to_string();
+        let store = Arc::new(MemoryCredentialStore::default());
+        persist_registration_tokens(
+            store.as_ref(),
+            &BTreeMap::from([(
+                other_endpoint,
+                RegistrationTokenData {
+                    registration_token: "other-token".to_string(),
+                    refresh_token: None,
+                    expires_at: Some(Utc::now().timestamp_millis() + 60_000),
+                    token_url: "https://auth.example/token".to_string(),
+                    refresh_url: None,
+                },
+            )]),
+        )
+        .await
+        .unwrap();
+        let seeded_puts = store.put_count();
+        let client = Arc::new(RegistrationClientMock::default());
+        client.set_server_info(&endpoint, provider_server_info());
+        client.set_exchange_result(registration_token(
+            "token-clear-race",
+            Some(Utc::now().timestamp_millis() + 60_000),
+            None,
+        ));
+        let manager = registration_manager(&fixture, client, Some(store.clone())).await;
+        let (entered, release) =
+            install_registration_token_step_gate(&manager, RegistrationTokenStep::StoreWrite);
+        let manager = Arc::new(manager);
+        let generation = manager.generation.load(Ordering::Acquire);
+        let tenant = fixture.tenant.clone();
+        let registration = {
+            let manager = manager.clone();
+            let endpoint = endpoint.clone();
+            tokio::spawn(async move {
+                manager
+                    .register_dwn_tenants(
+                        DwnTenantRegistrationOptions::new(vec![tenant], vec![endpoint]),
+                        TenantRegistrationOptions {
+                            on_provider_auth_required: Some(immediate_provider_auth_callback()),
+                            ..Default::default()
+                        },
+                    )
+                    .await
+            })
+        };
+        entered.notified().await;
+        let disconnect = {
+            let manager = manager.clone();
+            tokio::spawn(async move {
+                manager
+                    .disconnect(DisconnectOptions {
+                        clear_storage: true,
+                    })
+                    .await
+            })
+        };
+        while manager.generation.load(Ordering::Acquire) == generation {
+            tokio::task::yield_now().await;
+        }
+        tokio::task::yield_now().await;
+        assert!(!disconnect.is_finished());
+        release.notify_one();
+        let error = registration.await.unwrap().unwrap_err();
+        assert_eq!(error.code(), "AuthManagerLifecycleChanged");
+        disconnect.await.unwrap().unwrap();
+        assert_eq!(store.put_count(), seeded_puts);
+        assert_eq!(store.get(REGISTRATION_TOKENS_KEY).await.unwrap(), None);
+        assert!(lock_unpoisoned(&manager.registration_tokens).is_empty());
     }
 
     #[tokio::test]
