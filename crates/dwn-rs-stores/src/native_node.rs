@@ -3,9 +3,10 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use dwn_rs_core::auth::resolver::{DidResolver, UniversalResolver};
 use dwn_rs_core::auth::StaticPublicKeyResolver;
 use dwn_rs_core::dwn::builder::{
-    build_native_dwn_with_resolver, open_native_stores, NativeDwnConfig, NativeDwnOpenError,
+    build_native_dwn_with_did_resolver, open_native_stores, NativeDwnConfig, NativeDwnOpenError,
     NativeDwnStores,
 };
 use dwn_rs_core::dwn::Dwn;
@@ -65,7 +66,14 @@ impl SqliteNativeDwn {
             None,
         )?;
 
-        Self::open(store, public_key_resolver, event_log, tenant_gate).await
+        Self::open(
+            store,
+            UniversalResolver::with_fallback(public_key_resolver.clone()),
+            Arc::new(public_key_resolver),
+            event_log,
+            tenant_gate,
+        )
+        .await
     }
 
     /// Open a SQLite native node at `path` with the supplied public-key resolver.
@@ -87,15 +95,73 @@ impl SqliteNativeDwn {
             None,
         )?;
 
-        Self::open(store, public_key_resolver, event_log, tenant_gate).await
+        Self::open(
+            store,
+            UniversalResolver::with_fallback(public_key_resolver.clone()),
+            Arc::new(public_key_resolver),
+            event_log,
+            tenant_gate,
+        )
+        .await
     }
 
-    async fn open(
+    /// Open an in-memory node resolving DIDs through the supplied resolver.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn open_in_memory_with_did_resolver<R>(
+        resolver: R,
+    ) -> Result<Self, NativeDwnOpenError>
+    where
+        R: DidResolver + Clone + 'static,
+    {
+        let (event_log, store) = DurableEventLog::paired_message_store(
+            |publisher| Ok::<_, NativeDwnOpenError>(SqliteStore::in_memory(Some(publisher))),
+            None,
+        )?;
+
+        Self::open(
+            store,
+            resolver.clone(),
+            Arc::new(resolver),
+            event_log,
+            Arc::new(AllowAllTenantGate),
+        )
+        .await
+    }
+
+    /// Open a node at `path` resolving DIDs through the supplied resolver.
+    #[cfg(any(test, feature = "test-utils"))]
+    pub async fn open_at_with_did_resolver<R>(
+        path: impl AsRef<std::path::Path>,
+        resolver: R,
+    ) -> Result<Self, NativeDwnOpenError>
+    where
+        R: DidResolver + Clone + 'static,
+    {
+        let (event_log, store) = DurableEventLog::paired_message_store(
+            |publisher| Ok::<_, NativeDwnOpenError>(SqliteStore::new(path, publisher)),
+            None,
+        )?;
+
+        Self::open(
+            store,
+            resolver.clone(),
+            Arc::new(resolver),
+            event_log,
+            Arc::new(AllowAllTenantGate),
+        )
+        .await
+    }
+
+    async fn open<R>(
         store: SqliteStore,
-        public_key_resolver: StaticPublicKeyResolver,
+        admission_resolver: R,
+        subscription_resolver: Arc<dyn DidResolver>,
         event_log: DurableEventLog<SqliteStore, InProcessWakeBus>,
         tenant_gate: Arc<dyn TenantGate>,
-    ) -> Result<Self, NativeDwnOpenError> {
+    ) -> Result<Self, NativeDwnOpenError>
+    where
+        R: DidResolver + 'static,
+    {
         store
             .connection()
             .await
@@ -115,17 +181,17 @@ impl SqliteNativeDwn {
         })
         .await?;
 
-        let dwn = Arc::new(build_native_dwn_with_resolver(
+        let dwn = Arc::new(build_native_dwn_with_did_resolver(
             NativeDwnConfig {
                 stores: stores.clone(),
                 tenant_gate,
             },
-            public_key_resolver.clone(),
+            admission_resolver,
         ));
         let records_subscribe = RecordsEventLogSubscribeHandler::new(
             store.clone(),
             stores.event_log,
-            Some(Arc::new(public_key_resolver)),
+            Some(subscription_resolver),
         );
 
         Ok(Self {
