@@ -16,6 +16,7 @@ crate-type = ["rlib"]
 default = ["sqlite"]
 sqlite = ["dep:rusqlite"]
 no-std = []
+test-utils = ["dwn-rs-core/test-utils"]
 
 
 [dependencies]
