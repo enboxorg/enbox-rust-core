@@ -23,6 +23,7 @@ const PHRASE_B: &str =
     "legal winner thank year wave sausage worth useful legal winner thank yellow";
 const PASSWORD: &str = "vault-password";
 const PASSWORD_2: &str = "vault-password-2";
+const TEST_WORK_FACTOR: u32 = 1;
 const DID_URI: &str = "did:dht:3pcjxsbcm5py5xaffs4uppp8ywubyy9bw4erbicw7qrkue1t81uo";
 
 /// A gateway that is always reachable and already has a ready document, so
@@ -75,17 +76,17 @@ fn memory_store() -> Arc<MemorySecretStore> {
     Arc::new(MemorySecretStore::default())
 }
 
-fn vault(store: Arc<dyn SecretStore>) -> Arc<IdentityVault> {
-    Arc::new(offline_vault(
-        store,
-        Arc::new(DidDhtProvider::default()),
-        DEFAULT_PBES2_ITERATIONS,
-    ))
+fn memory_vault() -> (Arc<IdentityVault>, Arc<MemorySecretStore>) {
+    memory_vault_with_work_factor(TEST_WORK_FACTOR)
 }
 
-fn memory_vault() -> (Arc<IdentityVault>, Arc<MemorySecretStore>) {
+fn memory_vault_with_work_factor(work_factor: u32) -> (Arc<IdentityVault>, Arc<MemorySecretStore>) {
     let store = memory_store();
-    let vault = vault(store.clone());
+    let vault = Arc::new(offline_vault(
+        store.clone(),
+        Arc::new(DidDhtProvider::default()),
+        work_factor,
+    ));
     (vault, store)
 }
 
@@ -268,7 +269,7 @@ async fn uninitialized_operations_keep_their_codes() {
 // Covers: ENBOX-AGENT-003, ENBOX-AGENT-005
 #[tokio::test]
 async fn initialize_persists_wrapped_values_and_unlocks() {
-    let (vault, store) = memory_vault();
+    let (vault, store) = memory_vault_with_work_factor(DEFAULT_PBES2_ITERATIONS);
     let init = vault
         .initialize(
             PASSWORD,
@@ -391,7 +392,7 @@ async fn initialize_did_failure_leaves_store_empty_and_locked() {
     let vault = Arc::new(offline_vault(
         store.clone(),
         Arc::new(FailingDidProvider),
-        DEFAULT_PBES2_ITERATIONS,
+        TEST_WORK_FACTOR,
     ));
     let error = vault
         .initialize(PASSWORD, Some(PHRASE), vec![])
@@ -649,7 +650,7 @@ async fn change_password_blank_new_stays_unlocked_and_keeps_store() {
 
 #[tokio::test]
 async fn reset_with_matching_phrase_rewraps_cek_and_keeps_entries() {
-    let (vault, store) = memory_vault();
+    let (vault, store) = memory_vault_with_work_factor(DEFAULT_PBES2_ITERATIONS);
     vault
         .initialize(PASSWORD, Some(PHRASE), vec![])
         .await
@@ -737,7 +738,7 @@ async fn backup_commit_failure_leaves_status_unchanged() {
     let vault = Arc::new(offline_vault(
         store.clone(),
         Arc::new(DidDhtProvider::default()),
-        DEFAULT_PBES2_ITERATIONS,
+        TEST_WORK_FACTOR,
     ));
     vault
         .initialize(PASSWORD, Some(PHRASE), vec![])
@@ -1212,7 +1213,7 @@ async fn interrupted_initialize_leaves_store_untouched_and_retry_succeeds() {
     let vault = Arc::new(offline_vault(
         store.clone(),
         Arc::new(DidDhtProvider::default()),
-        DEFAULT_PBES2_ITERATIONS,
+        TEST_WORK_FACTOR,
     ));
     store.fail_apply.store(true, Ordering::SeqCst);
     assert_eq!(
@@ -1403,7 +1404,7 @@ async fn change_password_commit_failure_keeps_store_and_locks() {
     let vault = Arc::new(offline_vault(
         store.clone(),
         Arc::new(DidDhtProvider::default()),
-        DEFAULT_PBES2_ITERATIONS,
+        TEST_WORK_FACTOR,
     ));
     vault
         .initialize(PASSWORD, Some(PHRASE), vec![])
@@ -1436,7 +1437,7 @@ async fn reset_commit_failure_keeps_store_and_locks() {
     let vault = Arc::new(offline_vault(
         store.clone(),
         Arc::new(DidDhtProvider::default()),
-        DEFAULT_PBES2_ITERATIONS,
+        TEST_WORK_FACTOR,
     ));
     vault
         .initialize(PASSWORD, Some(PHRASE), vec![])
@@ -1480,7 +1481,7 @@ async fn restore_commit_failure_keeps_store_and_locks() {
     let vault = Arc::new(offline_vault(
         store.clone(),
         Arc::new(DidDhtProvider::default()),
-        DEFAULT_PBES2_ITERATIONS,
+        TEST_WORK_FACTOR,
     ));
     vault
         .initialize(PASSWORD, Some(PHRASE), vec![])
@@ -1674,7 +1675,7 @@ mod sqlite {
         Arc::new(offline_vault(
             store,
             Arc::new(DidDhtProvider::default()),
-            DEFAULT_PBES2_ITERATIONS,
+            TEST_WORK_FACTOR,
         ))
     }
 
