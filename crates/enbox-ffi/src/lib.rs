@@ -446,12 +446,19 @@ impl EnboxCore {
     /// credential vault.
     #[uniffi::constructor]
     pub fn open_in_memory_with_work_factor(work_factor: u32) -> Result<Arc<Self>, EnboxError> {
-        Self::open_with_resolver(
-            SqliteNativeDwn::open_in_memory,
-            StaticPublicKeyResolver::default(),
-            None,
-            work_factor,
-        )
+        #[cfg(test)]
+        {
+            Self::open_with_test_registry(None, work_factor)
+        }
+        #[cfg(not(test))]
+        {
+            Self::open_with_resolver(
+                || SqliteNativeDwn::open_in_memory(StaticPublicKeyResolver::default()),
+                None,
+                work_factor,
+                default_did_network(),
+            )
+        }
     }
 
     /// Open a durable SQLite-backed DWN at `database_path`.
@@ -467,13 +474,20 @@ impl EnboxCore {
         database_path: String,
         work_factor: u32,
     ) -> Result<Arc<Self>, EnboxError> {
-        let path = database_path.clone();
-        Self::open_with_resolver(
-            move |resolver| SqliteNativeDwn::open_at(path, resolver),
-            StaticPublicKeyResolver::default(),
-            Some(database_path),
-            work_factor,
-        )
+        #[cfg(test)]
+        {
+            Self::open_with_test_registry(Some(database_path), work_factor)
+        }
+        #[cfg(not(test))]
+        {
+            let path = database_path.clone();
+            Self::open_with_resolver(
+                move || SqliteNativeDwn::open_at(path, StaticPublicKeyResolver::default()),
+                Some(database_path),
+                work_factor,
+                default_did_network(),
+            )
+        }
     }
 
     /// Initialize the shared password vault with a fresh or recovered agent
@@ -1494,12 +1508,12 @@ impl EnboxCore {
 
     fn open_with_resolver<F, Fut, E>(
         dwn: F,
-        resolver: StaticPublicKeyResolver,
         database_path: Option<String>,
         work_factor: u32,
+        did_network: Arc<dyn AgentDidNetwork>,
     ) -> Result<Arc<Self>, EnboxError>
     where
-        F: FnOnce(StaticPublicKeyResolver) -> Fut,
+        F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<SqliteNativeDwn, E>>,
         E: std::fmt::Display,
     {
@@ -1525,7 +1539,7 @@ impl EnboxCore {
                 });
             }
         };
-        let node = match runtime.block_on(dwn(resolver)) {
+        let node = match runtime.block_on(dwn()) {
             Ok(node) => node,
             Err(err) => {
                 release_database_path(&database_path_key);
@@ -1540,7 +1554,7 @@ impl EnboxCore {
             raw_store.clone(),
             Arc::new(DidDhtProvider::default()),
             work_factor,
-            default_did_network(),
+            did_network,
         ));
         let credentials = Arc::new(VaultBackedSecretStore::new(
             credential_vault.clone(),
@@ -1568,6 +1582,37 @@ impl EnboxCore {
             })),
             database_path_key,
         }))
+    }
+
+    #[cfg(test)]
+    fn open_with_test_registry(
+        database_path: Option<String>,
+        work_factor: u32,
+    ) -> Result<Arc<Self>, EnboxError> {
+        use dwn_rs_core::auth::resolver::UniversalResolver;
+
+        let registry = Arc::new(TestDidRegistry::default());
+        let did_network: Arc<dyn AgentDidNetwork> = Arc::new(TestDidNetwork {
+            registry: registry.clone(),
+        });
+        let resolver = UniversalResolver::with_fallback(StaticPublicKeyResolver::default())
+            .with_method(TestDhtMethodResolver {
+                registry: registry.clone(),
+            });
+        match database_path.clone() {
+            None => Self::open_with_resolver(
+                move || SqliteNativeDwn::open_in_memory_with_did_resolver(resolver),
+                None,
+                work_factor,
+                did_network,
+            ),
+            Some(path) => Self::open_with_resolver(
+                move || SqliteNativeDwn::open_at_with_did_resolver(path, resolver),
+                Some(database_path.expect("durable path")),
+                work_factor,
+                did_network,
+            ),
+        }
     }
 }
 
@@ -1627,19 +1672,48 @@ fn release_database_path(database_path_key: &Option<PathBuf>) {
         .remove(key);
 }
 
+#[cfg(not(test))]
 fn default_did_network() -> Arc<dyn AgentDidNetwork> {
-    #[cfg(test)]
-    {
-        Arc::new(TestDidNetwork)
+    Arc::new(dwn_rs_agent::agent::DidDhtNetwork::native())
+}
+
+/// Published test DID documents shared by the vault network and the node's
+/// `did:dht` method resolver, so signature verification uses the same
+/// documents the vault published.
+#[cfg(test)]
+#[derive(Default)]
+struct TestDidRegistry {
+    documents: Mutex<std::collections::BTreeMap<String, dwn_rs_agent::agent::ResolvedAgentDid>>,
+}
+
+#[cfg(test)]
+impl TestDidRegistry {
+    fn publish(&self, document: &ssi_dids_core::Document, types: &[u64], sequence: u64) -> u64 {
+        let resolved = dwn_rs_agent::agent::ResolvedAgentDid {
+            document: document.clone(),
+            sequence,
+            types: (!types.is_empty()).then(|| types.to_vec()),
+        };
+        self.documents
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(document.id.to_string(), resolved);
+        sequence
     }
-    #[cfg(not(test))]
-    {
-        Arc::new(dwn_rs_agent::agent::DidDhtNetwork::native())
+
+    fn resolve(&self, did: &str) -> Option<dwn_rs_agent::agent::ResolvedAgentDid> {
+        self.documents
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(did)
+            .cloned()
     }
 }
 
 #[cfg(test)]
-struct TestDidNetwork;
+struct TestDidNetwork {
+    registry: Arc<TestDidRegistry>,
+}
 
 #[cfg(test)]
 impl AgentDidNetwork for TestDidNetwork {
@@ -1648,33 +1722,50 @@ impl AgentDidNetwork for TestDidNetwork {
         did_uri: &'a str,
     ) -> dwn_rs_agent::agent::AgentIdentityFuture<'a, dwn_rs_agent::agent::DidResolution> {
         Box::pin(async move {
-            let document: ssi_dids_core::Document = serde_json::from_value(serde_json::json!({
-                "id": did_uri,
-                "service": [{
-                    "id": format!("{did_uri}#dwn"),
-                    "type": "DecentralizedWebNode",
-                    "serviceEndpoint": ["https://dwn.example"],
-                }],
-            }))
-            .expect("valid test DID document");
-            Ok(dwn_rs_agent::agent::DidResolution::Found(Box::new(
-                dwn_rs_agent::agent::ResolvedAgentDid {
-                    document,
-                    sequence: 1,
-                    types: None,
-                },
-            )))
+            Ok(match self.registry.resolve(did_uri) {
+                Some(resolved) => dwn_rs_agent::agent::DidResolution::Found(Box::new(resolved)),
+                None => dwn_rs_agent::agent::DidResolution::NotFound,
+            })
         })
     }
 
     fn publish<'a>(
         &'a self,
-        _document: &'a ssi_dids_core::Document,
-        _types: &'a [u64],
-        _sequence: u64,
+        document: &'a ssi_dids_core::Document,
+        types: &'a [u64],
+        sequence: u64,
         _signer: &'a dyn dwn_rs_agent::agent::AgentDidSigner,
     ) -> dwn_rs_agent::agent::AgentIdentityFuture<'a, u64> {
-        Box::pin(async move { Ok(1) })
+        Box::pin(async move { Ok(self.registry.publish(document, types, sequence)) })
+    }
+}
+
+/// Serves the node's `did:dht` resolutions from the same registry the vault
+/// publishes to; unknown DIDs fail resolution instead of using the gateway.
+#[cfg(test)]
+struct TestDhtMethodResolver {
+    registry: Arc<TestDidRegistry>,
+}
+
+#[cfg(test)]
+impl dwn_rs_core::auth::resolver::DidMethodResolver for TestDhtMethodResolver {
+    fn method_name(&self) -> &str {
+        "dht"
+    }
+
+    fn resolve<'a>(
+        &'a self,
+        did: &'a ssi_dids_core::DID,
+    ) -> dwn_rs_core::auth::resolver::ResolverFuture<
+        'a,
+        Result<dwn_rs_core::auth::resolver::Resolution, dwn_rs_core::auth::resolver::ResolverError>,
+    > {
+        Box::pin(async move {
+            self.registry
+                .resolve(did.as_str())
+                .map(|resolved| dwn_rs_core::auth::resolver::Resolution::new(resolved.document))
+                .ok_or(dwn_rs_core::auth::resolver::ResolverError::NotFound)
+        })
     }
 }
 
@@ -1765,6 +1856,87 @@ fn sync_run_status_label(status: SyncRunStatus) -> String {
 mod tests {
     use super::*;
 
+    struct NoopDidSigner;
+
+    impl dwn_rs_agent::agent::AgentDidSigner for NoopDidSigner {
+        fn sign<'a>(
+            &'a self,
+            _bytes: &'a [u8],
+        ) -> dwn_rs_agent::agent::AgentIdentityFuture<'a, Vec<u8>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_did_registry_serves_published_documents_and_rejects_unknown_dids() {
+        use dwn_rs_agent::agent::DidResolution;
+        use dwn_rs_core::auth::resolver::{
+            DidMethodResolver, DidResolver, ResolverError, UniversalResolver,
+        };
+
+        let registry = Arc::new(TestDidRegistry::default());
+        let network = TestDidNetwork {
+            registry: registry.clone(),
+        };
+        let did = "did:dht:registrytest";
+        let public_jwk = JWK::generate_ed25519().expect("jwk").to_public();
+        let document: ssi_dids_core::Document = serde_json::from_value(serde_json::json!({
+            "id": did,
+            "verificationMethod": [{
+                "id": format!("{did}#key-1"),
+                "type": "JsonWebKey2020",
+                "controller": did,
+                "publicKeyJwk": serde_json::to_value(public_jwk).expect("jwk json"),
+            }],
+            "service": [{
+                "id": format!("{did}#dwn"),
+                "type": "DecentralizedWebNode",
+                "serviceEndpoint": ["https://dwn.example"],
+            }],
+        }))
+        .expect("document json");
+
+        assert!(matches!(
+            network.resolve(did).await.expect("resolve"),
+            DidResolution::NotFound
+        ));
+        assert_eq!(
+            network
+                .publish(&document, &[], 7, &NoopDidSigner)
+                .await
+                .expect("publish"),
+            7
+        );
+
+        let found = network.resolve(did).await.expect("resolve published");
+        let DidResolution::Found(resolved) = found else {
+            panic!("expected Found, got {found:?}")
+        };
+        assert_eq!(resolved.sequence, 7);
+        assert_eq!(resolved.document.id.to_string(), did);
+        assert_eq!(resolved.document.verification_method.len(), 1);
+
+        let method = TestDhtMethodResolver {
+            registry: registry.clone(),
+        };
+        let parsed: ssi_dids_core::DIDBuf = did.parse().expect("did");
+        let resolution = method.resolve(&parsed).await.expect("method resolve");
+        assert_eq!(resolution.document.id.to_string(), did);
+        let unknown: ssi_dids_core::DIDBuf = "did:dht:unknown".parse().expect("did");
+        assert!(matches!(
+            method.resolve(&unknown).await,
+            Err(ResolverError::NotFound)
+        ));
+
+        let universal = UniversalResolver::with_fallback(StaticPublicKeyResolver::default())
+            .with_method(TestDhtMethodResolver { registry });
+        assert!(matches!(
+            universal.resolve("did:dht:unknown").await,
+            Err(ResolverError::NotFound)
+        ));
+        assert!(universal.resolve(did).await.is_ok());
+    }
+
     #[test]
     fn module_scope_ids_map_to_the_module_filter() {
         assert_eq!(module_from_scope_id("global"), None);
@@ -1833,7 +2005,7 @@ mod tests {
                 serde_json::json!({
                     "password": TEST_PASSWORD,
                     "recoveryPhrase": TEST_RECOVERY_PHRASE,
-                    "dwnEndpoints": []
+                    "dwnEndpoints": ["https://dwn.example"]
                 })
                 .to_string(),
             )
@@ -2026,12 +2198,14 @@ mod tests {
 
     #[test]
     fn sync_once_enforces_deadline_returns_deadline_exceeded() {
+        let server = http_setup_tests::start_mock_server();
+        server.state.lock().unwrap().dwn_delay_ms = 500;
         let core = configured_sync_core();
         let result_json = core
             .sync_once(
                 serde_json::json!({
                     "tenant": "did:example:alice",
-                    "remote": "http://10.255.255.1:9/",
+                    "remote": server.url,
                     "direction": "pull",
                     "deadlineMs": 50
                 })
@@ -2279,12 +2453,14 @@ mod tests {
 
     #[test]
     fn poll_reconcile_enforces_deadline_returns_deadline_exceeded() {
+        let server = http_setup_tests::start_mock_server();
+        server.state.lock().unwrap().dwn_delay_ms = 500;
         let core = configured_sync_core();
         let result_json = core
             .poll_reconcile(
                 serde_json::json!({
                     "tenant": "did:example:alice",
-                    "remote": "http://10.255.255.1:9/",
+                    "remote": server.url,
                     "direction": "pull",
                     "deadlineMs": 50
                 })
@@ -2308,7 +2484,7 @@ mod tests {
         serde_json::json!({
             "password": password,
             "recoveryPhrase": recovery_phrase,
-            "dwnEndpoints": []
+            "dwnEndpoints": ["https://dwn.example"]
         })
         .to_string()
     }
@@ -2662,6 +2838,7 @@ mod tests {
                 serde_json::json!({
                     "password": TEST_PASSWORD,
                     "recoveryPhrase": TEST_RECOVERY_PHRASE,
+                    "dwnEndpoints": ["https://dwn.example"],
                     "derivationVersion": 1,
                 })
                 .to_string(),
@@ -3087,14 +3264,12 @@ mod tests {
 
     fn initialized_core_with_did() -> (Arc<EnboxCore>, serde_json::Value) {
         let core = EnboxCore::open_in_memory_with_work_factor(1).expect("core opens");
-        // Local DWN dispatch verifies the tenant DID through the public
-        // gateway; the legacy DID is published, so module tests stay on v1.
         let init_raw = core
             .initialize_vault(
                 serde_json::json!({
                     "password": TEST_PASSWORD,
                     "recoveryPhrase": TEST_RECOVERY_PHRASE,
-                    "derivationVersion": 1,
+                    "dwnEndpoints": ["https://dwn.example"],
                 })
                 .to_string(),
             )
@@ -3803,6 +3978,61 @@ mod tests {
     }
 
     #[test]
+    fn registry_backed_node_rejects_invalid_signature() {
+        use base64::prelude::{Engine as _, BASE64_URL_SAFE_NO_PAD};
+
+        let (core, portable_did) = initialized_core_with_did();
+        let tenant = portable_did["uri"]
+            .as_str()
+            .expect("tenant did")
+            .to_string();
+        core.install_module(
+            portable_did.to_string(),
+            plain_module_definition().to_string(),
+        )
+        .expect("install module");
+        let portable: PortableDid = serde_json::from_value(portable_did).expect("portable did");
+        let signer = signer_from_portable_did(&portable).expect("signer");
+
+        let spec = dwn_rs_core::testing::WriteSpec {
+            author: tenant.clone(),
+            signer,
+            module: "https://module.example/notes".to_string(),
+            module_path: "note".to_string(),
+            schema: Some("https://schema.example/note".to_string()),
+            ..dwn_rs_core::testing::WriteSpec::new("2025-01-01T00:00:00.000000Z")
+        };
+        let message = core
+            .runtime
+            .block_on(dwn_rs_core::testing::signed_write_message(spec));
+
+        let reply: serde_json::Value = serde_json::from_str(
+            &core
+                .process_message(tenant.clone(), message.to_string())
+                .expect("valid write returns a reply"),
+        )
+        .expect("reply json");
+        assert_eq!(reply["status"]["code"], 204);
+
+        let mut tampered = message;
+        tampered["authorization"]["signature"]["signatures"][0]["signature"] =
+            serde_json::json!(BASE64_URL_SAFE_NO_PAD.encode([0u8; 64]));
+        let reply: serde_json::Value = serde_json::from_str(
+            &core
+                .process_message(tenant, tampered.to_string())
+                .expect("tampered write returns a reply"),
+        )
+        .expect("reply json");
+        assert_eq!(reply["status"]["code"], 400);
+        assert!(
+            reply["status"]["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("invalid signature")),
+            "tampered write reply: {reply}"
+        );
+    }
+
+    #[test]
     fn install_encrypted_module_injects_key_agreement() {
         let (core, portable_did) = initialized_core_with_did();
         let tenant_did_json = portable_did.to_string();
@@ -4016,6 +4246,7 @@ mod tests {
             pub refresh_response: Option<JsonValue>,
             pub dwn_replies: Vec<JsonValue>,
             pub dwn_calls: Vec<JsonValue>,
+            pub dwn_delay_ms: u64,
         }
 
         /// Mock `@enbox/dwn-server`-style HTTP server that runs on a
@@ -4133,6 +4364,11 @@ mod tests {
                 };
             let id = envelope.get("id").cloned().unwrap_or(JsonValue::Null);
 
+            let delay_ms = state.lock().unwrap().dwn_delay_ms;
+            if delay_ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            }
+
             let mut guard = state.lock().unwrap();
             guard.dwn_calls.push(envelope.clone());
             let reply = if guard.dwn_replies.is_empty() {
@@ -4140,7 +4376,6 @@ mod tests {
             } else {
                 guard.dwn_replies.remove(0)
             };
-            drop(guard);
 
             let body = serde_json::json!({
                 "jsonrpc": "2.0",

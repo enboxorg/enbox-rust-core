@@ -42,6 +42,8 @@ axum = { version = "0.8.8", default-features = false, features = [
     "http1",
     "tokio",
 ] }
+dwn-rs-core = { path = "../dwn-rs-core", features = ["test-utils"] }
+dwn-rs-stores = { path = "../dwn-rs-stores", features = ["test-utils"] }
 base64 = "0.23.1"
 ssi-dids-core = "0.3.1"
 tempfile = "3.10.1"
