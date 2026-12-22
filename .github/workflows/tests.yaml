@@ -71,6 +71,23 @@ jobs:
       - name: Run example tests
         run: cargo test -p dwn-rs-stores --examples
 
+  live-gateway-tests:
+    name: Live did:dht gateway tests (non-blocking)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.98.1
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-all-crates: true
+
+      - name: Run live gateway tests
+        run: cargo test -p enbox-ffi --test live_gateway -- --ignored
+
   rust-tests-gate:
     # Aggregator keeps the branch-protection required check ("Native Rust
     # workspace") stable while lint and tests run in parallel. It succeeds
