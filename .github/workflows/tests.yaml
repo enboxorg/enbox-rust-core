@@ -57,8 +57,16 @@ jobs:
         with:
           cache-all-crates: true
 
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
       - name: Run workspace tests
-        run: cargo test --workspace --features dwn-rs-core/test-utils
+        run: cargo nextest run --workspace --features dwn-rs-core/test-utils
+
+      - name: Run doc tests
+        run: cargo test --doc --workspace
 
       - name: Run example tests
         run: cargo test -p dwn-rs-stores --examples
