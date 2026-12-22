@@ -4013,9 +4013,12 @@ mod tests {
             pub info_response: JsonValue,
             pub registration_calls: Vec<RegistrationCall>,
             pub refresh_calls: Vec<String>,
+            pub refresh_bodies: Vec<JsonValue>,
             pub refresh_response: Option<JsonValue>,
+            pub refresh_status: Option<u16>,
             pub exchange_calls: Vec<JsonValue>,
             pub exchange_response: Option<JsonValue>,
+            pub exchange_status: Option<u16>,
             pub dwn_replies: Vec<JsonValue>,
             pub dwn_calls: Vec<JsonValue>,
         }
@@ -4101,13 +4104,16 @@ mod tests {
                 .to_string();
             let mut guard = state.lock().unwrap();
             guard.refresh_calls.push(token);
+            guard.refresh_bodies.push(body);
             let response = guard.refresh_response.clone().unwrap_or_else(|| {
                 serde_json::json!({
                     "registrationToken": "fresh-token",
                     "tokenUrl": "https://example.invalid/token"
                 })
             });
-            (StatusCode::OK, Json(response))
+            let status = StatusCode::from_u16(guard.refresh_status.unwrap_or(200))
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            (status, Json(response))
         }
 
         async fn exchange_handler(
@@ -4122,7 +4128,9 @@ mod tests {
                     "tokenType": "bearer"
                 })
             });
-            (StatusCode::OK, Json(response))
+            let status = StatusCode::from_u16(guard.exchange_status.unwrap_or(200))
+                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+            (status, Json(response))
         }
 
         async fn dwn_handler(
@@ -4213,6 +4221,82 @@ mod tests {
 
         fn portable_did_uri(portable_did: &JsonValue) -> String {
             portable_did["uri"].as_str().expect("did uri").to_string()
+        }
+
+        #[test]
+        fn http_registration_client_errors_omit_provider_body_and_refresh_sends_grant_type() {
+            use crate::http_registration::HttpTenantRegistrationClient;
+            use dwn_rs_agent::auth::setup::TenantRegistrationClient;
+
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            let server = start_mock_server();
+            let token_url = format!("{}/token", server.url);
+            let refresh_url = format!("{}/refresh", server.url);
+            let client = HttpTenantRegistrationClient::new().expect("client");
+            {
+                let mut guard = server.state.lock().unwrap();
+                guard.exchange_status = Some(400);
+                guard.exchange_response = Some(serde_json::json!({
+                    "error": "secret-exchange-code"
+                }));
+            }
+            let error = runtime
+                .block_on(client.exchange_auth_code(
+                    &token_url,
+                    "auth-code",
+                    "http://127.0.0.1:55500",
+                ))
+                .expect_err("exchange must fail");
+            assert_eq!(error.code(), "HttpRegistrationExchangeFailed");
+            assert!(error.to_string().contains("400"));
+            assert!(!error.to_string().contains("secret-exchange-code"));
+            {
+                let mut guard = server.state.lock().unwrap();
+                guard.refresh_status = Some(400);
+                guard.refresh_response = Some(serde_json::json!({
+                    "error": "secret-refresh-code"
+                }));
+            }
+            let error = runtime
+                .block_on(client.refresh_registration_token(&refresh_url, "refresh-token"))
+                .expect_err("refresh must fail");
+            assert_eq!(error.code(), "HttpRegistrationRefreshFailed");
+            assert!(error.to_string().contains("400"));
+            assert!(!error.to_string().contains("secret-refresh-code"));
+
+            {
+                let mut guard = server.state.lock().unwrap();
+                guard.refresh_status = None;
+                guard.refresh_response = Some(serde_json::json!({
+                    "registrationToken": "rotated-token",
+                    "refreshToken": "next-refresh",
+                    "expiresIn": 3600,
+                    "tokenType": "bearer"
+                }));
+            }
+            let refreshed = runtime
+                .block_on(client.refresh_registration_token(&refresh_url, "refresh-token"))
+                .expect("refresh");
+            assert_eq!(refreshed.registration_token, "rotated-token");
+            assert_eq!(refreshed.refresh_token.as_deref(), Some("next-refresh"));
+            assert!(refreshed.expires_at.is_some());
+            let guard = server.state.lock().unwrap();
+            assert_eq!(guard.refresh_bodies.len(), 2);
+            assert_eq!(
+                guard.refresh_bodies[1]
+                    .get("grantType")
+                    .and_then(JsonValue::as_str),
+                Some("refresh_token")
+            );
+            assert_eq!(
+                guard.refresh_bodies[1]
+                    .get("refreshToken")
+                    .and_then(JsonValue::as_str),
+                Some("refresh-token")
+            );
         }
 
         #[test]
