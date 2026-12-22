@@ -8,7 +8,7 @@
 //! | `GET` | `/info` | — (returns [`DwnServerInfo`]) |
 //! | `POST` | `/registration` | `{ "did": "..." }` (anonymous) or `{ "did": "...", "registrationToken": "..." }` (provider-auth-v0) |
 //! | `POST` | `<token_url>` | `{ "grantType": "authorization_code", "code": "...", "redirectUri": "..." }` (returns [`RegistrationTokenData`]) |
-//! | `POST` | `<refresh_url>` | `{ "refreshToken": "..." }` (returns [`RegistrationTokenData`]) |
+//! | `POST` | `<refresh_url>` | `{ "grantType": "refresh_token", "refreshToken": "..." }` (returns [`RegistrationTokenData`]) |
 //!
 //! All non-2xx responses surface as `AgentIdentityError` with a stable
 //! `code` so FFI callers can distinguish transport failures from server
@@ -32,6 +32,7 @@ impl HttpTenantRegistrationClient {
     pub fn new() -> AgentIdentityResult<Self> {
         let client = reqwest::Client::builder()
             .user_agent(format!("enbox-ffi/{}", env!("CARGO_PKG_VERSION")))
+            .timeout(std::time::Duration::from_secs(30))
             .build()
             .map_err(|err| {
                 AgentIdentityError::new("HttpRegistrationClientBuildFailed", err.to_string())
@@ -129,58 +130,15 @@ impl TenantRegistrationClient for HttpTenantRegistrationClient {
                 })?;
             if response.status().as_u16() != 200 {
                 let status = response.status();
-                let body = response.text().await.unwrap_or_default();
                 return Err(AgentIdentityError::new(
                     "HttpRegistrationExchangeFailed",
-                    format!("token exchange returned HTTP {status} for {token_url}: {body}"),
+                    format!("token exchange returned HTTP {status} for {token_url}"),
                 ));
             }
             let body: serde_json::Value = response.json().await.map_err(|err| {
                 AgentIdentityError::new("HttpRegistrationExchangeFailed", err.to_string())
             })?;
-            let registration_token = body
-                .get("registrationToken")
-                .and_then(serde_json::Value::as_str)
-                .filter(|token| !token.is_empty())
-                .ok_or_else(|| {
-                    AgentIdentityError::new(
-                        "HttpRegistrationExchangeFailed",
-                        "token exchange response is missing registrationToken",
-                    )
-                })?
-                .to_string();
-            let refresh_token = match body.get("refreshToken") {
-                None | Some(serde_json::Value::Null) => None,
-                Some(serde_json::Value::String(token)) => Some(token.clone()),
-                Some(_) => {
-                    return Err(AgentIdentityError::new(
-                        "HttpRegistrationExchangeFailed",
-                        "token exchange refreshToken must be a string",
-                    ));
-                }
-            };
-            let expires_at = match body.get("expiresIn") {
-                None | Some(serde_json::Value::Null) => None,
-                Some(value) => {
-                    let seconds = value
-                        .as_f64()
-                        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
-                        .ok_or_else(|| {
-                            AgentIdentityError::new(
-                                "HttpRegistrationExchangeFailed",
-                                "token exchange expiresIn must be a non-negative finite number",
-                            )
-                        })?;
-                    Some(chrono::Utc::now().timestamp_millis() + (seconds * 1000.0).round() as i64)
-                }
-            };
-            Ok(RegistrationTokenData {
-                registration_token,
-                refresh_token,
-                expires_at,
-                token_url: token_url.to_string(),
-                refresh_url: None,
-            })
+            parse_token_exchange_response(&body, token_url, "HttpRegistrationExchangeFailed")
         })
     }
 
@@ -193,7 +151,10 @@ impl TenantRegistrationClient for HttpTenantRegistrationClient {
             let response = self
                 .client
                 .post(refresh_url)
-                .json(&serde_json::json!({ "refreshToken": refresh_token }))
+                .json(&serde_json::json!({
+                    "grantType": "refresh_token",
+                    "refreshToken": refresh_token,
+                }))
                 .send()
                 .await
                 .map_err(|err| {
@@ -208,14 +169,68 @@ impl TenantRegistrationClient for HttpTenantRegistrationClient {
                     ),
                 ));
             }
-            response
-                .json::<RegistrationTokenData>()
-                .await
-                .map_err(|err| {
-                    AgentIdentityError::new("HttpRegistrationRefreshFailed", err.to_string())
-                })
+            let body: serde_json::Value = response.json().await.map_err(|err| {
+                AgentIdentityError::new("HttpRegistrationRefreshFailed", err.to_string())
+            })?;
+            parse_token_exchange_response(&body, "", "HttpRegistrationRefreshFailed")
         })
     }
+}
+
+fn parse_token_exchange_response(
+    body: &serde_json::Value,
+    token_url: &str,
+    error_code: &'static str,
+) -> AgentIdentityResult<RegistrationTokenData> {
+    let registration_token = body
+        .get("registrationToken")
+        .and_then(serde_json::Value::as_str)
+        .filter(|token| !token.is_empty())
+        .ok_or_else(|| {
+            AgentIdentityError::new(error_code, "token response is missing registrationToken")
+        })?
+        .to_string();
+    let refresh_token = match body.get("refreshToken") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(token)) => Some(token.clone()),
+        Some(_) => {
+            return Err(AgentIdentityError::new(
+                error_code,
+                "token response refreshToken must be a string",
+            ));
+        }
+    };
+    let expires_at = match body.get("expiresIn") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => {
+            let seconds = value
+                .as_f64()
+                .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+                .ok_or_else(|| {
+                    AgentIdentityError::new(
+                        error_code,
+                        "token response expiresIn must be a non-negative finite number",
+                    )
+                })?;
+            Some(chrono::Utc::now().timestamp_millis() + (seconds * 1000.0).round() as i64)
+        }
+    }
+    .or_else(|| body.get("expiresAt").and_then(serde_json::Value::as_i64));
+    let token_url = match body.get("tokenUrl") {
+        Some(serde_json::Value::String(value)) if !value.is_empty() => value.clone(),
+        _ => token_url.to_string(),
+    };
+    let refresh_url = match body.get("refreshUrl") {
+        Some(serde_json::Value::String(value)) => Some(value.clone()),
+        _ => None,
+    };
+    Ok(RegistrationTokenData {
+        registration_token,
+        refresh_token,
+        expires_at,
+        token_url,
+        refresh_url,
+    })
 }
 
 fn join_url(base: &str, path: &str) -> String {
