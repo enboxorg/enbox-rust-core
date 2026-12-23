@@ -25,6 +25,9 @@ pub type DwnFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub struct DwnRequest {
     pub tenant: String,
     pub message: Value,
+    /// Record payload sent alongside the message when the transport carries
+    /// data out of band.
+    pub data: Option<Bytes>,
 }
 
 impl DwnRequest {
@@ -32,7 +35,14 @@ impl DwnRequest {
         Self {
             tenant: tenant.into(),
             message,
+            data: None,
         }
+    }
+
+    /// Attaches record payload bytes to the request.
+    pub fn with_data(mut self, data: Bytes) -> Self {
+        self.data = Some(data);
+        self
     }
 }
 

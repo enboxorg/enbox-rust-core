@@ -321,3 +321,11 @@ async fn all_endpoints_failing_surfaces_aggregated_errors() {
     assert_eq!(result.failures.len(), 2);
     assert_eq!(result.response.status.detail, "local");
 }
+
+#[test]
+fn request_carries_optional_record_data_without_changing_new() {
+    let request = DwnRequest::new(ALICE, serde_json::json!({}));
+    assert_eq!(request.data, None);
+    let request = request.with_data(bytes::Bytes::from_static(b"payload"));
+    assert_eq!(request.data, Some(bytes::Bytes::from_static(b"payload")));
+}
