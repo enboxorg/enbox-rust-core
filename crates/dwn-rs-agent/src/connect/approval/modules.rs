@@ -21,6 +21,14 @@ pub(crate) struct LocalModuleEntry {
     pub message: Value,
 }
 
+/// A local module query: the signed `ModulesQuery` message plus the installed
+/// configuration when present.
+#[derive(Clone, Debug)]
+pub(crate) struct LocalModuleQuery {
+    pub message: Value,
+    pub entry: Option<LocalModuleEntry>,
+}
+
 pub(crate) fn module_error(
     phase: ConnectApprovalPhase,
     kind: ConnectApprovalErrorKind,
@@ -67,7 +75,7 @@ pub(crate) async fn query_local_module(
     module_uri: &str,
     now: DateTime<Utc>,
     phase: ConnectApprovalPhase,
-) -> ConnectApprovalResult<Option<LocalModuleEntry>> {
+) -> ConnectApprovalResult<LocalModuleQuery> {
     let descriptor = ModulesQueryDescriptor {
         message_timestamp: now,
         filter: Some(QueryFilter {
@@ -78,7 +86,7 @@ pub(crate) async fn query_local_module(
     };
     let message = sign_generic_descriptor(signer, owner_did, &descriptor, phase).await?;
     let response = processor
-        .process(owner_did, message, None)
+        .process(owner_did, message.clone(), None)
         .await
         .map_err(|error| {
             module_error(
@@ -111,7 +119,10 @@ pub(crate) async fn query_local_module(
         ));
     };
     let Some(entry) = query.entries.unwrap_or_default().into_iter().next() else {
-        return Ok(None);
+        return Ok(LocalModuleQuery {
+            message,
+            entry: None,
+        });
     };
     let Descriptor::Modules(modules) = &entry.descriptor else {
         return Err(module_error(
@@ -146,7 +157,7 @@ pub(crate) async fn query_local_module(
             },
         ));
     }
-    let message = serde_json::to_value(&entry).map_err(|error| {
+    let entry_message = serde_json::to_value(&entry).map_err(|error| {
         module_error(
             phase,
             ConnectApprovalErrorKind::ModuleLookupFailed {
@@ -156,8 +167,11 @@ pub(crate) async fn query_local_module(
             },
         )
     })?;
-    Ok(Some(LocalModuleEntry {
-        definition: configure.definition.clone(),
+    Ok(LocalModuleQuery {
         message,
-    }))
+        entry: Some(LocalModuleEntry {
+            definition: configure.definition.clone(),
+            message: entry_message,
+        }),
+    })
 }

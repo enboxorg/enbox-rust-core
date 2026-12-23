@@ -6,6 +6,7 @@ mod delegate;
 mod fanout;
 mod modules;
 mod plan;
+mod prepare;
 
 pub use self::checks::{
     create_connect_session_metadata, is_canonical_http_origin, resolve_session_ttl_seconds,
@@ -22,6 +23,9 @@ pub(crate) use self::modules::query_local_module;
 pub(crate) use self::plan::{
     order_permission_requests_by_uses_dependencies, resolve_connect_module_preparation_plan,
     ConnectModulePreparationPlan,
+};
+pub(crate) use self::prepare::{
+    prepare_connect_modules, prepare_module, PrepareModuleParams, PrepareModulesParams,
 };
 
 use crate::connect::error::ConnectError;
@@ -128,6 +132,26 @@ pub enum ConnectApprovalErrorKind {
     },
     #[error("key derivation failed: {detail}")]
     KeyDerivationFailed { detail: String },
+    #[error("could not verify module '{module_uri}' on {endpoint}: {detail}")]
+    ModuleVerificationFailed {
+        module_uri: String,
+        endpoint: String,
+        detail: String,
+    },
+    #[error("module '{module_uri}' conflicts on {endpoint}: {detail}")]
+    ModuleEndpointConflict {
+        module_uri: String,
+        endpoint: String,
+        detail: String,
+    },
+    #[error("could not configure module '{module_uri}' locally ({code}): {detail}")]
+    LocalModuleConfigureFailed {
+        module_uri: String,
+        code: i32,
+        detail: String,
+    },
+    #[error("module '{module_uri}' did not converge: {detail}")]
+    ModuleNotConverged { module_uri: String, detail: String },
 }
 
 impl ConnectApprovalErrorKind {
@@ -158,6 +182,10 @@ impl ConnectApprovalErrorKind {
             Self::InstalledDependencyInvalid { .. } => "installed_dependency_invalid",
             Self::RoleAudienceEncryption { .. } => "role_audience_encryption_unsupported",
             Self::KeyDerivationFailed { .. } => "key_derivation_failed",
+            Self::ModuleVerificationFailed { .. } => "module_verification_failed",
+            Self::ModuleEndpointConflict { .. } => "module_endpoint_conflict",
+            Self::LocalModuleConfigureFailed { .. } => "local_module_configure_failed",
+            Self::ModuleNotConverged { .. } => "module_not_converged",
         }
     }
 }
