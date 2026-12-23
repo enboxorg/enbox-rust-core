@@ -5,9 +5,11 @@
 //! redirect) and pass channel keys and an explicit `now_unix_seconds` where
 //! time matters.
 
+pub mod envelope;
 pub mod error;
 pub mod jwe;
 pub mod jwt;
+pub mod provider;
 pub mod types;
 
 pub use error::{ConnectError, ConnectResult};
