@@ -400,17 +400,17 @@ where
     let installed = endpoint
         .query_module(&tenant_did.uri, &definition.module)
         .await?;
-    let requires_encryption = definition.requires_encryption();
+    let requires_key_agreement = definition.requires_key_agreement();
     if let Some(installed) = installed {
         return Ok(ModuleInstallResult {
             module: definition.module,
             installed: false,
-            encryption_active: requires_encryption && installed.has_encryption(),
+            encryption_active: requires_key_agreement && installed.has_encryption(),
         });
     }
 
-    let encryption_active = requires_encryption;
-    let definition = if requires_encryption {
+    let encryption_active = requires_key_agreement;
+    let definition = if requires_key_agreement {
         inject_module_encryption(&definition, key_manager, tenant_did).await?
     } else {
         definition
@@ -825,6 +825,37 @@ mod tests {
                 .public_key_jwk,
             expected_child
         );
+    }
+
+    #[tokio::test]
+    async fn plaintext_role_module_install_gains_owner_keys() {
+        // Covers: ENBOX-ENC-002
+        let (agent_did, key_manager) = agent_did_with_keys().await;
+        let endpoint = MemoryModuleEndpoint::default();
+        let mut definition = encrypted_module();
+        definition
+            .types
+            .get_mut("note")
+            .unwrap()
+            .encryption_required = None;
+        definition.structure.get_mut("note").unwrap().role = Some(true);
+
+        let result = install_module_if_needed(&endpoint, &key_manager, &agent_did, definition)
+            .await
+            .unwrap();
+        assert!(result.installed);
+        assert!(result.encryption_active);
+        let installed = endpoint
+            .module(&agent_did.uri, "https://module.example/notes")
+            .unwrap()
+            .expect("installed module");
+        assert!(installed.key_agreement.is_some());
+        assert!(installed
+            .structure
+            .get("note")
+            .unwrap()
+            .key_agreement
+            .is_some());
     }
 
     #[tokio::test]
