@@ -34,6 +34,17 @@ pub(crate) enum ModuleSetupStatus {
     Upgrade,
 }
 
+impl ModuleSetupStatus {
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            Self::Configured => "configured",
+            Self::Conflict => "conflict",
+            Self::Install => "install",
+            Self::Upgrade => "upgrade",
+        }
+    }
+}
+
 /// Resolved state of installed encryption keys against owner-derived keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum EncryptionKeyState {
@@ -54,9 +65,10 @@ fn planning_error(kind: ConnectApprovalErrorKind) -> super::ConnectApprovalError
     module_error(ConnectApprovalPhase::Planning, kind)
 }
 
-fn conflict_error(
+pub(crate) fn module_conflict_error(
     installed: Option<&Definition>,
     requested: &Definition,
+    phase: ConnectApprovalPhase,
 ) -> super::ConnectApprovalError {
     let message = get_module_setup_conflict_message(installed, requested);
     let kind = match installed {
@@ -71,7 +83,7 @@ fn conflict_error(
             detail: message,
         },
     };
-    planning_error(kind)
+    module_error(phase, kind)
 }
 
 /// Whether the requested URI is already in normalized URL form.
@@ -364,6 +376,7 @@ struct PlanResolver<'a> {
 }
 
 impl<'a> PlanResolver<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         processor: &'a dyn StoreDwnProcessor,
         signer: &'a dyn StoreDwnSigner,
@@ -407,7 +420,7 @@ impl<'a> PlanResolver<'a> {
         if let Some(cached) = self.installed.lock().unwrap().get(uri).cloned() {
             return Ok(cached);
         }
-        let entry = query_local_module(
+        let query = query_local_module(
             self.processor,
             self.signer,
             &self.owner.uri,
@@ -416,7 +429,7 @@ impl<'a> PlanResolver<'a> {
             ConnectApprovalPhase::Planning,
         )
         .await?;
-        let definition = entry.map(|entry| entry.definition);
+        let definition = query.entry.map(|entry| entry.definition);
         self.installed
             .lock()
             .unwrap()
@@ -496,7 +509,11 @@ impl<'a> PlanResolver<'a> {
             )
             .await?;
         if status == ModuleSetupStatus::Conflict && !override_allowed {
-            return Err(conflict_error(installed_definition.as_ref(), &definition));
+            return Err(module_conflict_error(
+                installed_definition.as_ref(),
+                &definition,
+                ConnectApprovalPhase::Planning,
+            ));
         }
         Ok(Some(definition))
     }

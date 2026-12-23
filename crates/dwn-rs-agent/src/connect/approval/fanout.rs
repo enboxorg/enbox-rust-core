@@ -371,8 +371,10 @@ mod tests {
         Hang,
     }
 
+    type Script = Arc<dyn Fn(&str, usize) -> Action + Send + Sync>;
+
     struct FakeTransport {
-        script: Arc<dyn Fn(&str, usize) -> Action + Send + Sync>,
+        script: Script,
         calls: Arc<Mutex<Vec<(String, usize)>>>,
     }
 

@@ -481,7 +481,7 @@ pub async fn inject_module_encryption<K>(
     tenant_did: &PortableDid,
 ) -> AgentIdentityResult<Definition>
 where
-    K: AgentKeyManager,
+    K: AgentKeyManager + ?Sized,
 {
     let mut clone = definition.clone();
     let root_key_id = key_agreement_root_key_id(
