@@ -1,0 +1,11 @@
+//! Connect v2 kernel: wire types, the signed `XC20P` envelope, EdDSA
+//! `did:jwk` JWTs, pre-approval SAS, and wallet URIs.
+//!
+//! The kernel is transport-independent: callers own delivery (relay, popup,
+//! redirect) and pass channel keys and an explicit `now_unix_seconds` where
+//! time matters.
+
+pub mod error;
+pub mod jwe;
+
+pub use error::{ConnectError, ConnectResult};
