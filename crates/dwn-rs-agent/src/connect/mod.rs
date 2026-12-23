@@ -5,6 +5,7 @@
 //! redirect) and pass channel keys and an explicit `now_unix_seconds` where
 //! time matters.
 
+pub mod approval;
 pub mod envelope;
 pub mod error;
 pub mod jwe;
