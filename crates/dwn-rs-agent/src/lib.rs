@@ -85,6 +85,7 @@
 
 pub mod agent;
 pub mod auth;
+pub mod connect;
 pub mod delegate_decryption;
 pub mod dwn;
 pub mod grant_keys;
