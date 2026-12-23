@@ -7,5 +7,6 @@
 
 pub mod error;
 pub mod jwe;
+pub mod types;
 
 pub use error::{ConnectError, ConnectResult};
