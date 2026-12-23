@@ -123,8 +123,8 @@ impl X25519PrivateJwk {
         decode_canonical_32(&self.x).expect("validated at construction")
     }
 
-    pub fn d_bytes(&self) -> [u8; KEY_BYTE_LENGTH] {
-        self.d.as_slice().try_into().expect("32-byte private key")
+    pub fn d_bytes(&self) -> Zeroizing<[u8; KEY_BYTE_LENGTH]> {
+        Zeroizing::new(self.d.as_slice().try_into().expect("32-byte private key"))
     }
 
     pub fn to_public(&self) -> X25519PublicJwk {
