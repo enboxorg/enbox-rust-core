@@ -309,6 +309,13 @@ pub struct CrossModuleRef<'a> {
 }
 
 pub fn validate_definition(definition: &Definition) -> Result<(), ModuleDefinitionError> {
+    validate_definition_with_options(definition, true)
+}
+
+pub fn validate_definition_with_options(
+    definition: &Definition,
+    require_key_agreement: bool,
+) -> Result<(), ModuleDefinitionError> {
     validate_normalized_module_url(&definition.module)?;
 
     for (type_name, module_type) in &definition.types {
@@ -326,7 +333,7 @@ pub fn validate_definition(definition: &Definition) -> Result<(), ModuleDefiniti
         validate_uses(uses, &definition.module)?;
     }
 
-    validate_structure(definition)
+    validate_structure(definition, require_key_agreement)
 }
 
 impl Definition {
@@ -489,8 +496,14 @@ fn validate_uses(
     Ok(())
 }
 
-fn validate_structure(definition: &Definition) -> Result<(), ModuleDefinitionError> {
-    if definition.requires_encryption() && definition.key_agreement.is_none() {
+fn validate_structure(
+    definition: &Definition,
+    require_key_agreement: bool,
+) -> Result<(), ModuleDefinitionError> {
+    if require_key_agreement
+        && definition.requires_encryption()
+        && definition.key_agreement.is_none()
+    {
         return Err(module_error(
             "ModulesConfigureMissingTopLevelKeyAgreement",
             format!(
@@ -514,6 +527,7 @@ fn validate_structure(definition: &Definition) -> Result<(), ModuleDefinitionErr
         definition.uses.as_ref(),
         &definition.types,
         &definition.structure,
+        require_key_agreement,
     )
 }
 
@@ -596,6 +610,7 @@ fn validate_rule_map(
     uses: Option<&BTreeMap<String, String>>,
     types: &BTreeMap<String, Type>,
     root_structure: &BTreeMap<String, RuleSet>,
+    require_key_agreement: bool,
 ) -> Result<(), ModuleDefinitionError> {
     for (record_type, rule_set) in rules {
         if rule_set.reference.is_none()
@@ -612,7 +627,15 @@ fn validate_rule_map(
         }
 
         let child_path = child_module_path(module_path, record_type);
-        validate_rule_set(&child_path, rule_set, roles, uses, types, root_structure)?;
+        validate_rule_set(
+            &child_path,
+            rule_set,
+            roles,
+            uses,
+            types,
+            root_structure,
+            require_key_agreement,
+        )?;
         validate_rule_map(
             &child_path,
             &rule_set.rules,
@@ -621,6 +644,7 @@ fn validate_rule_map(
             uses,
             types,
             root_structure,
+            require_key_agreement,
         )?;
     }
 
@@ -634,6 +658,7 @@ fn validate_rule_set(
     uses: Option<&BTreeMap<String, String>>,
     types: &BTreeMap<String, Type>,
     root_structure: &BTreeMap<String, RuleSet>,
+    require_key_agreement: bool,
 ) -> Result<(), ModuleDefinitionError> {
     if rule_set.reference.is_some() {
         if module_path.contains('/') {
@@ -680,7 +705,13 @@ fn validate_rule_set(
 
     validate_actions(module_path, &rule_set.actions, roles, uses, root_structure)?;
     validate_role_record_issuance(module_path, rule_set)?;
-    validate_encrypted_path(module_path, rule_set, types, root_structure)?;
+    validate_encrypted_path(
+        module_path,
+        rule_set,
+        types,
+        root_structure,
+        require_key_agreement,
+    )?;
 
     Ok(())
 }
@@ -704,6 +735,7 @@ fn validate_encrypted_path(
     rule_set: &RuleSet,
     types: &BTreeMap<String, Type>,
     root_structure: &BTreeMap<String, RuleSet>,
+    require_key_agreement: bool,
 ) -> Result<(), ModuleDefinitionError> {
     if module_path.is_empty() || rule_set.reference.is_some() {
         return Ok(());
@@ -727,7 +759,7 @@ fn validate_encrypted_path(
         return Ok(());
     }
 
-    if rule_set.key_agreement.is_none() {
+    if require_key_agreement && rule_set.key_agreement.is_none() {
         return Err(module_error(
             "ModulesConfigureMissingEncryptedPathKeyAgreement",
             format!("Encrypted module path '{module_path}' has no $keyAgreement."),
@@ -754,7 +786,8 @@ fn validate_encrypted_path(
             continue;
         }
         // Composed and attached paths defer role key resolution to the graph.
-        if parse_cross_module_ref(&role.role).is_some()
+        if !require_key_agreement
+            || parse_cross_module_ref(&role.role).is_some()
             || path_starts_at_reference(module_path, root_structure)
             || path_starts_at_reference(&role.role, root_structure)
         {
@@ -1283,6 +1316,20 @@ mod tests {
         assert_eq!(position.module_path, "post");
         assert!(definition.ref_position("post/comment").is_none());
         assert!(definition.ref_position("missing").is_none());
+    }
+
+    #[test]
+    fn authored_encrypted_definition_passes_without_key_agreement_requirement() {
+        let definition = note_definition(false, true);
+        assert!(validate_definition(&definition).is_err());
+        assert!(validate_definition_with_options(&definition, false).is_ok());
+        let mut anyone_read = note_definition(false, true);
+        anyone_read.structure.get_mut("note").unwrap().actions = vec![Action::Who(ActionWho {
+            who: Who::Anyone,
+            can: vec![Can::Read],
+            of: None,
+        })];
+        assert!(validate_definition_with_options(&anyone_read, false).is_err());
     }
 
     // Covers: DWN-PROTO-001
