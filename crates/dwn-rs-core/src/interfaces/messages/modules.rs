@@ -1330,6 +1330,10 @@ mod tests {
             of: None,
         })];
         assert!(validate_definition_with_options(&anyone_read, false).is_err());
+        // An encrypted role path stays rejected even without key agreement.
+        let mut encrypted_role = note_definition(false, true);
+        encrypted_role.structure.get_mut("note").unwrap().role = Some(true);
+        assert!(validate_definition_with_options(&encrypted_role, false).is_err());
     }
 
     // Covers: DWN-PROTO-001
