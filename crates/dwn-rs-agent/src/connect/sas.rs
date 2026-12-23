@@ -222,37 +222,98 @@ fn build_grid(
     picked
 }
 
+/// Evidence that a SAS selection matched the derived symbols for exactly one
+/// request. Only [`VerificationHandshake::verify_selection`] constructs it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedHandshake {
+    state: String,
+    nonce: String,
+    response_key: X25519PublicJwk,
+    wallet_epk: X25519PublicJwk,
+}
+
+impl VerifiedHandshake {
+    pub fn state(&self) -> &str {
+        &self.state
+    }
+
+    pub fn nonce(&self) -> &str {
+        &self.nonce
+    }
+
+    pub fn response_key(&self) -> &X25519PublicJwk {
+        &self.response_key
+    }
+
+    /// The wallet ephemeral public key the app passes to sealing.
+    pub fn wallet_epk(&self) -> &X25519PublicJwk {
+        &self.wallet_epk
+    }
+
+    /// Whether this evidence was obtained for `request`'s state, nonce and
+    /// response key.
+    pub fn matches_request(&self, request: &ConnectRequest) -> bool {
+        self.state == request.state
+            && self.nonce == request.nonce
+            && self.response_key == request.response_key
+    }
+}
+
 /// Wallet-side pre-approval verification handshake state. The ephemeral
 /// private key is discarded after deriving the symbols; verification is
 /// strictly single-use.
 pub struct VerificationHandshake {
-    pub wallet_epk: X25519PublicJwk,
-    pub symbols: [VerificationSymbol; CONNECT_VERIFICATION_SYMBOL_COUNT],
-    pub grid: Vec<VerificationSymbol>,
+    wallet_epk: X25519PublicJwk,
+    state: String,
+    nonce: String,
+    response_key: X25519PublicJwk,
+    symbols: [VerificationSymbol; CONNECT_VERIFICATION_SYMBOL_COUNT],
+    grid: Vec<VerificationSymbol>,
     attempt_consumed: bool,
 }
 
 impl VerificationHandshake {
-    /// Returns whether the unordered selection of 3 tile IDs matches the
-    /// targets exactly. Single-use: every later call returns `false`.
-    pub fn verify_selection(&mut self, selected_ids: &[u8]) -> bool {
+    pub fn wallet_epk(&self) -> &X25519PublicJwk {
+        &self.wallet_epk
+    }
+
+    pub fn symbols(&self) -> &[VerificationSymbol; CONNECT_VERIFICATION_SYMBOL_COUNT] {
+        &self.symbols
+    }
+
+    pub fn grid(&self) -> &[VerificationSymbol] {
+        &self.grid
+    }
+
+    /// Returns bound evidence when the unordered selection of 3 tile IDs
+    /// matches the targets exactly. Single-use: every later call fails, and a
+    /// failed attempt also consumes the handshake.
+    pub fn verify_selection(&mut self, selected_ids: &[u8]) -> ConnectResult<VerifiedHandshake> {
         if self.attempt_consumed {
-            return false;
+            return Err(ConnectError::SasVerificationFailed);
         }
         self.attempt_consumed = true;
         if selected_ids.len() != CONNECT_VERIFICATION_SYMBOL_COUNT {
-            return false;
+            return Err(ConnectError::SasVerificationFailed);
         }
         let mut selected: [u8; CONNECT_VERIFICATION_SYMBOL_COUNT] =
             selected_ids.try_into().expect("length checked above");
         selected.sort_unstable();
         if selected.windows(2).any(|pair| pair[0] == pair[1]) || selected.iter().any(|id| *id >= 64)
         {
-            return false;
+            return Err(ConnectError::SasVerificationFailed);
         }
         let mut targets: Vec<u8> = self.symbols.iter().map(|symbol| symbol.id).collect();
         targets.sort_unstable();
-        selected == targets.as_slice()
+        if selected != targets.as_slice() {
+            return Err(ConnectError::SasVerificationFailed);
+        }
+        Ok(VerifiedHandshake {
+            state: self.state.clone(),
+            nonce: self.nonce.clone(),
+            response_key: self.response_key.clone(),
+            wallet_epk: self.wallet_epk.clone(),
+        })
     }
 }
 
@@ -278,6 +339,9 @@ pub fn create_verification_handshake(
     let grid = build_grid(symbols);
     Ok(VerificationHandshake {
         wallet_epk,
+        state: request.state.clone(),
+        nonce: request.nonce.clone(),
+        response_key: request.response_key.clone(),
         symbols,
         grid,
         attempt_consumed: false,
@@ -406,11 +470,11 @@ mod tests {
         .unwrap();
         let mut handshake =
             create_verification_handshake(&request, "header..iv.ciphertext.tag").unwrap();
-        assert_eq!(handshake.grid.len(), 9);
+        assert_eq!(handshake.grid().len(), 9);
         let grid_ids: std::collections::BTreeSet<u8> =
-            handshake.grid.iter().map(|symbol| symbol.id).collect();
+            handshake.grid().iter().map(|symbol| symbol.id).collect();
         assert_eq!(grid_ids.len(), 9);
-        for target in handshake.symbols {
+        for target in handshake.symbols() {
             assert!(grid_ids.contains(&target.id));
         }
         // The app side derives the same symbols from the published epk.
@@ -420,26 +484,68 @@ mod tests {
             state: &request.state,
             nonce: &request.nonce,
             response_key: &request.response_key,
-            wallet_epk: &handshake.wallet_epk,
+            wallet_epk: handshake.wallet_epk(),
         })
         .unwrap();
-        assert_eq!(app_symbols, handshake.symbols);
-        // Unordered match passes once; any second call fails.
+        assert_eq!(&app_symbols, handshake.symbols());
+        // Unordered match passes once and yields evidence bound to this
+        // request; any second call fails.
         let mut selection: Vec<u8> = ids(app_symbols);
         selection.reverse();
-        assert!(handshake.verify_selection(&selection));
-        assert!(!handshake.verify_selection(&ids(app_symbols)));
+        let evidence = handshake
+            .verify_selection(&selection)
+            .expect("matching selection yields evidence");
+        assert_eq!(evidence.state(), request.state);
+        assert_eq!(evidence.nonce(), request.nonce);
+        assert_eq!(evidence.response_key(), &request.response_key);
+        assert_eq!(evidence.wallet_epk(), handshake.wallet_epk());
+        assert!(evidence.matches_request(&request));
+        assert_eq!(
+            handshake.verify_selection(&ids(app_symbols)),
+            Err(ConnectError::SasVerificationFailed)
+        );
         // A failed attempt also consumes the single try.
         let mut second =
             create_verification_handshake(&request, "header..iv.ciphertext.tag").unwrap();
         let decoy = second
-            .grid
+            .grid()
             .iter()
-            .find(|item| !second.symbols.iter().any(|s| s.id == item.id))
+            .find(|item| !second.symbols().iter().any(|s| s.id == item.id))
             .unwrap()
             .id;
-        assert!(!second.verify_selection(&[second.symbols[0].id, second.symbols[1].id, decoy]));
-        assert!(!second.verify_selection(&ids(second.symbols)));
+        let symbols = *second.symbols();
+        assert_eq!(
+            second.verify_selection(&[symbols[0].id, symbols[1].id, decoy]),
+            Err(ConnectError::SasVerificationFailed)
+        );
+        assert_eq!(
+            second.verify_selection(&ids(symbols)),
+            Err(ConnectError::SasVerificationFailed)
+        );
+    }
+
+    #[test]
+    fn evidence_does_not_match_another_request() {
+        // Covers: ENBOX-CONNECT-003
+        let (app, _, _) = keys();
+        let request: ConnectRequest = serde_json::from_value(json!({ "clientDid": "did:jwk:abc", "appName": "SAS Test App", "permissionRequests": [], "supportedDidMethods": ["did:jwk"], "nonce": "nonce-1234567890123456789012", "state": "state-1234567890123456789012", "responseKey": app.to_public().to_value(), "reply": {"mode": "post_message"} })).unwrap();
+        let mut handshake =
+            create_verification_handshake(&request, "header..iv.ciphertext.tag").unwrap();
+        let symbols = *handshake.symbols();
+        let evidence = handshake.verify_selection(&ids(symbols)).unwrap();
+        let wallet_epk = handshake.wallet_epk().clone();
+        assert_eq!(evidence.wallet_epk(), &wallet_epk);
+        for mutate in [
+            (|r: &mut ConnectRequest| r.state = "other-state".to_string())
+                as fn(&mut ConnectRequest),
+            |r: &mut ConnectRequest| r.nonce = "other-nonce".to_string(),
+            |r: &mut ConnectRequest| r.response_key = keys().2.to_public(),
+        ] {
+            let mut other = request.clone();
+            mutate(&mut other);
+            assert!(!evidence.matches_request(&other));
+        }
+        assert!(evidence.matches_request(&request));
     }
 
     #[test]
@@ -483,7 +589,11 @@ mod tests {
         ] {
             let mut handshake =
                 create_verification_handshake(&request, "header..iv.ciphertext.tag").unwrap();
-            assert!(!handshake.verify_selection(&selection), "{selection:?}");
+            assert_eq!(
+                handshake.verify_selection(&selection),
+                Err(ConnectError::SasVerificationFailed),
+                "{selection:?}"
+            );
         }
     }
 }
