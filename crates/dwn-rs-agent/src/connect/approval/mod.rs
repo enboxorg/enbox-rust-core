@@ -2,12 +2,14 @@
 //! minting, module preparation, grant fan-out, and the approval operation.
 
 mod checks;
+mod delegate;
 
 pub use self::checks::{
     create_connect_session_metadata, is_canonical_http_origin, resolve_session_ttl_seconds,
     validate_approval_request, CheckedApproval, CONNECT_SESSION_DEFAULT_TTL_SECONDS,
     CONNECT_SESSION_MAX_TTL_SECONDS,
 };
+pub use self::delegate::MintedConnectDelegate;
 
 use crate::connect::error::ConnectError;
 
@@ -84,6 +86,8 @@ pub enum ConnectApprovalErrorKind {
     DuplicateModuleUri(String),
     #[error("module '{0}' must not carry requester-supplied $keyAgreement")]
     RequesterKeyAgreement(String),
+    #[error("delegate minting failed: {detail}")]
+    DelegateMintFailed { detail: String },
 }
 
 impl ConnectApprovalErrorKind {
@@ -103,6 +107,7 @@ impl ConnectApprovalErrorKind {
             Self::InvalidDelegateDid => "invalid_delegate_did",
             Self::DuplicateModuleUri(_) => "duplicate_module_uri",
             Self::RequesterKeyAgreement(_) => "requester_key_agreement",
+            Self::DelegateMintFailed { .. } => "delegate_mint_failed",
         }
     }
 }
