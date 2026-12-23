@@ -177,12 +177,29 @@ pub fn create_connect_session_metadata(
     }
 }
 
-fn definition_has_key_agreement(definition: &Definition) -> bool {
+pub(crate) fn definition_has_key_agreement(definition: &Definition) -> bool {
     definition.key_agreement.is_some()
         || definition
             .structure
             .values()
             .any(rule_set_has_key_agreement)
+}
+
+/// Whether a permission request needs grant-key delivery: the module requires
+/// key agreement and one of its scopes is a `Records.Read`.
+pub(crate) fn module_request_requires_grant_keys(
+    request: &crate::connect::types::ConnectPermissionRequest,
+) -> bool {
+    request.module_definition.requires_key_agreement()
+        && request.permission_scopes.iter().any(|scope| {
+            matches!(
+                scope,
+                PermissionScope::Records(dwn_rs_core::permissions::RecordsScope {
+                    method: dwn_rs_core::permissions::RecordsMethod::Read,
+                    ..
+                })
+            )
+        })
 }
 
 fn rule_set_has_key_agreement(rule_set: &RuleSet) -> bool {
