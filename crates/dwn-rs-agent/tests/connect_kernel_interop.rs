@@ -131,11 +131,20 @@ fn ts_responses_open_in_rust() {
         ),
         Err(ConnectError::HeaderMismatch("apv"))
     );
-    // The sealed delegate DID is carried as the redacting secret type.
+    // The sealed delegate DID is carried as the redacting secret type: the
+    // actual private `d` coordinate never appears in Debug output.
     let sealed = opened
         .delegate_portable_did
         .expect("direct_post carries delegatePortableDid");
-    assert!(format!("{sealed:?}").contains("redacted"));
+    let private_d = direct["response"]["delegatePortableDid"]["privateKeys"][0]["d"]
+        .as_str()
+        .expect("fixture carries a private key");
+    let debug = format!("{sealed:?}");
+    assert!(
+        !debug.contains(private_d),
+        "Debug leaked the private key: {debug}"
+    );
+    assert!(debug.contains("redacted"));
 
     let redirect = &fixture["vectors"]["redirectResponse"];
     let secret = key32(&inputs["responseSecret"]);
@@ -276,7 +285,7 @@ fn expected_response(request: &ConnectRequest, provider_did: &str, with_portable
 ///
 /// Run with `BLESS_CONNECT_FIXTURES=1` to regenerate; otherwise the
 /// checked-in blob must open in Rust, and under bun against `@enbox/connect`.
-// Covers: ENBOX-CONNECT-001, ENBOX-CONNECT-002, ENBOX-CONNECT-013
+// Covers: ENBOX-CONNECT-001, ENBOX-CONNECT-002
 #[test]
 fn rust_connect_vectors_for_ts_consumer() {
     let client_signer = JwtSigner::from_seed([5u8; 32]);
@@ -444,4 +453,52 @@ fn rust_connect_vectors_for_ts_consumer() {
     check_response("directPostResponse", Some(&checked_handshake), None);
     check_response("redirectResponse", None, Some(&checked_secret));
     check_response("postMessageResponse", None, None);
+
+    // The popup ECDH-ES request also reopens in Rust.
+    let checked_wallet_private = private_key(&inputs["walletPopupPrivateKey"]);
+    let popup = &checked_in["vectors"]["ecdhEsRequest"];
+    let opened_popup = open_request(
+        popup["jwe"].as_str().unwrap(),
+        &ConnectRequestDecryption::EcdhEs {
+            recipient_private_key: &checked_wallet_private,
+            wallet_origin: inputs["walletOrigin"].as_str().unwrap(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&opened_popup).unwrap(),
+        popup["request"]
+    );
+}
+
+// Covers: ENBOX-CONNECT-002
+#[test]
+fn injected_apv_on_post_message_response_is_rejected() {
+    let blob: Value =
+        serde_json::from_str(&std::fs::read_to_string(RUST_BLOB_PATH).unwrap()).unwrap();
+    let inputs = &blob["inputs"];
+    let response: ConnectResponse =
+        serde_json::from_value(blob["vectors"]["postMessageResponse"]["response"].clone()).unwrap();
+    let app_private = private_key(&inputs["appResponsePrivateKey"]);
+    let handshake: X25519PublicJwk =
+        serde_json::from_value(inputs["handshakeKey"].clone()).unwrap();
+    let signer = JwtSigner::from_seed([9u8; 32]);
+    let forged = dwn_rs_agent::connect::envelope::seal_response(
+        &response,
+        &signer,
+        &app_private.to_public(),
+        Some(&handshake),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        open_response(
+            &forged,
+            &app_private,
+            &expected_for(&blob["vectors"]["postMessageResponse"]["response"], None),
+            None,
+            NOW,
+        ),
+        Err(ConnectError::HeaderMismatch("apv"))
+    );
 }

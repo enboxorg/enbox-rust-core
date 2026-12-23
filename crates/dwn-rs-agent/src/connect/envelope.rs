@@ -128,6 +128,98 @@ pub fn seal_request(
     }
 }
 
+/// Raw-payload checks that typed deserialization cannot express: explicit
+/// `null` where an optional field is absent-or-typed, any `authentication`
+/// key at all (even `null` or malformed), and the strict top-level key set
+/// plus reserved `$encryption` namespace on each raw `moduleDefinition`.
+fn check_raw_request_payload(payload: &Value) -> ConnectResult<()> {
+    if payload.get("authentication").is_some() {
+        return Err(ConnectError::UnsupportedAuthentication);
+    }
+    if payload.get("requestType").and_then(Value::as_str) == Some("authenticate") {
+        return Err(ConnectError::UnsupportedAuthentication);
+    }
+    for field in [
+        "appIcon",
+        "applicationId",
+        "clientMetadata",
+        "requestedSessionTtlSeconds",
+        "delegateDid",
+        "requestType",
+        "expectedProviderDid",
+    ] {
+        if payload.get(field).is_some_and(Value::is_null) {
+            return Err(ConnectError::InvalidRequest(match field {
+                "appIcon" => "appIcon must not be null",
+                "applicationId" => "applicationId must not be null",
+                "clientMetadata" => "clientMetadata must not be null",
+                "requestedSessionTtlSeconds" => "requestedSessionTtlSeconds must not be null",
+                "delegateDid" => "delegateDid must not be null",
+                "expectedProviderDid" => "expectedProviderDid must not be null",
+                _ => "requestType must not be null",
+            }));
+        }
+    }
+    const ALLOWED_DEFINITION_KEYS: [&str; 7] = [
+        "module",
+        "published",
+        "types",
+        "structure",
+        "uses",
+        "$keyAgreement",
+        "metadata",
+    ];
+    if let Some(requests) = payload.get("permissionRequests").and_then(Value::as_array) {
+        for permission_request in requests {
+            let Some(definition) = permission_request.get("moduleDefinition") else {
+                continue;
+            };
+            if let Some(object) = definition.as_object() {
+                if object
+                    .keys()
+                    .any(|key| !ALLOWED_DEFINITION_KEYS.contains(&key.as_str()))
+                {
+                    return Err(ConnectError::InvalidModuleDefinition(
+                        "moduleDefinition contains an unknown top-level key".to_string(),
+                    ));
+                }
+            }
+            dwn_rs_core::interfaces::messages::modules::validate_reserved_control_namespace(
+                definition,
+            )
+            .map_err(|error| ConnectError::InvalidModuleDefinition(error.to_string()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Raw-payload checks for responses: any `responseType` key (even `null`)
+/// marks an authentication-only response, never a delegation response.
+fn check_raw_response_payload(payload: &Value) -> ConnectResult<()> {
+    if payload.get("responseType").is_some() {
+        return Err(ConnectError::InvalidResponse(
+            "responseType is not a delegation response",
+        ));
+    }
+    if payload
+        .get("delegatePortableDid")
+        .is_some_and(Value::is_null)
+    {
+        return Err(ConnectError::InvalidResponse(
+            "delegatePortableDid must not be null",
+        ));
+    }
+    if payload
+        .get("authenticationProof")
+        .is_some_and(Value::is_null)
+    {
+        return Err(ConnectError::InvalidResponse(
+            "authenticationProof must not be null",
+        ));
+    }
+    Ok(())
+}
+
 /// Opens a sealed connect request: decrypts with the channel-pinned
 /// allow-list, checks header/origin binding, verifies the JWT, validates
 /// the request shape, and checks `signer == clientDid`.
@@ -135,9 +227,11 @@ pub fn open_request(
     jwe: &str,
     decryption: &ConnectRequestDecryption<'_>,
 ) -> ConnectResult<ConnectRequest> {
-    let (plaintext, header) = match decryption {
+    let (plaintext, header, wallet_origin) = match decryption {
         ConnectRequestDecryption::Dir { request_key } => {
-            decrypt_compact(jwe, &JweDecryptKey::Dir(request_key), &[ALG_DIR])?
+            let (plaintext, header) =
+                decrypt_compact(jwe, &JweDecryptKey::Dir(request_key), &[ALG_DIR])?;
+            (plaintext, header, None)
         }
         ConnectRequestDecryption::EcdhEs {
             recipient_private_key,
@@ -151,18 +245,21 @@ pub fn open_request(
                 },
                 &[ALG_ECDH_ES],
             )?;
-            if header.get("apv").and_then(Value::as_str)
-                != Some(b64u_encode(wallet_origin.as_bytes()).as_str())
-            {
-                return Err(ConnectError::HeaderMismatch("apv"));
-            }
-            (plaintext, header)
+            (plaintext, header, Some(*wallet_origin))
         }
     };
     assert_envelope_header(&header, CONNECT_REQUEST_JWE_TYP)?;
+    if let Some(wallet_origin) = wallet_origin {
+        if header.get("apv").and_then(Value::as_str)
+            != Some(b64u_encode(wallet_origin.as_bytes()).as_str())
+        {
+            return Err(ConnectError::HeaderMismatch("apv"));
+        }
+    }
     let jwt = std::str::from_utf8(&plaintext)
         .map_err(|_| ConnectError::MalformedJwt("payload must be UTF-8"))?;
     let verified = verify_jwt(jwt)?;
+    check_raw_request_payload(&verified.payload)?;
     let request: ConnectRequest = serde_json::from_value(verified.payload).map_err(|_| {
         ConnectError::InvalidRequest("payload does not match the ConnectRequest shape")
     })?;
@@ -257,9 +354,11 @@ pub fn open_response(
             }
         }
     }
+    let plaintext = zeroize::Zeroizing::new(plaintext);
     let jwt = std::str::from_utf8(&plaintext)
         .map_err(|_| ConnectError::MalformedJwt("payload must be UTF-8"))?;
     let verified = verify_jwt(jwt)?;
+    check_raw_response_payload(&verified.payload)?;
     let response: ConnectResponse = serde_json::from_value(verified.payload).map_err(|_| {
         ConnectError::InvalidResponse("payload does not match the ConnectResponse shape")
     })?;
@@ -281,7 +380,7 @@ pub fn open_response(
     if response.exp <= response.iat {
         return Err(ConnectError::InvalidTimeWindow);
     }
-    if response.iat > now_unix_seconds + CONNECT_RESPONSE_MAX_CLOCK_SKEW_SECONDS {
+    if response.iat > now_unix_seconds.saturating_add(CONNECT_RESPONSE_MAX_CLOCK_SKEW_SECONDS) {
         return Err(ConnectError::IssuedInFuture);
     }
     if now_unix_seconds >= response.exp {
@@ -721,6 +820,19 @@ mod tests {
             ),
             Err(ConnectError::ProviderMismatch)
         );
+        // exp < iat is the same invalid window.
+        let mut bad_window = valid_response(&request);
+        bad_window.exp = bad_window.iat - 1;
+        assert_eq!(
+            open_response(
+                &seal(&bad_window),
+                &response_key_pair(),
+                &expected(&request),
+                None,
+                NOW
+            ),
+            Err(ConnectError::InvalidTimeWindow)
+        );
         // Authentication responses are not delegation responses.
         let mut auth_response = valid_response(&request);
         auth_response.response_type = Some("authentication".to_string());
@@ -732,6 +844,244 @@ mod tests {
                 None,
                 NOW
             ),
+            Err(ConnectError::InvalidResponse(_))
+        ));
+    }
+
+    fn seal_raw(
+        payload: Value,
+        signer: &JwtSigner,
+        mut header: Map<String, Value>,
+        key: &JweEncryptKey<'_>,
+    ) -> String {
+        let jwt = sign_jwt(signer, &payload).unwrap();
+        encrypt_compact(jwt.as_bytes(), &mut header, key).unwrap()
+    }
+
+    fn mutated_request_payload(mutate: impl FnOnce(&mut Value)) -> Value {
+        let mut payload = serde_json::to_value(valid_request()).unwrap();
+        mutate(&mut payload);
+        payload
+    }
+
+    #[test]
+    fn open_request_rejection_matrix() {
+        // Covers: ENBOX-CONNECT-001, ENBOX-CONNECT-013
+        let request = valid_request();
+        let signer = client_signer();
+        let dir_key = [7u8; 32];
+        let open_dir = |jwe: &str| {
+            open_request(
+                jwe,
+                &ConnectRequestDecryption::Dir {
+                    request_key: &dir_key,
+                },
+            )
+        };
+        let payload = serde_json::to_value(&request).unwrap();
+
+        // Header pins: wrong enc, typ, cty.
+        for (field, value) in [("enc", "A256GCM"), ("typ", "other"), ("cty", "other")] {
+            let mut header = base_header(ALG_DIR, CONNECT_REQUEST_JWE_TYP);
+            header.insert(field.to_string(), Value::String(value.to_string()));
+            let jwe = seal_raw(
+                payload.clone(),
+                &signer,
+                header,
+                &JweEncryptKey::Dir(&dir_key),
+            );
+            assert!(open_dir(&jwe).is_err(), "{field}");
+        }
+        // Cross-channel alg: a dir JWE opened on the ECDH-ES channel.
+        let wallet_key = X25519PrivateJwk::from_bytes([0x33u8; 32]);
+        let dir_jwe = seal_raw(
+            payload.clone(),
+            &signer,
+            base_header(ALG_DIR, CONNECT_REQUEST_JWE_TYP),
+            &JweEncryptKey::Dir(&dir_key),
+        );
+        assert!(matches!(
+            open_request(
+                &dir_jwe,
+                &ConnectRequestDecryption::EcdhEs {
+                    recipient_private_key: &wallet_key,
+                    wallet_origin: "https://wallet.example"
+                }
+            ),
+            Err(ConnectError::UnsupportedAlg(_))
+        ));
+        // Non-did:jwk kid and fragment mismatch, validly signed.
+        let bad_kid_signer = JwtSigner::with_kid("did:key:z6Mk#0".to_string(), [5u8; 32]);
+        let jwe = seal_raw(
+            payload.clone(),
+            &bad_kid_signer,
+            base_header(ALG_DIR, CONNECT_REQUEST_JWE_TYP),
+            &JweEncryptKey::Dir(&dir_key),
+        );
+        assert_eq!(open_dir(&jwe), Err(ConnectError::UnsupportedKidMethod));
+        let frag_signer = JwtSigner::with_kid(format!("{}#1", signer.did()), [5u8; 32]);
+        let jwe = seal_raw(
+            payload.clone(),
+            &frag_signer,
+            base_header(ALG_DIR, CONNECT_REQUEST_JWE_TYP),
+            &JweEncryptKey::Dir(&dir_key),
+        );
+        assert_eq!(open_dir(&jwe), Err(ConnectError::KidFragmentMismatch));
+
+        let seal_mutated = |mutate: &dyn Fn(&mut Value)| {
+            let payload = mutated_request_payload(mutate);
+            seal_raw(
+                payload,
+                &signer,
+                base_header(ALG_DIR, CONNECT_REQUEST_JWE_TYP),
+                &JweEncryptKey::Dir(&dir_key),
+            )
+        };
+        // Bad permission scope (selector without module) and bad module URL.
+        let jwe = seal_mutated(&|p: &mut Value| {
+            p["permissionRequests"][0]["permissionScopes"] =
+                json!([{"interface": "Messages", "method": "Read", "modulePath": "note"}]);
+        });
+        assert!(matches!(
+            open_dir(&jwe),
+            Err(ConnectError::InvalidPermissionScope(_)) | Err(ConnectError::InvalidRequest(_))
+        ));
+        let jwe = seal_mutated(&|p: &mut Value| {
+            p["permissionRequests"][0]["moduleDefinition"]["module"] = json!("not a url");
+        });
+        assert!(matches!(
+            open_dir(&jwe),
+            Err(ConnectError::InvalidModuleDefinition(_))
+        ));
+        // Reserved $encryption type and legacy unknown definition key.
+        let jwe = seal_mutated(&|p: &mut Value| {
+            p["permissionRequests"][0]["moduleDefinition"]["types"]["$encryption"] = json!({});
+        });
+        assert!(matches!(
+            open_dir(&jwe),
+            Err(ConnectError::InvalidModuleDefinition(_))
+        ));
+        let jwe = seal_mutated(&|p: &mut Value| {
+            p["permissionRequests"][0]["moduleDefinition"]["structure"]["$encryption"] = json!({});
+        });
+        assert!(matches!(
+            open_dir(&jwe),
+            Err(ConnectError::InvalidModuleDefinition(_))
+        ));
+        let jwe = seal_mutated(&|p: &mut Value| {
+            p["permissionRequests"][0]["moduleDefinition"]["protocol"] =
+                json!("https://example.com/modules/notes");
+        });
+        assert!(matches!(
+            open_dir(&jwe),
+            Err(ConnectError::InvalidModuleDefinition(_))
+        ));
+        // Hybrid authentication, null authentication, malformed authentication.
+        let jwe = seal_mutated(&|p: &mut Value| {
+            p["authentication"] =
+                json!({"version": 1, "audience": "https://identity.example", "challenge": "c"});
+        });
+        assert_eq!(open_dir(&jwe), Err(ConnectError::UnsupportedAuthentication));
+        let jwe = seal_mutated(&|p: &mut Value| {
+            p["authentication"] = Value::Null;
+        });
+        assert_eq!(open_dir(&jwe), Err(ConnectError::UnsupportedAuthentication));
+        let jwe = seal_mutated(&|p: &mut Value| {
+            p["authentication"] = json!({"version": 2});
+        });
+        assert_eq!(open_dir(&jwe), Err(ConnectError::UnsupportedAuthentication));
+        // delegateDid null on a redirect request.
+        let jwe = seal_mutated(&|p: &mut Value| {
+            p["reply"] = json!({"mode": "redirect", "callbackUrl": "https://relay.example/cb", "redirectUri": "https://app.example/return"});
+            p["delegateDid"] = Value::Null;
+        });
+        assert!(matches!(
+            open_dir(&jwe),
+            Err(ConnectError::InvalidRequest(_))
+        ));
+        // Pre-supplied delegateDid on a fresh redirect request.
+        let jwe = seal_mutated(&|p: &mut Value| {
+            p["reply"] = json!({"mode": "redirect", "callbackUrl": "https://relay.example/cb", "redirectUri": "https://app.example/return"});
+            p["delegateDid"] = json!("did:example:delegate");
+        });
+        assert!(matches!(
+            open_dir(&jwe),
+            Err(ConnectError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn open_response_rejection_matrix() {
+        // Covers: ENBOX-CONNECT-002
+        let request = valid_request();
+        let response = valid_response(&request);
+        let signer = JwtSigner::from_seed([9u8; 32]);
+        let payload = serde_json::to_value(&response).unwrap();
+        let recipient = response_key_pair();
+        let peer_x = request.response_key.x_bytes();
+        let ecdh_key = JweEncryptKey::EcdhEs {
+            peer_public_x: &peer_x,
+            response_secret: None,
+        };
+        let open = |jwe: &str, expect: &ExpectedResponse<'_>| {
+            open_response(jwe, &recipient, expect, None, NOW)
+        };
+
+        // Wrong apu header.
+        let mut header = base_header(ALG_ECDH_ES, CONNECT_RESPONSE_JWE_TYP);
+        header.insert(
+            "apu".to_string(),
+            Value::String(b64u_encode(b"other-state")),
+        );
+        let jwe = seal_raw(payload.clone(), &signer, header, &ecdh_key);
+        assert_eq!(
+            open(&jwe, &expected(&request)),
+            Err(ConnectError::HeaderMismatch("apu"))
+        );
+        // Wrong (non-matching) apv when a handshake key is expected.
+        let expected_handshake = X25519PrivateJwk::from_bytes([0x44u8; 32]).to_public();
+        let other_handshake = X25519PrivateJwk::from_bytes([0x45u8; 32]).to_public();
+        let sealed_jwe = seal_response(
+            &response,
+            &signer,
+            &request.response_key,
+            Some(&other_handshake),
+            None,
+        )
+        .unwrap();
+        let mut expect = expected(&request);
+        expect.handshake_key = Some(&expected_handshake);
+        assert_eq!(
+            open(&sealed_jwe, &expect),
+            Err(ConnectError::HeaderMismatch("apv"))
+        );
+        // Wrong alg / enc / typ / cty headers.
+        for (field, value) in [
+            ("alg", "dir"),
+            ("enc", "A256GCM"),
+            ("typ", "other"),
+            ("cty", "other"),
+        ] {
+            let mut header = base_header(ALG_ECDH_ES, CONNECT_RESPONSE_JWE_TYP);
+            header.insert(
+                "apu".to_string(),
+                Value::String(b64u_encode(request.state.as_bytes())),
+            );
+            header.insert(field.to_string(), Value::String(value.to_string()));
+            let jwe = seal_raw(payload.clone(), &signer, header, &ecdh_key);
+            assert!(open(&jwe, &expected(&request)).is_err(), "{field}");
+        }
+        // responseType null is still an authentication response, never delegation.
+        let mut null_type_payload = payload.clone();
+        null_type_payload["responseType"] = Value::Null;
+        let mut header = base_header(ALG_ECDH_ES, CONNECT_RESPONSE_JWE_TYP);
+        header.insert(
+            "apu".to_string(),
+            Value::String(b64u_encode(request.state.as_bytes())),
+        );
+        let jwe = seal_raw(null_type_payload, &signer, header, &ecdh_key);
+        assert!(matches!(
+            open(&jwe, &expected(&request)),
             Err(ConnectError::InvalidResponse(_))
         ));
     }

@@ -14,7 +14,7 @@ use zeroize::Zeroizing;
 pub const CONNECT_DENIED_TOKEN: &str = "DENIED";
 
 const MAX_URL_LENGTH: usize = 2048;
-const LOCAL_HTTP_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
+const LOCAL_HTTP_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "[::1]"];
 
 /// A public X25519 OKP JWK with a canonical 32-byte `x` coordinate.
 #[derive(Clone, PartialEq, Eq)]
@@ -653,6 +653,10 @@ pub fn validate_connect_request(request: &ConnectRequest) -> ConnectResult<()> {
         ));
     }
     for permission_request in &request.permission_requests {
+        permission_request
+            .module_definition
+            .validate_reserved_control_namespace()
+            .map_err(|error| ConnectError::InvalidModuleDefinition(error.to_string()))?;
         validate_definition_with_options(&permission_request.module_definition, false).map_err(
             |error| {
                 ConnectError::InvalidModuleDefinition(format!("{}: {}", error.code, error.message))
@@ -859,5 +863,89 @@ mod tests {
             validate_connect_response(&response),
             Err(ConnectError::InvalidResponse(_))
         ));
+    }
+
+    #[test]
+    fn loopback_hosts_and_safe_origins() {
+        // Covers: ENBOX-CONNECT-001
+        for host in ["localhost", "127.0.0.1", "[::1]"] {
+            assert!(
+                is_safe_connect_origin(&format!("http://{host}:8080")),
+                "{host}"
+            );
+            assert!(
+                validate_callback_url(&format!("http://{host}/cb")).is_ok(),
+                "{host}"
+            );
+            assert!(
+                validate_redirect_uri(&format!("http://{host}/return")).is_ok(),
+                "{host}"
+            );
+        }
+        assert!(is_safe_connect_origin("https://wallet.example"));
+        assert!(!is_safe_connect_origin("http://wallet.example"));
+        assert!(!is_safe_connect_origin("https://wallet.example/connect"));
+        assert!(!is_safe_connect_origin("https://wallet.example:0"));
+    }
+
+    #[test]
+    fn url_rejection_matrix() {
+        for bad in [
+            "https://relay.example/cb#fragment".to_string(),
+            "https://user:pass@relay.example/cb".to_string(),
+            "https://relay.example:0/cb".to_string(),
+            "https://relay.example\\cb".to_string(),
+            "https://relay.example/cb\u{1}".to_string(),
+            "https://relay.example/c b".to_string(),
+            format!("https://relay.example/{}", "a".repeat(2050)),
+            "http://relay.example/cb".to_string(),
+        ] {
+            assert!(validate_callback_url(&bad).is_err(), "{bad:?}");
+        }
+        // Non-canonical redirect URIs: explicit default port and query string.
+        assert!(validate_redirect_uri("https://app.example:443/return").is_err());
+        assert!(validate_redirect_uri("https://app.example/return?open=1").is_err());
+        assert!(validate_redirect_uri("https://APP.example/return").is_err());
+    }
+
+    #[test]
+    fn overlong_relay_state_is_rejected() {
+        let mut request = valid_request();
+        request.state = "a".repeat(257);
+        assert!(matches!(
+            validate_connect_request(&request),
+            Err(ConnectError::InvalidRequest(_))
+        ));
+        request.state = "a".repeat(256);
+        assert!(validate_connect_request(&request).is_ok());
+    }
+
+    #[test]
+    fn debug_output_redacts_secrets() {
+        let signer = crate::connect::jwt::JwtSigner::from_seed([5u8; 32]);
+        let debug = format!("{signer:?}");
+        assert!(!debug.contains(&b64u_encode(&[5u8; 32])));
+        let sealed: SealedDelegateDid = serde_json::from_value(json!({
+            "uri": "did:jwk:abc",
+            "document": {"id": "did:jwk:abc"},
+            "metadata": {},
+            "privateKeys": [{"kty": "OKP", "crv": "Ed25519", "x": "pub", "d": "SECRET-D-VALUE"}]
+        }))
+        .unwrap();
+        let response: ConnectResponse = serde_json::from_value(json!({
+            "providerDid": "did:example:provider",
+            "delegateDid": "did:jwk:abc",
+            "aud": "did:jwk:client",
+            "iat": 100,
+            "exp": 700,
+            "nonce": "n",
+            "state": "s",
+            "delegateGrants": [],
+            "delegatePortableDid": serde_json::to_value(&sealed).unwrap(),
+            "sessionRevocations": []
+        }))
+        .unwrap();
+        let debug = format!("{response:?}");
+        assert!(!debug.contains("SECRET-D-VALUE"), "{debug}");
     }
 }
