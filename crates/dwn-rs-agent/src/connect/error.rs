@@ -74,6 +74,8 @@ pub enum ConnectError {
     DelegateMismatch,
     #[error("SAS derivation failed: {0}")]
     Sas(&'static str),
+    #[error("SAS verification selection did not match")]
+    SasVerificationFailed,
 }
 
 impl ConnectError {
@@ -113,6 +115,7 @@ impl ConnectError {
             Self::ChannelBinding => "channel_binding",
             Self::DelegateMismatch => "delegate_mismatch",
             Self::Sas(_) => "sas_failed",
+            Self::SasVerificationFailed => "sas_verification_failed",
         }
     }
 }
