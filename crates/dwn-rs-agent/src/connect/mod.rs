@@ -10,6 +10,8 @@ pub mod error;
 pub mod jwe;
 pub mod jwt;
 pub mod provider;
+pub mod sas;
 pub mod types;
+pub mod uri;
 
 pub use error::{ConnectError, ConnectResult};
