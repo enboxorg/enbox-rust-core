@@ -4,6 +4,8 @@
 mod checks;
 mod delegate;
 mod fanout;
+mod modules;
+mod plan;
 
 pub use self::checks::{
     create_connect_session_metadata, is_canonical_http_origin, resolve_session_ttl_seconds,
@@ -15,6 +17,11 @@ pub(crate) use self::fanout::{
     fan_out_records, prepare_records, FanOutResult, PreparedRecord, RecordSendOutcome,
     CONNECT_GRANT_BATCH_TIMEOUT, CONNECT_QUORUM_TAIL_GRACE, CONNECT_REQUEST_TIMEOUT,
     CONNECT_REVOCATION_FANOUT_TIMEOUT,
+};
+pub(crate) use self::modules::query_local_module;
+pub(crate) use self::plan::{
+    order_permission_requests_by_uses_dependencies, resolve_connect_module_preparation_plan,
+    ConnectModulePreparationPlan,
 };
 
 use crate::connect::error::ConnectError;
@@ -96,6 +103,31 @@ pub enum ConnectApprovalErrorKind {
     DelegateMintFailed { detail: String },
     #[error("invalid record data: {detail}")]
     InvalidRecord { detail: String },
+    #[error("module '{module_uri}' lookup failed ({code}): {detail}")]
+    ModuleLookupFailed {
+        module_uri: String,
+        code: i32,
+        detail: String,
+    },
+    #[error("could not sign module message: {detail}")]
+    ModuleSigningFailed { detail: String },
+    #[error("module graph for '{module_uri}' is invalid: {detail}")]
+    ModuleGraph { module_uri: String, detail: String },
+    #[error("module '{module_uri}' conflicts: {detail}")]
+    ModuleConflict { module_uri: String, detail: String },
+    #[error("module '{module_uri}' has foreign encryption keys: {detail}")]
+    InstalledKeyConflict { module_uri: String, detail: String },
+    #[error("imported module contracts for '{module_uri}' do not match: {detail}")]
+    ImportedContractMismatch { module_uri: String, detail: String },
+    #[error("installed dependency '{module_uri}' is invalid: {detail}")]
+    InstalledDependencyInvalid { module_uri: String, detail: String },
+    #[error("module '{module_uri}' path '{module_path}' encrypts to a role audience")]
+    RoleAudienceEncryption {
+        module_uri: String,
+        module_path: String,
+    },
+    #[error("key derivation failed: {detail}")]
+    KeyDerivationFailed { detail: String },
 }
 
 impl ConnectApprovalErrorKind {
@@ -117,6 +149,15 @@ impl ConnectApprovalErrorKind {
             Self::RequesterKeyAgreement(_) => "requester_key_agreement",
             Self::DelegateMintFailed { .. } => "delegate_mint_failed",
             Self::InvalidRecord { .. } => "invalid_record",
+            Self::ModuleLookupFailed { .. } => "module_lookup_failed",
+            Self::ModuleSigningFailed { .. } => "module_signing_failed",
+            Self::ModuleGraph { .. } => "module_graph_failed",
+            Self::ModuleConflict { .. } => "module_conflict",
+            Self::InstalledKeyConflict { .. } => "installed_key_conflict",
+            Self::ImportedContractMismatch { .. } => "imported_contract_mismatch",
+            Self::InstalledDependencyInvalid { .. } => "installed_dependency_invalid",
+            Self::RoleAudienceEncryption { .. } => "role_audience_encryption_unsupported",
+            Self::KeyDerivationFailed { .. } => "key_derivation_failed",
         }
     }
 }
