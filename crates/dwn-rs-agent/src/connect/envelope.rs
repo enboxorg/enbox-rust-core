@@ -128,6 +128,54 @@ pub fn seal_request(
     }
 }
 
+/// Strict `moduleDefinition.metadata` validation: an object whose keys are
+/// a subset of `title`/`description`/`agentGuidance`, at least one present,
+/// each a non-whitespace string free of control characters (multiline
+/// whitespace allowed only in `agentGuidance`).
+fn validate_raw_module_metadata(definition: &Map<String, Value>) -> ConnectResult<()> {
+    let Some(metadata) = definition.get("metadata") else {
+        return Ok(());
+    };
+    let invalid = || {
+        ConnectError::InvalidModuleDefinition("moduleDefinition metadata is invalid".to_string())
+    };
+    let Some(object) = metadata.as_object() else {
+        return Err(invalid());
+    };
+    const FIELDS: [&str; 3] = ["title", "description", "agentGuidance"];
+    if object.keys().any(|key| !FIELDS.contains(&key.as_str())) {
+        return Err(invalid());
+    }
+    let mut has_field = false;
+    for field in FIELDS {
+        let Some(value) = object.get(field) else {
+            continue;
+        };
+        has_field = true;
+        let Some(text) = value.as_str() else {
+            return Err(invalid());
+        };
+        if text.trim().is_empty() {
+            return Err(invalid());
+        }
+        let multiline = field == "agentGuidance";
+        let disallowed = text.chars().any(|ch| {
+            if multiline && matches!(ch, '\t' | '\n' | '\r') {
+                return false;
+            }
+            let code = ch as u32;
+            code <= 0x1f || code == 0x7f || (!multiline && (code == 0x2028 || code == 0x2029))
+        });
+        if disallowed {
+            return Err(invalid());
+        }
+    }
+    if !has_field {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 /// Raw-payload checks that typed deserialization cannot express: explicit
 /// `null` where an optional field is absent-or-typed, any `authentication`
 /// key at all (even `null` or malformed), and the strict top-level key set
@@ -183,6 +231,7 @@ fn check_raw_request_payload(payload: &Value) -> ConnectResult<()> {
                         "moduleDefinition contains an unknown top-level key".to_string(),
                     ));
                 }
+                validate_raw_module_metadata(object)?;
             }
             dwn_rs_core::interfaces::messages::modules::validate_reserved_control_namespace(
                 definition,
@@ -237,10 +286,11 @@ pub fn open_request(
             recipient_private_key,
             wallet_origin,
         } => {
+            let recipient_key = recipient_private_key.d_bytes();
             let (plaintext, header) = decrypt_compact(
                 jwe,
                 &JweDecryptKey::EcdhEs {
-                    private_key: &recipient_private_key.d_bytes(),
+                    private_key: &recipient_key,
                     response_secret: None,
                 },
                 &[ALG_ECDH_ES],
@@ -328,10 +378,11 @@ pub fn open_response(
     let validated_secret = response_secret
         .map(|secret| validate_response_secret(secret))
         .transpose()?;
+    let recipient_key = recipient_private_key.d_bytes();
     let (plaintext, header) = decrypt_compact(
         jwe,
         &JweDecryptKey::EcdhEs {
-            private_key: &recipient_private_key.d_bytes(),
+            private_key: &recipient_key,
             response_secret: validated_secret.as_ref(),
         },
         &[ALG_ECDH_ES],
@@ -354,7 +405,6 @@ pub fn open_response(
             }
         }
     }
-    let plaintext = zeroize::Zeroizing::new(plaintext);
     let jwt = std::str::from_utf8(&plaintext)
         .map_err(|_| ConnectError::MalformedJwt("payload must be UTF-8"))?;
     let verified = verify_jwt(jwt)?;
@@ -467,7 +517,7 @@ mod tests {
         let opened =
             open_request(&jwe, &ConnectRequestDecryption::Dir { request_key: &key }).unwrap();
         assert_eq!(opened, request);
-        // Wrong key and wrong channel both fail.
+        // A wrong key fails.
         assert!(open_request(
             &jwe,
             &ConnectRequestDecryption::Dir {
@@ -976,6 +1026,35 @@ mod tests {
             open_dir(&jwe),
             Err(ConnectError::InvalidModuleDefinition(_))
         ));
+        // Valid metadata opens (multiline agentGuidance included).
+        let jwe = seal_mutated(&|p: &mut Value| {
+            p["permissionRequests"][0]["moduleDefinition"]["metadata"] =
+                json!({"title": "Notes", "agentGuidance": "line one\nline two"});
+        });
+        assert!(open_dir(&jwe).is_ok());
+        // Invalid metadata is rejected: non-object, empty, whitespace-only,
+        // control characters, and unknown keys.
+        for metadata in [
+            json!("not-an-object"),
+            json!({}),
+            json!({"title": "   "}),
+            json!({"title": "bad\u{1}title"}),
+            json!({"title": "bad\ntitle"}),
+            json!({"agentGuidance": "bad\u{7f}guidance"}),
+            json!({"bogus": "value"}),
+            json!({"title": 42}),
+        ] {
+            let jwe = seal_mutated(&|p: &mut Value| {
+                p["permissionRequests"][0]["moduleDefinition"]["metadata"] = metadata.clone();
+            });
+            assert!(
+                matches!(
+                    open_dir(&jwe),
+                    Err(ConnectError::InvalidModuleDefinition(_))
+                ),
+                "metadata {metadata}"
+            );
+        }
         // Hybrid authentication, null authentication, malformed authentication.
         let jwe = seal_mutated(&|p: &mut Value| {
             p["authentication"] =

@@ -145,7 +145,7 @@ pub fn derive_verification_symbols(
             "key pair does not match responseKey and walletEpk",
         ));
     };
-    let secret = StaticSecret::from(params.private_key.d_bytes());
+    let secret = StaticSecret::from(*params.private_key.d_bytes());
     let shared = secret.diffie_hellman(&PublicKey::from(peer_public_x));
     if is_all_zero(shared.as_bytes()) {
         return Err(ConnectError::AllZeroSharedSecret);

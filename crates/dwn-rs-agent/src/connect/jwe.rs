@@ -120,10 +120,14 @@ fn derive_cek(
             Some(_) => Err(ConnectError::MalformedJwe("apu/apv must be strings")),
         }
     };
-    let cek = concat_kdf_cek(shared_secret, &party("apu")?, &party("apv")?);
+    let cek = Zeroizing::new(concat_kdf_cek(
+        shared_secret,
+        &party("apu")?,
+        &party("apv")?,
+    ));
     Ok(match response_secret {
         Some(secret) => mix_response_secret(&cek, secret),
-        None => cek,
+        None => *cek,
     })
 }
 
@@ -229,7 +233,7 @@ pub fn decrypt_compact(
     jwe: &str,
     key: &JweDecryptKey<'_>,
     allowed_algs: &[&str],
-) -> ConnectResult<(Vec<u8>, Map<String, Value>)> {
+) -> ConnectResult<(Zeroizing<Vec<u8>>, Map<String, Value>)> {
     let parts: Vec<&str> = jwe.split('.').collect();
     if parts.len() != 5 {
         return Err(ConnectError::MalformedJwe("JWE must have 5 parts"));
@@ -314,7 +318,7 @@ pub fn decrypt_compact(
             },
         )
         .map_err(|_| ConnectError::DecryptionFailed)?;
-    Ok((plaintext, header))
+    Ok((Zeroizing::new(plaintext), header))
 }
 
 #[cfg(test)]
@@ -346,7 +350,7 @@ mod tests {
         let jwe = encrypt_compact(b"hello", &mut header("dir"), &JweEncryptKey::Dir(&key)).unwrap();
         let (plaintext, decoded) =
             decrypt_compact(&jwe, &JweDecryptKey::Dir(&key), &["dir"]).unwrap();
-        assert_eq!(plaintext, b"hello");
+        assert_eq!(plaintext.as_slice(), b"hello");
         assert_eq!(decoded["alg"], "dir");
         // Tampered IV, ciphertext, and tag all fail authentication.
         for index in [2, 3, 4] {
@@ -405,7 +409,7 @@ mod tests {
             &["ECDH-ES"],
         )
         .unwrap();
-        assert_eq!(plaintext, b"sealed");
+        assert_eq!(plaintext.as_slice(), b"sealed");
         assert!(decoded.get("epk").is_some());
         // Wrong or missing response secret cannot open.
         assert!(decrypt_compact(

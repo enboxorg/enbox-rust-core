@@ -58,14 +58,14 @@ pub fn parse_wallet_connect_uri(uri: &str) -> Option<WalletConnectUriParams> {
             }
             "encryption_key" => {
                 if encryption_key.is_none() {
-                    encryption_key = Some(value.into_owned());
+                    encryption_key = Some(Zeroizing::new(value.into_owned()));
                 }
             }
             _ => {}
         }
     }
     let request_uri = request_uri.filter(|value| !value.is_empty())?;
-    let key = decode_canonical_32(&encryption_key?).ok()?;
+    let key = decode_canonical_32(encryption_key.as_deref()?).ok()?;
     Some(WalletConnectUriParams {
         request_uri,
         encryption_key: Zeroizing::new(key),
