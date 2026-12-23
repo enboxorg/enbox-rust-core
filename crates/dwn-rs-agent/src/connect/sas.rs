@@ -5,6 +5,9 @@ use super::error::{ConnectError, ConnectResult};
 use super::types::{ConnectRequest, X25519PrivateJwk, X25519PublicJwk};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroizing;
+
+use super::jwe::is_all_zero;
 
 /// Number of verification symbols shown and matched.
 pub const CONNECT_VERIFICATION_SYMBOL_COUNT: usize = 3;
@@ -144,7 +147,7 @@ pub fn derive_verification_symbols(
     };
     let secret = StaticSecret::from(params.private_key.d_bytes());
     let shared = secret.diffie_hellman(&PublicKey::from(peer_public_x));
-    if shared.as_bytes().iter().all(|byte| *byte == 0) {
+    if is_all_zero(shared.as_bytes()) {
         return Err(ConnectError::AllZeroSharedSecret);
     }
     let salt = Sha256::digest(params.request_jwe.as_bytes());
@@ -155,12 +158,12 @@ pub fn derive_verification_symbols(
         params.response_key.x(),
         params.wallet_epk.x(),
     ];
+    let hkdf = hkdf::Hkdf::<Sha256>::new(Some(&salt), shared.as_bytes());
     let mut chosen: Vec<u8> = Vec::new();
     for counter in 0..MAX_DERIVATION_ROUNDS {
         if chosen.len() >= CONNECT_VERIFICATION_SYMBOL_COUNT {
             break;
         }
-        let hkdf = hkdf::Hkdf::<Sha256>::new(Some(&salt), shared.as_bytes());
         let mut derived = [0u8; 32];
         hkdf.expand(&encode_transcript(&fields, counter), &mut derived)
             .map_err(|_| ConnectError::Sas("HKDF expansion failed"))?;
@@ -259,10 +262,10 @@ pub fn create_verification_handshake(
     request: &ConnectRequest,
     request_jwe: &str,
 ) -> ConnectResult<VerificationHandshake> {
-    let mut seed = [0u8; 32];
-    getrandom::fill(&mut seed)
+    let mut seed = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *seed)
         .map_err(|_| ConnectError::InvalidKey("ephemeral key generation failed"))?;
-    let wallet_private = X25519PrivateJwk::from_bytes(seed);
+    let wallet_private = X25519PrivateJwk::from_bytes(*seed);
     let wallet_epk = wallet_private.to_public();
     let symbols = derive_verification_symbols(&DeriveSasParams {
         private_key: &wallet_private,
@@ -437,5 +440,50 @@ mod tests {
             .id;
         assert!(!second.verify_selection(&[second.symbols[0].id, second.symbols[1].id, decoy]));
         assert!(!second.verify_selection(&ids(second.symbols)));
+    }
+
+    #[test]
+    fn transcript_binds_request_jwe_and_response_key() {
+        // Covers: ENBOX-CONNECT-003
+        let (app, wallet, other) = keys();
+        let app_public = app.to_public();
+        let wallet_public = wallet.to_public();
+        let base =
+            derive_verification_symbols(&base_params(&app, &app_public, &wallet_public)).unwrap();
+        let mut mutated = base_params(&app, &app_public, &wallet_public);
+        mutated.request_jwe = "different..jwe.body.tag";
+        assert_ne!(derive_verification_symbols(&mutated).unwrap(), base);
+        let other_public = other.to_public();
+        let other_pair = base_params(&other, &other_public, &wallet_public);
+        assert_ne!(derive_verification_symbols(&other_pair).unwrap(), base);
+    }
+
+    #[test]
+    fn verify_selection_rejects_bad_shapes() {
+        // Covers: ENBOX-CONNECT-003
+        let (app, _, _) = keys();
+        let request: ConnectRequest = serde_json::from_value(json!({
+            "clientDid": "did:jwk:abc",
+            "appName": "SAS Test App",
+            "permissionRequests": [],
+            "supportedDidMethods": ["did:jwk"],
+            "nonce": "nonce-1234567890123456789012",
+            "state": "state-1234567890123456789012",
+            "responseKey": app.to_public().to_value(),
+            "reply": {"mode": "post_message"}
+        }))
+        .unwrap();
+        for selection in [
+            vec![1u8],
+            vec![1, 2],
+            vec![1, 2, 3, 4],
+            vec![7, 7, 9],
+            vec![7, 9, 64],
+            vec![7, 9, 200],
+        ] {
+            let mut handshake =
+                create_verification_handshake(&request, "header..iv.ciphertext.tag").unwrap();
+            assert!(!handshake.verify_selection(&selection), "{selection:?}");
+        }
     }
 }

@@ -10,6 +10,12 @@ use chacha20poly1305::{Key, XChaCha20Poly1305, XNonce};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
+use zeroize::Zeroizing;
+
+/// Constant-time all-zero check (bitwise-OR fold never short-circuits).
+pub(crate) fn is_all_zero(bytes: &[u8]) -> bool {
+    bytes.iter().fold(0u8, |acc, &byte| acc | byte) == 0
+}
 
 pub const ENC_XC20P: &str = "XC20P";
 pub const ALG_DIR: &str = "dir";
@@ -68,7 +74,7 @@ pub fn x25519_public_x(value: &Value) -> ConnectResult<[u8; KEY_BYTE_LENGTH]> {
 
 /// Validates a `responseSecret`: exactly 32 non-zero bytes.
 pub fn validate_response_secret(secret: &[u8]) -> ConnectResult<[u8; KEY_BYTE_LENGTH]> {
-    if secret.len() != KEY_BYTE_LENGTH || secret.iter().all(|byte| *byte == 0) {
+    if secret.len() != KEY_BYTE_LENGTH || is_all_zero(secret) {
         return Err(ConnectError::InvalidResponseSecret);
     }
     Ok(secret.try_into().expect("length checked"))
@@ -104,7 +110,7 @@ fn derive_cek(
     header: &Map<String, Value>,
     response_secret: Option<&[u8; KEY_BYTE_LENGTH]>,
 ) -> ConnectResult<[u8; KEY_BYTE_LENGTH]> {
-    if shared_secret.iter().all(|byte| *byte == 0) {
+    if is_all_zero(shared_secret) {
         return Err(ConnectError::AllZeroSharedSecret);
     }
     let party = |name: &str| -> ConnectResult<Vec<u8>> {
@@ -178,17 +184,17 @@ pub fn encrypt_compact(
 ) -> ConnectResult<String> {
     let mut nonce = [0u8; NONCE_BYTE_LENGTH];
     getrandom::fill(&mut nonce).map_err(|_| ConnectError::InvalidKey("nonce generation failed"))?;
-    encrypt_with_key(plaintext, header, key, Some(nonce))
+    encrypt_with_key(plaintext, header, key, nonce)
 }
 
 fn encrypt_with_key(
     plaintext: &[u8],
     header: &mut Map<String, Value>,
     key: &JweEncryptKey<'_>,
-    nonce: Option<[u8; NONCE_BYTE_LENGTH]>,
+    nonce: [u8; NONCE_BYTE_LENGTH],
 ) -> ConnectResult<String> {
-    let (cek, nonce) = match key {
-        JweEncryptKey::Dir(direct) => (**direct, nonce.expect("nonce supplied by caller path")),
+    let cek = match key {
+        JweEncryptKey::Dir(direct) => Zeroizing::new(**direct),
         JweEncryptKey::EcdhEs {
             peer_public_x,
             response_secret,
@@ -206,17 +212,11 @@ fn encrypt_with_key(
             let validated_secret = response_secret
                 .map(|secret| validate_response_secret(secret))
                 .transpose()?;
-            let cek = derive_cek(shared.as_bytes(), header, validated_secret.as_ref())?;
-            let nonce = match nonce {
-                Some(nonce) => nonce,
-                None => {
-                    let mut generated = [0u8; NONCE_BYTE_LENGTH];
-                    getrandom::fill(&mut generated)
-                        .map_err(|_| ConnectError::InvalidKey("nonce generation failed"))?;
-                    generated
-                }
-            };
-            (cek, nonce)
+            Zeroizing::new(derive_cek(
+                shared.as_bytes(),
+                header,
+                validated_secret.as_ref(),
+            )?)
         }
     };
     encrypt_with(plaintext, header, &cek, &nonce)
@@ -301,9 +301,10 @@ pub fn decrypt_compact(
             derive_cek(shared.as_bytes(), &header, validated_secret.as_ref())?
         }
     };
+    let cek = Zeroizing::new(cek);
     let mut combined = ciphertext;
     combined.extend_from_slice(&tag);
-    let cipher = XChaCha20Poly1305::new(Key::from_slice(&cek));
+    let cipher = XChaCha20Poly1305::new(Key::from_slice(&*cek));
     let plaintext = cipher
         .decrypt(
             XNonce::from_slice(&iv),

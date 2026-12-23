@@ -167,8 +167,8 @@ pub fn verify_jwt(jwt: &str) -> ConnectResult<VerifiedJwt> {
         )
         .map_err(|_| ConnectError::InvalidSignature)?;
     let payload_bytes = b64u_decode(payload_segment)?;
-    let payload: Value =
-        serde_json::from_slice(&payload_bytes).map_err(|_| ConnectError::NonObjectPayload)?;
+    let payload: Value = serde_json::from_slice(&payload_bytes)
+        .map_err(|_| ConnectError::MalformedJwt("malformed JWT payload"))?;
     if !payload.is_object() {
         return Err(ConnectError::NonObjectPayload);
     }
@@ -249,5 +249,59 @@ mod tests {
         // Validly signed non-object payload.
         let array_jwt = sign_jwt(&signer, &json!([1, 2, 3])).unwrap();
         assert_eq!(verify_jwt(&array_jwt), Err(ConnectError::NonObjectPayload));
+    }
+
+    fn jwt_with_kid(kid: String) -> String {
+        let signer = JwtSigner::with_kid(kid, [5u8; 32]);
+        sign_jwt(&signer, &json!({"hello": "world"})).unwrap()
+    }
+
+    fn did_jwk_for(jwk: &Value) -> String {
+        format!("did:jwk:{}", b64u_encode(&serde_json::to_vec(jwk).unwrap()))
+    }
+
+    #[test]
+    fn did_jwk_resolution_rejections() {
+        let public_x = b64u_encode(
+            &ed25519_dalek::SigningKey::from_bytes(&[5u8; 32])
+                .verifying_key()
+                .to_bytes(),
+        );
+        // Private material in the resolved did:jwk is rejected.
+        let kid = format!(
+            "{}#0",
+            did_jwk_for(&json!({"kty": "OKP", "crv": "Ed25519", "x": public_x, "d": public_x}))
+        );
+        assert!(matches!(
+            verify_jwt(&jwt_with_kid(kid)),
+            Err(ConnectError::InvalidKey(_))
+        ));
+        // Wrong curve.
+        let kid = format!(
+            "{}#0",
+            did_jwk_for(&json!({"kty": "OKP", "crv": "X25519", "x": public_x}))
+        );
+        assert!(matches!(
+            verify_jwt(&jwt_with_kid(kid)),
+            Err(ConnectError::InvalidKey(_))
+        ));
+        // Non-canonical x (non-zero trailing bits).
+        let kid = format!(
+            "{}#0",
+            did_jwk_for(
+                &json!({"kty": "OKP", "crv": "Ed25519", "x": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB"})
+            )
+        );
+        assert!(matches!(
+            verify_jwt(&jwt_with_kid(kid)),
+            Err(ConnectError::InvalidKey(_))
+        ));
+        // did:key is not resolvable by the pinned local method.
+        assert_eq!(
+            verify_jwt(&jwt_with_kid(
+                "did:key:z6MkhaXgZzdT5JjUserv6vFxTSKz6p5hBgkBH4xLEKqSXYDQQ#0".to_string()
+            )),
+            Err(ConnectError::UnsupportedKidMethod)
+        );
     }
 }

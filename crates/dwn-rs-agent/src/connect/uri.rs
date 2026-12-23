@@ -3,12 +3,25 @@
 
 use super::error::{ConnectError, ConnectResult, KEY_BYTE_LENGTH};
 use super::jwe::{b64u_encode, decode_canonical_32};
+use std::fmt;
+use zeroize::Zeroizing;
 
-/// Parameters recovered from a wallet connect URI.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Parameters recovered from a wallet connect URI. The encryption key is
+/// zeroized on drop and redacted in `Debug`.
+#[derive(Clone, PartialEq, Eq)]
 pub struct WalletConnectUriParams {
     pub request_uri: String,
-    pub encryption_key: [u8; KEY_BYTE_LENGTH],
+    pub encryption_key: Zeroizing<[u8; KEY_BYTE_LENGTH]>,
+}
+
+impl fmt::Debug for WalletConnectUriParams {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("WalletConnectUriParams")
+            .field("request_uri", &self.request_uri)
+            .field("encryption_key", &"<redacted>")
+            .finish()
+    }
 }
 
 /// Builds the wallet URI carrying `request_uri` and `encryption_key` in the
@@ -36,9 +49,18 @@ pub fn parse_wallet_connect_uri(uri: &str) -> Option<WalletConnectUriParams> {
     let mut request_uri = None;
     let mut encryption_key = None;
     for (name, value) in url::form_urlencoded::parse(fragment.as_bytes()) {
+        // First occurrence wins, matching URLSearchParams.get().
         match name.as_ref() {
-            "request_uri" => request_uri = Some(value.into_owned()),
-            "encryption_key" => encryption_key = Some(value.into_owned()),
+            "request_uri" => {
+                if request_uri.is_none() {
+                    request_uri = Some(value.into_owned());
+                }
+            }
+            "encryption_key" => {
+                if encryption_key.is_none() {
+                    encryption_key = Some(value.into_owned());
+                }
+            }
             _ => {}
         }
     }
@@ -46,7 +68,7 @@ pub fn parse_wallet_connect_uri(uri: &str) -> Option<WalletConnectUriParams> {
     let key = decode_canonical_32(&encryption_key?).ok()?;
     Some(WalletConnectUriParams {
         request_uri,
-        encryption_key: key,
+        encryption_key: Zeroizing::new(key),
     })
 }
 
@@ -66,7 +88,7 @@ mod tests {
         .unwrap();
         let parsed = parse_wallet_connect_uri(&built).expect("built URI parses");
         assert_eq!(parsed.request_uri, "https://relay.example/requests/abc");
-        assert_eq!(parsed.encryption_key, key);
+        assert_eq!(*parsed.encryption_key, key);
 
         // Parameters in the query string are ignored.
         let query_only = format!(
@@ -87,5 +109,40 @@ mod tests {
         // Garbage input.
         assert!(parse_wallet_connect_uri("not a uri").is_none());
         assert!(build_wallet_connect_uri("not a uri", "https://relay.example/x", &key).is_err());
+    }
+
+    #[test]
+    fn parse_edge_cases_and_redaction() {
+        // Covers: ENBOX-CONNECT-001
+        let key = [42u8; 32];
+        let encoded_key = b64u_encode(&key);
+        // Custom schemes parse the same way.
+        let custom = parse_wallet_connect_uri(&format!(
+            "enbox://connect#request_uri=https%3A%2F%2Frelay.example%2Fabc&encryption_key={encoded_key}"
+        ))
+        .expect("custom scheme parses");
+        assert_eq!(custom.request_uri, "https://relay.example/abc");
+        assert_eq!(*custom.encryption_key, key);
+        assert!(!format!("{custom:?}").contains(&encoded_key));
+        // Missing fragment, missing key, empty request_uri, invalid base64url.
+        assert!(parse_wallet_connect_uri("https://wallet.example/connect/app").is_none());
+        assert!(
+            parse_wallet_connect_uri("https://wallet.example/connect/app#request_uri=x").is_none()
+        );
+        assert!(parse_wallet_connect_uri(&format!(
+            "https://wallet.example/connect/app#request_uri=&encryption_key={encoded_key}"
+        ))
+        .is_none());
+        assert!(parse_wallet_connect_uri(
+            "https://wallet.example/connect/app#request_uri=x&encryption_key=$$$$"
+        )
+        .is_none());
+        // Duplicate parameters: first occurrence wins.
+        let duplicated = parse_wallet_connect_uri(&format!(
+            "https://wallet.example/connect/app#request_uri=first&request_uri=second&encryption_key={encoded_key}&encryption_key=$$$$"
+        ))
+        .expect("first values win");
+        assert_eq!(duplicated.request_uri, "first");
+        assert_eq!(*duplicated.encryption_key, key);
     }
 }

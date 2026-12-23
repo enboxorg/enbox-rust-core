@@ -118,7 +118,9 @@ impl ConnectProvider {
             delegate_did: approval.delegate_did,
             aud: request.client_did.clone(),
             iat: now_unix_seconds,
-            exp: now_unix_seconds + CONNECT_RESPONSE_TTL_SECONDS,
+            exp: now_unix_seconds
+                .checked_add(CONNECT_RESPONSE_TTL_SECONDS)
+                .ok_or(ConnectError::InvalidTimeWindow)?,
             nonce: request.nonce.clone(),
             state: request.state.clone(),
             delegate_grants: approval.delegate_grants,
@@ -357,5 +359,83 @@ mod tests {
         )
         .unwrap();
         assert_eq!(opened.client_did, req.client_did);
+    }
+
+    #[test]
+    fn channel_binding_completion_matrix() {
+        // Covers: ENBOX-CONNECT-002, ENBOX-CONNECT-013
+        let signer = JwtSigner::from_seed([9u8; 32]);
+        let handshake = X25519PrivateJwk::from_bytes([0x44u8; 32]).to_public();
+        let secret = [0x55u8; 32];
+        let seal = |req: &ConnectRequest,
+                    approval: ConnectApproval,
+                    handshake: Option<&crate::connect::types::X25519PublicJwk>,
+                    secret: Option<&[u8; 32]>| {
+            ConnectProvider::seal_approved_response(
+                req,
+                "did:jwk:provider",
+                approval,
+                &signer,
+                handshake,
+                secret,
+                NOW,
+            )
+        };
+
+        // direct_post forbids a response secret; redirect requires one;
+        // post_message forbids one.
+        let direct =
+            request(json!({"mode": "direct_post", "callbackUrl": "https://relay.example/cb"}));
+        assert_eq!(
+            seal(&direct, approval(true), Some(&handshake), Some(&secret)),
+            Err(ConnectError::ChannelBinding)
+        );
+        let redirect = request(
+            json!({"mode": "redirect", "callbackUrl": "https://relay.example/cb", "redirectUri": "https://app.example/return"}),
+        );
+        assert_eq!(
+            seal(&redirect, approval(true), None, None),
+            Err(ConnectError::ChannelBinding)
+        );
+        let post_message = request(json!({"mode": "post_message"}));
+        assert_eq!(
+            seal(&post_message, approval(true), None, Some(&secret)),
+            Err(ConnectError::ChannelBinding)
+        );
+
+        // Refresh: matching pre-supplied delegate without portable keys seals;
+        // a different delegate or returned key material does not.
+        let mut refresh = request(json!({"mode": "post_message"}));
+        refresh.request_type = Some(ConnectRequestType::Refresh);
+        refresh.delegate_did = Some("did:jwk:delegate".to_string());
+        assert!(seal(&refresh, approval(false), None, None).is_ok());
+        let mut mismatched = approval(false);
+        mismatched.delegate_did = "did:jwk:other".to_string();
+        assert_eq!(
+            seal(&refresh, mismatched, None, None),
+            Err(ConnectError::DelegateMismatch)
+        );
+        assert_eq!(
+            seal(&refresh, approval(true), None, None),
+            Err(ConnectError::DelegateMismatch)
+        );
+
+        // Authentication-bearing requests and stray proofs never seal.
+        let mut authenticated = request(json!({"mode": "post_message"}));
+        authenticated.authentication = Some(crate::connect::types::ConnectAuthenticationParams {
+            version: 1,
+            audience: "https://identity.example".to_string(),
+            challenge: "challenge".to_string(),
+        });
+        assert_eq!(
+            seal(&authenticated, approval(true), None, None),
+            Err(ConnectError::UnsupportedAuthentication)
+        );
+        let mut with_proof = approval(true);
+        with_proof.authentication_proof = Some("proof".to_string());
+        assert!(matches!(
+            seal(&post_message, with_proof, None, None),
+            Err(ConnectError::InvalidResponse(_))
+        ));
     }
 }
