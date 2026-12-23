@@ -135,10 +135,11 @@ const postMessageJwe = await sealResponse({
 
 const fixture = {
   schemaVersion: 1,
-  oracle: 'typescript',
+  oracle: 'enbox',
   source: {
     repository: 'enboxorg/enbox',
-    pin: 'b619c758',
+    commit: 'b619c75878b68cd4f21ffa76d60f760d43b0bacd',
+    path: 'packages/connect/src/envelope.ts',
     tool: 'crates/dwn-rs-agent/tests/fixtures/generate-connect-kernel-fixture.ts',
   },
   inputs: {
