@@ -1,0 +1,132 @@
+//! Connect approval ceremony: pure request checks, session metadata, delegate
+//! minting, module preparation, grant fan-out, and the approval operation.
+
+mod checks;
+
+pub use self::checks::{
+    create_connect_session_metadata, is_canonical_http_origin, resolve_session_ttl_seconds,
+    validate_approval_request, CheckedApproval, CONNECT_SESSION_DEFAULT_TTL_SECONDS,
+    CONNECT_SESSION_MAX_TTL_SECONDS,
+};
+
+use crate::connect::error::ConnectError;
+
+/// Stable result alias for approval failures.
+pub type ConnectApprovalResult<T> = Result<T, ConnectApprovalError>;
+
+/// The ceremony phase in which an approval failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectApprovalPhase {
+    Checks,
+    Planning,
+    Delegate,
+    Endpoints,
+    Modules,
+    PermissionGrants,
+    GrantKeys,
+    Revocations,
+}
+
+impl ConnectApprovalPhase {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Checks => "checks",
+            Self::Planning => "planning",
+            Self::Delegate => "delegate",
+            Self::Endpoints => "endpoints",
+            Self::Modules => "modules",
+            Self::PermissionGrants => "permission-grants",
+            Self::GrantKeys => "grant-keys",
+            Self::Revocations => "revocations",
+        }
+    }
+}
+
+impl std::fmt::Display for ConnectApprovalPhase {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Every approval failure, with a stable machine-readable code.
+#[derive(Debug, thiserror::Error)]
+pub enum ConnectApprovalErrorKind {
+    #[error("invalid connect request: {0}")]
+    InvalidRequest(ConnectError),
+    #[error("provider DID does not match expectedProviderDid")]
+    ProviderMismatch,
+    #[error("owner document id '{actual}' does not match provider DID '{expected}'")]
+    OwnerDocumentMismatch { expected: String, actual: String },
+    #[error("verified requester origin must be a canonical http(s) origin")]
+    InvalidVerifiedOrigin,
+    #[error("direct_post approval requires SAS evidence for this request")]
+    SasEvidenceRequired,
+    #[error("SAS evidence is not allowed for this reply mode")]
+    SasEvidenceNotAllowed,
+    #[error("SAS evidence does not match this request")]
+    SasEvidenceMismatch,
+    #[error("permission scope has no module")]
+    ScopeMissingModule,
+    #[error(
+        "permission scope module '{module}' does not match definition module '{definition_module}'"
+    )]
+    ScopeModuleMismatch {
+        module: String,
+        definition_module: String,
+    },
+    #[error("Modules.Configure cannot be delegated through connect")]
+    ModulesConfigureScope,
+    #[error("Connect {ttl_source} session TTL seconds must resolve to at least one whole second")]
+    InvalidSessionTtl { ttl_source: &'static str },
+    #[error("connect delegateDid must be a valid DID URI")]
+    InvalidDelegateDid,
+    #[error("duplicate module URI '{0}'")]
+    DuplicateModuleUri(String),
+    #[error("module '{0}' must not carry requester-supplied $keyAgreement")]
+    RequesterKeyAgreement(String),
+}
+
+impl ConnectApprovalErrorKind {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidRequest(_) => "invalid_request",
+            Self::ProviderMismatch => "provider_mismatch",
+            Self::OwnerDocumentMismatch { .. } => "owner_document_mismatch",
+            Self::InvalidVerifiedOrigin => "invalid_verified_origin",
+            Self::SasEvidenceRequired => "sas_evidence_required",
+            Self::SasEvidenceNotAllowed => "sas_evidence_not_allowed",
+            Self::SasEvidenceMismatch => "sas_evidence_mismatch",
+            Self::ScopeMissingModule => "scope_missing_module",
+            Self::ScopeModuleMismatch { .. } => "scope_module_mismatch",
+            Self::ModulesConfigureScope => "modules_configure_scope",
+            Self::InvalidSessionTtl { .. } => "invalid_session_ttl",
+            Self::InvalidDelegateDid => "invalid_delegate_did",
+            Self::DuplicateModuleUri(_) => "duplicate_module_uri",
+            Self::RequesterKeyAgreement(_) => "requester_key_agreement",
+        }
+    }
+}
+
+/// Approval failure carrying the phase that failed.
+#[derive(Debug, thiserror::Error)]
+#[error("connect approval failed during {phase}: {kind}")]
+pub struct ConnectApprovalError {
+    pub phase: ConnectApprovalPhase,
+    pub kind: ConnectApprovalErrorKind,
+}
+
+impl ConnectApprovalError {
+    pub(crate) fn new(phase: ConnectApprovalPhase, kind: ConnectApprovalErrorKind) -> Self {
+        Self { phase, kind }
+    }
+
+    /// Stable machine-readable code for this failure.
+    pub fn code(&self) -> &'static str {
+        self.kind.code()
+    }
+
+    /// The phase that failed.
+    pub fn phase(&self) -> ConnectApprovalPhase {
+        self.phase
+    }
+}
