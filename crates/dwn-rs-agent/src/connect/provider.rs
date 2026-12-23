@@ -1,0 +1,361 @@
+//! Wallet-side provider operations: opening requests, sealing an approved
+//! response with channel binding, and the deny token.
+
+use super::envelope::{open_request, seal_response, ConnectRequestDecryption};
+use super::error::{ConnectError, ConnectResult, KEY_BYTE_LENGTH};
+use super::jwt::JwtSigner;
+use super::types::{
+    ConnectRequest, ConnectRequestType, ConnectResponse, ReplyDescriptor, SealedDelegateDid,
+    SessionRevocation, CONNECT_DENIED_TOKEN,
+};
+use serde_json::Value;
+
+/// Lifetime, in seconds, of a sealed connect response (`exp = iat + 600`).
+/// Mint-side only: opening imposes no maximum lifetime.
+pub const CONNECT_RESPONSE_TTL_SECONDS: i64 = 600;
+
+/// Output of the wallet-side approval ceremony, sealed into a response.
+pub struct ConnectApproval {
+    pub delegate_did: String,
+    pub delegate_portable_did: Option<SealedDelegateDid>,
+    pub delegate_grants: Vec<Value>,
+    pub session_revocations: Vec<SessionRevocation>,
+    pub authentication_proof: Option<String>,
+}
+
+/// Verifies that an approval uses the wallet profile requested by the client.
+pub fn assert_expected_provider_did(
+    request: &ConnectRequest,
+    provider_did: &str,
+) -> ConnectResult<()> {
+    if request
+        .expected_provider_did
+        .as_deref()
+        .is_some_and(|expected| expected != provider_did)
+    {
+        return Err(ConnectError::ProviderMismatch);
+    }
+    Ok(())
+}
+
+fn assert_channel_binding(
+    request: &ConnectRequest,
+    handshake_key: Option<&super::types::X25519PublicJwk>,
+    response_secret: Option<&[u8; KEY_BYTE_LENGTH]>,
+) -> ConnectResult<()> {
+    match &request.reply {
+        ReplyDescriptor::DirectPost { .. } => {
+            if handshake_key.is_none() || response_secret.is_some() {
+                return Err(ConnectError::ChannelBinding);
+            }
+        }
+        ReplyDescriptor::Redirect { .. } => {
+            if response_secret.is_none() || handshake_key.is_some() {
+                return Err(ConnectError::ChannelBinding);
+            }
+        }
+        ReplyDescriptor::PostMessage => {
+            if handshake_key.is_some() || response_secret.is_some() {
+                return Err(ConnectError::ChannelBinding);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Wallet-side envelope operations.
+pub struct ConnectProvider;
+
+impl ConnectProvider {
+    /// Opens a sealed connect request for display in the consent UI.
+    pub fn open_request(
+        jwe: &str,
+        decryption: &ConnectRequestDecryption<'_>,
+    ) -> ConnectResult<ConnectRequest> {
+        open_request(jwe, decryption)
+    }
+
+    /// Seals an approved ceremony's output into a response envelope:
+    /// stamps `aud`/`nonce`/`state` echoes and the `iat`/`exp` window
+    /// (`exp = iat + 600`), enforcing channel binding by reply mode.
+    pub fn seal_approved_response(
+        request: &ConnectRequest,
+        provider_did: &str,
+        approval: ConnectApproval,
+        signer: &JwtSigner,
+        handshake_key: Option<&super::types::X25519PublicJwk>,
+        response_secret: Option<&[u8; KEY_BYTE_LENGTH]>,
+        now_unix_seconds: i64,
+    ) -> ConnectResult<String> {
+        assert_expected_provider_did(request, provider_did)?;
+        assert_channel_binding(request, handshake_key, response_secret)?;
+        if request.authentication.is_some()
+            || request.request_type == Some(ConnectRequestType::Authenticate)
+        {
+            return Err(ConnectError::UnsupportedAuthentication);
+        }
+        if approval.authentication_proof.is_some() {
+            return Err(ConnectError::InvalidResponse(
+                "authenticationProof without an authentication request",
+            ));
+        }
+        match &request.delegate_did {
+            Some(delegate_did) => {
+                if &approval.delegate_did != delegate_did
+                    || approval.delegate_portable_did.is_some()
+                {
+                    return Err(ConnectError::DelegateMismatch);
+                }
+            }
+            None => {
+                if approval.delegate_portable_did.is_none() {
+                    return Err(ConnectError::DelegateMismatch);
+                }
+            }
+        }
+        let response = ConnectResponse {
+            provider_did: provider_did.to_string(),
+            delegate_did: approval.delegate_did,
+            aud: request.client_did.clone(),
+            iat: now_unix_seconds,
+            exp: now_unix_seconds + CONNECT_RESPONSE_TTL_SECONDS,
+            nonce: request.nonce.clone(),
+            state: request.state.clone(),
+            delegate_grants: approval.delegate_grants,
+            delegate_portable_did: approval.delegate_portable_did,
+            session_revocations: approval.session_revocations,
+            authentication_proof: None,
+            response_type: None,
+        };
+        seal_response(
+            &response,
+            signer,
+            &request.response_key,
+            handshake_key,
+            response_secret,
+        )
+    }
+
+    /// The opaque deny token delivered in place of a sealed response.
+    pub fn deny_token() -> &'static str {
+        CONNECT_DENIED_TOKEN
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connect::envelope::{seal_request, ConnectRequestEncryption, ExpectedResponse};
+    use crate::connect::types::X25519PrivateJwk;
+    use serde_json::json;
+
+    const NOW: i64 = 1_700_000_000;
+
+    fn request(reply: Value) -> ConnectRequest {
+        serde_json::from_value(json!({
+            "clientDid": JwtSigner::from_seed([5u8; 32]).did(),
+            "appName": "Test App",
+            "permissionRequests": [],
+            "supportedDidMethods": ["did:jwk"],
+            "nonce": "nonce-1",
+            "state": "state_1",
+            "responseKey": X25519PrivateJwk::from_bytes([0x22u8; 32]).to_public().to_value(),
+            "reply": reply
+        }))
+        .unwrap()
+    }
+
+    fn approval(with_portable: bool) -> ConnectApproval {
+        ConnectApproval {
+            delegate_did: "did:jwk:delegate".to_string(),
+            delegate_portable_did: with_portable.then(|| {
+                serde_json::from_value(json!({
+                    "uri": "did:jwk:delegate",
+                    "document": {"id": "did:jwk:delegate"},
+                    "metadata": {},
+                    "privateKeys": [{"kty": "OKP", "crv": "Ed25519", "x": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "d": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}]
+                }))
+                .unwrap()
+            }),
+            delegate_grants: vec![],
+            session_revocations: vec![],
+            authentication_proof: None,
+        }
+    }
+
+    #[test]
+    fn seal_approved_response_stamps_window_and_opens() {
+        // Covers: ENBOX-CONNECT-002
+        let req = request(json!({"mode": "post_message"}));
+        let signer = JwtSigner::from_seed([9u8; 32]);
+        let jwe = ConnectProvider::seal_approved_response(
+            &req,
+            "did:jwk:provider",
+            approval(true),
+            &signer,
+            None,
+            None,
+            NOW,
+        )
+        .unwrap();
+        let opened = crate::connect::envelope::open_response(
+            &jwe,
+            &X25519PrivateJwk::from_bytes([0x22u8; 32]),
+            &ExpectedResponse {
+                client_did: &req.client_did,
+                nonce: &req.nonce,
+                state: &req.state,
+                provider_did: Some("did:jwk:provider"),
+                handshake_key: None,
+            },
+            None,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(opened.iat, NOW);
+        assert_eq!(opened.exp, NOW + CONNECT_RESPONSE_TTL_SECONDS);
+        assert_eq!(opened.aud, req.client_did);
+        assert!(opened.delegate_portable_did.is_some());
+        assert_eq!(ConnectProvider::deny_token(), "DENIED");
+    }
+
+    #[test]
+    fn channel_and_delegate_binding_rejections() {
+        // Covers: ENBOX-CONNECT-002
+        let signer = JwtSigner::from_seed([9u8; 32]);
+        let handshake = X25519PrivateJwk::from_bytes([0x44u8; 32]).to_public();
+        let secret = [0x55u8; 32];
+
+        // direct_post requires a handshake key.
+        let direct =
+            request(json!({"mode": "direct_post", "callbackUrl": "https://relay.example/cb"}));
+        assert_eq!(
+            ConnectProvider::seal_approved_response(
+                &direct,
+                "did:jwk:provider",
+                approval(true),
+                &signer,
+                None,
+                None,
+                NOW
+            ),
+            Err(ConnectError::ChannelBinding)
+        );
+        assert!(ConnectProvider::seal_approved_response(
+            &direct,
+            "did:jwk:provider",
+            approval(true),
+            &signer,
+            Some(&handshake),
+            None,
+            NOW
+        )
+        .is_ok());
+
+        // redirect requires a response secret, forbids a handshake key.
+        let redirect = request(
+            json!({"mode": "redirect", "callbackUrl": "https://relay.example/cb", "redirectUri": "https://app.example/return"}),
+        );
+        assert_eq!(
+            ConnectProvider::seal_approved_response(
+                &redirect,
+                "did:jwk:provider",
+                approval(true),
+                &signer,
+                Some(&handshake),
+                None,
+                NOW
+            ),
+            Err(ConnectError::ChannelBinding)
+        );
+        assert!(ConnectProvider::seal_approved_response(
+            &redirect,
+            "did:jwk:provider",
+            approval(true),
+            &signer,
+            None,
+            Some(&secret),
+            NOW
+        )
+        .is_ok());
+
+        // post_message forbids both.
+        let post_message = request(json!({"mode": "post_message"}));
+        assert_eq!(
+            ConnectProvider::seal_approved_response(
+                &post_message,
+                "did:jwk:provider",
+                approval(true),
+                &signer,
+                Some(&handshake),
+                None,
+                NOW
+            ),
+            Err(ConnectError::ChannelBinding)
+        );
+
+        // expectedProviderDid mismatch.
+        let mut profiled = request(json!({"mode": "post_message"}));
+        profiled.expected_provider_did = Some("did:jwk:expected".to_string());
+        assert_eq!(
+            ConnectProvider::seal_approved_response(
+                &profiled,
+                "did:jwk:provider",
+                approval(true),
+                &signer,
+                None,
+                None,
+                NOW
+            ),
+            Err(ConnectError::ProviderMismatch)
+        );
+
+        // Wallet-minted sessions must return delegatePortableDid.
+        assert_eq!(
+            ConnectProvider::seal_approved_response(
+                &post_message,
+                "did:jwk:provider",
+                approval(false),
+                &signer,
+                None,
+                None,
+                NOW
+            ),
+            Err(ConnectError::DelegateMismatch)
+        );
+
+        // Authentication requests never seal a delegation response.
+        let mut authenticate = request(json!({"mode": "post_message"}));
+        authenticate.request_type = Some(ConnectRequestType::Authenticate);
+        assert_eq!(
+            ConnectProvider::seal_approved_response(
+                &authenticate,
+                "did:jwk:provider",
+                approval(true),
+                &signer,
+                None,
+                None,
+                NOW
+            ),
+            Err(ConnectError::UnsupportedAuthentication)
+        );
+    }
+
+    #[test]
+    fn provider_open_request_round_trip() {
+        let req = request(json!({"mode": "post_message"}));
+        let key = [7u8; 32];
+        let jwe = seal_request(
+            &req,
+            &JwtSigner::from_seed([5u8; 32]),
+            &ConnectRequestEncryption::Dir { request_key: &key },
+        )
+        .unwrap();
+        let opened = ConnectProvider::open_request(
+            &jwe,
+            &ConnectRequestDecryption::Dir { request_key: &key },
+        )
+        .unwrap();
+        assert_eq!(opened.client_did, req.client_did);
+    }
+}
