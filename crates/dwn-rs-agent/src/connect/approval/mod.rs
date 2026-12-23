@@ -3,6 +3,7 @@
 
 mod checks;
 mod delegate;
+mod fanout;
 
 pub use self::checks::{
     create_connect_session_metadata, is_canonical_http_origin, resolve_session_ttl_seconds,
@@ -10,6 +11,11 @@ pub use self::checks::{
     CONNECT_SESSION_MAX_TTL_SECONDS,
 };
 pub use self::delegate::MintedConnectDelegate;
+pub(crate) use self::fanout::{
+    fan_out_records, prepare_records, FanOutResult, PreparedRecord, RecordSendOutcome,
+    CONNECT_GRANT_BATCH_TIMEOUT, CONNECT_QUORUM_TAIL_GRACE, CONNECT_REQUEST_TIMEOUT,
+    CONNECT_REVOCATION_FANOUT_TIMEOUT,
+};
 
 use crate::connect::error::ConnectError;
 
@@ -88,6 +94,8 @@ pub enum ConnectApprovalErrorKind {
     RequesterKeyAgreement(String),
     #[error("delegate minting failed: {detail}")]
     DelegateMintFailed { detail: String },
+    #[error("invalid record data: {detail}")]
+    InvalidRecord { detail: String },
 }
 
 impl ConnectApprovalErrorKind {
@@ -108,6 +116,7 @@ impl ConnectApprovalErrorKind {
             Self::DuplicateModuleUri(_) => "duplicate_module_uri",
             Self::RequesterKeyAgreement(_) => "requester_key_agreement",
             Self::DelegateMintFailed { .. } => "delegate_mint_failed",
+            Self::InvalidRecord { .. } => "invalid_record",
         }
     }
 }
