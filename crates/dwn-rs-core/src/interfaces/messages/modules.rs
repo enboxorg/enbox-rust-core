@@ -22,6 +22,7 @@ pub const MAX_RECORD_NESTING_DEPTH: usize = 10;
 
 #[skip_serializing_none]
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct Type {
     pub schema: Option<String>,
     #[serde(rename = "dataFormats")]
@@ -79,6 +80,7 @@ pub enum Can {
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
 #[skip_serializing_none]
 pub struct ActionWho {
     pub who: Who,
@@ -88,6 +90,7 @@ pub struct ActionWho {
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct ActionRole {
     pub role: String,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -113,6 +116,7 @@ impl Action {
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
 #[skip_serializing_none]
 pub struct ModuleKeyAgreement {
     #[serde(rename = "publicKeyJwk")]
@@ -121,6 +125,7 @@ pub struct ModuleKeyAgreement {
 
 #[skip_serializing_none]
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct Size {
     pub min: Option<u64>,
     pub max: Option<u64>,
@@ -175,6 +180,7 @@ impl RuleSet {
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct RecordLimit {
     pub max: u64,
 }
@@ -228,6 +234,7 @@ pub enum TagValue {
 
 #[skip_serializing_none]
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct ProvidedTags {
     #[serde(rename = "type")]
     pub tag_type: TagType,
@@ -259,6 +266,7 @@ pub struct ProvidedTags {
 
 #[skip_serializing_none]
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct TagItems {
     #[serde(rename = "type")]
     pub tag_type: ItemType,
@@ -278,6 +286,7 @@ pub struct TagItems {
 
 #[skip_serializing_none]
 #[derive(Serialize, Deserialize, Debug, PartialEq, Clone)]
+#[serde(deny_unknown_fields)]
 pub struct TagContains {
     #[serde(rename = "type")]
     pub tag_type: ItemType,
@@ -613,6 +622,14 @@ fn validate_rule_map(
     require_key_agreement: bool,
 ) -> Result<(), ModuleDefinitionError> {
     for (record_type, rule_set) in rules {
+        if record_type.starts_with('$') {
+            return Err(module_error(
+                "ModulesConfigureInvalidRuleSetDirective",
+                format!(
+                    "Rule set at module path '{module_path}' contains unknown directive '{record_type}'."
+                ),
+            ));
+        }
         if rule_set.reference.is_none()
             && !record_types
                 .iter()
@@ -672,6 +689,17 @@ fn validate_rule_set(
         validate_ref_node(module_path, rule_set, uses)?;
     }
 
+    if let Some(delivery) = &rule_set.delivery {
+        if delivery != "direct" && delivery != "subscribe" {
+            return Err(module_error(
+                "ModulesConfigureInvalidDelivery",
+                format!(
+                    "Invalid $delivery value '{delivery}' at module path '{module_path}': must be 'direct' or 'subscribe'."
+                ),
+            ));
+        }
+    }
+
     if let Some(size) = &rule_set.size {
         let min = size.min.unwrap_or(0);
         if let Some(max) = size.max {
@@ -698,6 +726,14 @@ fn validate_rule_set(
                 "ModulesConfigureInvalidRecordLimit",
                 format!(
                     "Invalid $recordLimit at module path '{module_path}': max must be <= {MAX_RECORD_LIMIT}."
+                ),
+            ));
+        }
+        if rule_set.role == Some(true) {
+            return Err(module_error(
+                "ModulesConfigureInvalidRoleRecordLimit",
+                format!(
+                    "'$recordLimit' cannot be used on role path '{module_path}'; hidden role assignments would remain authorization capabilities."
                 ),
             ));
         }
@@ -882,17 +918,17 @@ fn validate_actions(
                         "role",
                         "ModulesConfigureInvalidCrossModuleRole",
                     )?;
-                } else if !attached
-                    && !path_starts_at_reference(&action.role, root_structure)
-                    && !roles.iter().any(|role| role == &action.role)
-                {
-                    return Err(module_error(
-                        "ModulesConfigureRoleDoesNotExistAtGivenPath",
-                        format!(
-                            "Role '{}' for rule set {} does not exist.",
-                            action.role, module_path
-                        ),
-                    ));
+                } else if !attached && !path_starts_at_reference(&action.role, root_structure) {
+                    if !roles.iter().any(|role| role == &action.role) {
+                        return Err(module_error(
+                            "ModulesConfigureRoleDoesNotExistAtGivenPath",
+                            format!(
+                                "Role '{}' for rule set {} does not exist.",
+                                action.role, module_path
+                            ),
+                        ));
+                    }
+                    validate_role_parent_context_depth(&action.role, module_path)?;
                 }
 
                 if seen_roles.iter().any(|role| role == &action.role) {
@@ -974,6 +1010,28 @@ fn validate_actions(
         }
     }
 
+    Ok(())
+}
+
+/// Rejects a local role reference whose parent context depth exceeds the
+/// context segments records at `module_path` can supply.
+fn validate_role_parent_context_depth(
+    role_path: &str,
+    module_path: &str,
+) -> Result<(), ModuleDefinitionError> {
+    let role_parent_depth = role_path.split('/').count().saturating_sub(1);
+    if role_parent_depth == 0 {
+        return Ok(());
+    }
+    let module_segments = module_path.split('/').count();
+    if module_path.is_empty() || module_segments < role_parent_depth {
+        return Err(module_error(
+            "ModulesConfigureRoleParentContextDepthExceeded",
+            format!(
+                "role '{role_path}' at module path '{module_path}' requires a context that records at the rule path cannot provide."
+            ),
+        ));
+    }
     Ok(())
 }
 
@@ -1348,5 +1406,261 @@ mod tests {
             &note_definition(true, true),
             &note_definition(true, false)
         ));
+    }
+
+    fn definition_with_types(
+        structure: BTreeMap<String, RuleSet>,
+        type_names: &[&str],
+    ) -> Definition {
+        Definition {
+            module: "https://module.example/notes".to_string(),
+            published: true,
+            uses: None,
+            key_agreement: None,
+            types: type_names
+                .iter()
+                .map(|name| {
+                    (
+                        (*name).to_string(),
+                        Type {
+                            schema: None,
+                            data_formats: None,
+                            encryption_required: None,
+                        },
+                    )
+                })
+                .collect(),
+            structure,
+        }
+    }
+
+    fn role_action(role: &str) -> Action {
+        Action::Role(ActionRole {
+            role: role.to_string(),
+            can: vec![Can::Read],
+        })
+    }
+
+    #[test]
+    fn nested_structs_reject_unknown_fields() {
+        assert!(serde_json::from_value::<Type>(json!({ "bogus": true })).is_err());
+        assert!(serde_json::from_value::<Type>(json!({ "encryption": true })).is_err());
+        assert!(serde_json::from_value::<ActionWho>(
+            json!({ "who": "anyone", "can": ["read"], "bogus": 1 })
+        )
+        .is_err());
+        assert!(serde_json::from_value::<ActionRole>(
+            json!({ "role": "note/role", "can": ["read"], "bogus": 1 })
+        )
+        .is_err());
+        assert!(serde_json::from_value::<ModuleKeyAgreement>(json!({
+            "publicKeyJwk": {
+                "kty": "OKP",
+                "crv": "X25519",
+                "x": "GDW9p9yD8p7p9yD8p7p9yD8p7p9yD8p7p9yD8p4"
+            },
+            "bogus": 1
+        }))
+        .is_err());
+        assert!(serde_json::from_value::<Size>(json!({ "min": 1, "bogus": 2 })).is_err());
+        assert!(serde_json::from_value::<RecordLimit>(json!({ "max": 1, "bogus": 2 })).is_err());
+        assert!(
+            serde_json::from_value::<ProvidedTags>(json!({ "type": "string", "bogus": 1 }))
+                .is_err()
+        );
+        assert!(
+            serde_json::from_value::<TagItems>(json!({ "type": "string", "bogus": 1 })).is_err()
+        );
+        assert!(
+            serde_json::from_value::<TagContains>(json!({ "type": "string", "bogus": 1 })).is_err()
+        );
+        assert!(serde_json::from_value::<Definition>(json!({
+            "module": "https://module.example/notes",
+            "published": true,
+            "types": { "note": { "bogus": 1 } },
+            "structure": {}
+        }))
+        .is_err());
+    }
+
+    #[test]
+    fn unknown_dollar_rule_set_key_is_rejected() {
+        let nested = BTreeMap::from([(
+            "note".to_string(),
+            RuleSet {
+                rules: BTreeMap::from([("$bogus".to_string(), RuleSet::default())]),
+                ..Default::default()
+            },
+        )]);
+        let error = validate_definition(&definition_with_types(nested, &["note"])).unwrap_err();
+        assert_eq!(error.code, "ModulesConfigureInvalidRuleSetDirective");
+
+        let root = BTreeMap::from([("$bogus".to_string(), RuleSet::default())]);
+        let error = validate_definition(&definition_with_types(root, &[])).unwrap_err();
+        assert_eq!(error.code, "ModulesConfigureInvalidRuleSetDirective");
+    }
+
+    #[test]
+    fn invalid_delivery_is_rejected_and_valid_delivery_passes() {
+        for delivery in ["direct", "subscribe"] {
+            let structure = BTreeMap::from([(
+                "note".to_string(),
+                RuleSet {
+                    delivery: Some(delivery.to_string()),
+                    ..Default::default()
+                },
+            )]);
+            assert!(validate_definition(&definition_with_types(structure, &["note"])).is_ok());
+        }
+
+        let structure = BTreeMap::from([(
+            "note".to_string(),
+            RuleSet {
+                delivery: Some("push".to_string()),
+                ..Default::default()
+            },
+        )]);
+        let error = validate_definition(&definition_with_types(structure, &["note"])).unwrap_err();
+        assert_eq!(error.code, "ModulesConfigureInvalidDelivery");
+    }
+
+    #[test]
+    fn record_limit_on_role_path_is_rejected() {
+        let structure = BTreeMap::from([(
+            "note".to_string(),
+            RuleSet {
+                role: Some(true),
+                record_limit: Some(RecordLimit { max: 5 }),
+                ..Default::default()
+            },
+        )]);
+        let error = validate_definition(&definition_with_types(structure, &["note"])).unwrap_err();
+        assert_eq!(error.code, "ModulesConfigureInvalidRoleRecordLimit");
+    }
+
+    #[test]
+    fn role_parent_context_depth_is_enforced_for_local_roles() {
+        let too_deep = BTreeMap::from([(
+            "thread".to_string(),
+            RuleSet {
+                actions: vec![role_action("thread/comment/participant")],
+                rules: BTreeMap::from([(
+                    "comment".to_string(),
+                    RuleSet {
+                        rules: BTreeMap::from([(
+                            "participant".to_string(),
+                            RuleSet {
+                                role: Some(true),
+                                ..Default::default()
+                            },
+                        )]),
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            },
+        )]);
+        let error = validate_definition(&definition_with_types(
+            too_deep,
+            &["thread", "comment", "participant"],
+        ))
+        .unwrap_err();
+        assert_eq!(error.code, "ModulesConfigureRoleParentContextDepthExceeded");
+
+        let same_depth = BTreeMap::from([(
+            "thread".to_string(),
+            RuleSet {
+                rules: BTreeMap::from([(
+                    "comment".to_string(),
+                    RuleSet {
+                        actions: vec![role_action("thread/comment/participant")],
+                        rules: BTreeMap::from([(
+                            "participant".to_string(),
+                            RuleSet {
+                                role: Some(true),
+                                ..Default::default()
+                            },
+                        )]),
+                        ..Default::default()
+                    },
+                )]),
+                ..Default::default()
+            },
+        )]);
+        assert!(validate_definition(&definition_with_types(
+            same_depth,
+            &["thread", "comment", "participant"],
+        ))
+        .is_ok());
+
+        let shallower = BTreeMap::from([(
+            "thread".to_string(),
+            RuleSet {
+                rules: BTreeMap::from([
+                    (
+                        "role".to_string(),
+                        RuleSet {
+                            role: Some(true),
+                            ..Default::default()
+                        },
+                    ),
+                    (
+                        "comment".to_string(),
+                        RuleSet {
+                            actions: vec![role_action("thread/role")],
+                            ..Default::default()
+                        },
+                    ),
+                ]),
+                ..Default::default()
+            },
+        )]);
+        assert!(validate_definition(&definition_with_types(
+            shallower,
+            &["thread", "role", "comment"],
+        ))
+        .is_ok());
+    }
+
+    #[test]
+    fn role_parent_context_depth_skips_cross_module_and_attached_roles() {
+        let mut cross_module = definition_with_types(
+            BTreeMap::from([(
+                "note".to_string(),
+                RuleSet {
+                    actions: vec![role_action("shared:thread/comment/participant")],
+                    ..Default::default()
+                },
+            )]),
+            &["note"],
+        );
+        cross_module.uses = Some(BTreeMap::from([(
+            "shared".to_string(),
+            "https://module.example/shared".to_string(),
+        )]));
+        assert!(validate_definition(&cross_module).is_ok());
+
+        let mut attached = definition_with_types(
+            BTreeMap::from([(
+                "post".to_string(),
+                RuleSet {
+                    reference: Some("shared:post".to_string()),
+                    rules: BTreeMap::from([(
+                        "note".to_string(),
+                        RuleSet {
+                            actions: vec![role_action("thread/comment/participant")],
+                            ..Default::default()
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            )]),
+            &["note"],
+        );
+        attached.uses = Some(BTreeMap::from([(
+            "shared".to_string(),
+            "https://module.example/shared".to_string(),
+        )]));
+        assert!(validate_definition(&attached).is_ok());
     }
 }
