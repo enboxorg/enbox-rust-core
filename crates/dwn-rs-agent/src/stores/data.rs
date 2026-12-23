@@ -810,7 +810,7 @@ impl AgentDwnClient for NativeDwnStoreClient {
         definition: Definition,
     ) -> StoreFuture<'a, Result<DwnStatus, StoreError>> {
         Box::pin(async move {
-            let definition = if definition.requires_encryption() {
+            let definition = if definition.requires_key_agreement() {
                 let did = self.tenant_did(tenant)?;
                 inject_module_encryption(&definition, &self.key_manager, &did)
                     .await

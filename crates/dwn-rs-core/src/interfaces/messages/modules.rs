@@ -359,6 +359,12 @@ impl Definition {
             .any(|module_type| module_type.encryption_required == Some(true))
     }
 
+    /// Whether the module needs owner-derived key agreement: an encrypted
+    /// type or any role rule set.
+    pub fn requires_key_agreement(&self) -> bool {
+        self.requires_encryption() || self.structure.values().any(rule_set_has_role)
+    }
+
     /// Whether any rule set carries injected key agreement.
     pub fn has_encryption(&self) -> bool {
         self.structure.values().any(rule_set_has_encryption)
@@ -394,6 +400,14 @@ pub fn get_rule_set_at_path<'a>(
     structure: &'a BTreeMap<String, RuleSet>,
 ) -> Option<&'a RuleSet> {
     rule_set_at_path(module_path, structure)
+}
+
+fn rule_set_has_role(rule_set: &RuleSet) -> bool {
+    rule_set.role == Some(true)
+        || rule_set
+            .rules
+            .iter()
+            .any(|(name, child)| !name.starts_with('$') && rule_set_has_role(child))
 }
 
 fn rule_set_has_encryption(rule_set: &RuleSet) -> bool {
@@ -1374,6 +1388,16 @@ mod tests {
         assert_eq!(position.module_path, "post");
         assert!(definition.ref_position("post/comment").is_none());
         assert!(definition.ref_position("missing").is_none());
+    }
+
+    #[test]
+    fn requires_key_agreement_covers_roles_as_well_as_encryption() {
+        // Covers: ENBOX-ENC-002
+        assert!(note_definition(true, true).requires_key_agreement());
+        let mut plain_role = note_definition(false, false);
+        plain_role.structure.get_mut("note").unwrap().role = Some(true);
+        assert!(plain_role.requires_key_agreement());
+        assert!(!note_definition(false, false).requires_key_agreement());
     }
 
     #[test]
