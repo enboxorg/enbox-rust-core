@@ -252,15 +252,19 @@ impl ConnectApprovalApi {
                         }
                         Ok(Ok(keys)) => keys,
                     };
-                    let key = keys.into_iter().next().ok_or_else(|| {
-                        phase_error(
+                    if keys.len() != 1 {
+                        return Err(phase_error(
                             ConnectApprovalPhase::Delegate,
                             ConnectApprovalErrorKind::DelegateKeyResolutionFailed {
                                 did: supplied_delegate_did.clone(),
-                                detail: "delegate has no key-agreement key".to_string(),
+                                detail: format!(
+                                    "delegate resolved {} key-agreement keys; exactly one is required",
+                                    keys.len()
+                                ),
                             },
-                        )
-                    })?;
+                        ));
+                    }
+                    let key = keys.into_iter().next().expect("length checked above");
                     Some(GranteeRootKey::PublicKey(key.public_key))
                 } else {
                     None
@@ -1020,6 +1024,40 @@ mod tests {
         }
     }
 
+    struct MultiKeyResolver;
+
+    impl DidResolver for MultiKeyResolver {
+        fn resolve<'a>(
+            &'a self,
+            did: &'a str,
+        ) -> ResolverFuture<'a, Result<Resolution, ResolverError>> {
+            let did = did.to_string();
+            Box::pin(async move {
+                let first = crate::agent::x25519_private_jwk([12u8; 32]).to_public();
+                let second = crate::agent::x25519_private_jwk([13u8; 32]).to_public();
+                let first_id = format!("{did}#enc1");
+                let second_id = format!("{did}#enc2");
+                let document: Document = serde_json::from_value(json!({
+                    "id": did,
+                    "verificationMethod": [{
+                        "id": first_id,
+                        "type": "JsonWebKey2020",
+                        "controller": did,
+                        "publicKeyJwk": serde_json::to_value(&first).unwrap(),
+                    }, {
+                        "id": second_id,
+                        "type": "JsonWebKey2020",
+                        "controller": did,
+                        "publicKeyJwk": serde_json::to_value(&second).unwrap(),
+                    }],
+                    "keyAgreement": [first_id, second_id],
+                }))
+                .map_err(|_| ResolverError::InvalidDocument("bad document".to_string()))?;
+                Ok(Resolution::new(document))
+            })
+        }
+    }
+
     #[derive(Clone)]
     enum ResolveBehavior {
         Endpoints(Vec<String>),
@@ -1487,5 +1525,48 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.phase(), ConnectApprovalPhase::Delegate);
         assert_eq!(error.code(), "delegate_key_resolution_failed");
+    }
+
+    #[tokio::test]
+    async fn ambiguous_delegate_key_agreement_keys_are_refused_before_modules_and_grants() {
+        // Covers: ENBOX-CONNECT-004
+        let processor = Arc::new(EmptyModuleProcessor::new());
+        let backend = Arc::new(RecordingBackend {
+            calls: AtomicUsize::new(0),
+        });
+        let transport = Arc::new(RecordingTransport::new(ResolveBehavior::Endpoints(vec![])));
+        let api = ConnectApprovalApi::new(
+            processor.clone(),
+            Arc::new(RecordingSigner {
+                calls: AtomicUsize::new(0),
+            }),
+            Arc::new(crate::agent::MemoryKeyManager::default()),
+            backend.clone(),
+        )
+        .with_transport(transport.clone())
+        .with_delegate_resolver(Arc::new(MultiKeyResolver));
+        let mut request = request_with_grant_keys_needed();
+        request.delegate_did = Some("did:example:delegate".to_string());
+        let error = api
+            .execute_connect_approval(params_with(owner_with_key_agreement(), request))
+            .await
+            .unwrap_err();
+        assert_eq!(error.phase(), ConnectApprovalPhase::Delegate);
+        assert_eq!(error.code(), "delegate_key_resolution_failed");
+        assert!(
+            error.to_string().contains("2 key-agreement keys"),
+            "error names the ambiguity: {error}"
+        );
+        assert!(
+            processor
+                .events()
+                .iter()
+                .all(|(interface, method)| interface == "Modules" && method == "Query"),
+            "only read-only local queries happen before refusal: {:?}",
+            processor.events()
+        );
+        assert_eq!(transport.resolve_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(transport.send_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
     }
 }
