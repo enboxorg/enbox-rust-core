@@ -150,6 +150,11 @@ impl MintedConnectDelegate {
     }
 }
 
+/// A fresh unrelated `did:jwk` signer for a supplied-delegate response.
+pub(crate) fn fresh_response_signer() -> JwtSigner {
+    JwtSigner::from_seed(random_seed())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

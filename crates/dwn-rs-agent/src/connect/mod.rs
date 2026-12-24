@@ -15,4 +15,9 @@ pub mod sas;
 pub mod types;
 pub mod uri;
 
+pub use approval::{
+    ConnectApprovalApi, ConnectApprovalError, ConnectApprovalErrorKind, ConnectApprovalOutput,
+    ConnectApprovalPhase, ConnectApprovalResult, ExecuteConnectApprovalParams,
+    MintedConnectDelegate, CONNECT_SESSION_DEFAULT_TTL_SECONDS, CONNECT_SESSION_MAX_TTL_SECONDS,
+};
 pub use error::{ConnectError, ConnectResult};
