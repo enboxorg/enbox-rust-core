@@ -367,20 +367,23 @@ async fn verify_endpoints_converged(
             ),
             Ok(response) => {
                 let installed = first_definition(&response.body);
-                let status = get_verified_module_setup_status(
+                match get_verified_module_setup_status(
                     key_manager,
                     root_key_id,
                     installed.as_ref(),
                     module_definition,
                 )
-                .await?;
-                (
-                    status == ModuleSetupStatus::Configured,
-                    format!(
-                        "endpoint still reports '{}' after configure",
-                        status.as_str()
+                .await
+                {
+                    Ok(status) => (
+                        status == ModuleSetupStatus::Configured,
+                        format!(
+                            "endpoint still reports '{}' after configure",
+                            status.as_str()
+                        ),
                     ),
-                )
+                    Err(error) => (false, error.kind.to_string()),
+                }
             }
         };
         if converged {
@@ -667,11 +670,12 @@ pub(crate) async fn prepare_connect_modules(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     use crate::agent::{
         key_agreement_root_key_id_for_document, x25519_private_jwk, AgentIdentityError,
-        MemoryKeyManager,
+        AgentIdentityFuture, AgentKeyManager, MemoryKeyManager,
     };
     use crate::connect::types::ConnectPermissionRequest;
     use crate::stores::{StoreError, StoreFuture, StoreSigningPayload};
@@ -681,6 +685,7 @@ mod tests {
     use dwn_rs_core::{Message, Reply, Response};
     use serde_json::json;
     use ssi_dids_core::Document;
+    use ssi_jwk::JWK;
 
     const OWNER: &str = "did:example:owner";
     const OWNER_ENC: &str = "did:example:owner#enc";
@@ -880,6 +885,57 @@ mod tests {
             _payload: StoreSigningPayload,
         ) -> StoreFuture<'a, Result<Jws, StoreError>> {
             Box::pin(async move { Ok(Jws::default()) })
+        }
+    }
+
+    struct FailAfterKeyManager {
+        inner: MemoryKeyManager,
+        derive_calls: AtomicUsize,
+        allow_derives: usize,
+    }
+
+    impl AgentKeyManager for FailAfterKeyManager {
+        fn import_private_jwk<'a>(&'a self, jwk: JWK) -> AgentIdentityFuture<'a, String> {
+            self.inner.import_private_jwk(jwk)
+        }
+
+        fn export_private_jwk<'a>(
+            &'a self,
+            key_uri: &'a str,
+        ) -> AgentIdentityFuture<'a, Option<JWK>> {
+            self.inner.export_private_jwk(key_uri)
+        }
+
+        fn public_jwk<'a>(&'a self, key_uri: &'a str) -> AgentIdentityFuture<'a, Option<JWK>> {
+            self.inner.public_jwk(key_uri)
+        }
+
+        fn derive_public_jwk<'a>(
+            &'a self,
+            key_uri: &'a str,
+            derivation_path: Vec<String>,
+        ) -> AgentIdentityFuture<'a, JWK> {
+            Box::pin(async move {
+                let call = self.derive_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if call > self.allow_derives {
+                    return Err(AgentIdentityError::key_manager(
+                        "scripted key derivation failure",
+                    ));
+                }
+                self.inner.derive_public_jwk(key_uri, derivation_path).await
+            })
+        }
+
+        fn derive_private_jwk<'a>(
+            &'a self,
+            key_uri: &'a str,
+            derivation_path: Vec<String>,
+        ) -> AgentIdentityFuture<'a, JWK> {
+            self.inner.derive_private_jwk(key_uri, derivation_path)
+        }
+
+        fn delete_key<'a>(&'a self, key_uri: &'a str) -> AgentIdentityFuture<'a, bool> {
+            self.inner.delete_key(key_uri)
         }
     }
 
@@ -1436,5 +1492,44 @@ mod tests {
             "dependency must be queried, configured, and verified before the dependent starts: {events:?}"
         );
         let _ = first_dependent_event;
+    }
+
+    #[tokio::test]
+    async fn convergence_key_derivation_failure_names_endpoint_and_cause() {
+        // Covers: ENBOX-CONNECT-004
+        let base_manager = key_manager().await;
+        let root_key_id = root_key_id();
+        let definition = encrypted_definition(MODULE_A);
+        let local = TestLocalDwn::new(vec![]);
+        let remote = FakeRemote::new(vec![(ENDPOINT_1, EndpointScript::normal(vec![]))]);
+        // Two derivations inject keys for local configure; the convergence
+        // verification re-derives the owner keys and fails.
+        let failing_manager = FailAfterKeyManager {
+            inner: base_manager,
+            derive_calls: AtomicUsize::new(0),
+            allow_derives: 2,
+        };
+        let owner = owner();
+        let error = prepare_module(PrepareModuleParams {
+            processor: &local,
+            signer: &FakeSigner,
+            key_manager: &failing_manager,
+            owner: &owner,
+            root_key_id: &root_key_id,
+            module_definition: &definition,
+            allow_definition_override: false,
+            endpoints: &[ENDPOINT_1.to_string()],
+            transport: &remote,
+            now: at(),
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "module_not_converged");
+        let message = error.to_string();
+        assert!(message.contains(ENDPOINT_1), "{message}");
+        assert!(message.contains("key derivation failed"), "{message}");
+        // Configure succeeded locally and remotely before verification failed.
+        assert!(local.definition(MODULE_A).is_some());
+        assert!(remote.definition(ENDPOINT_1, MODULE_A).is_some());
     }
 }
