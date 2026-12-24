@@ -81,4 +81,34 @@ try {
   Date.now = realNow;
 }
 
-console.log('connect-kernel rust-to-ts: all 5 vectors open under @enbox/connect');
+// Approval vector: a TS-sealed request approved by Rust and sealed by Rust.
+const approvalBlobPath = resolve(__dirname, 'connect-approval-rust-to-ts.json');
+const approvalBlob = JSON.parse(await readFile(approvalBlobPath, 'utf8'));
+const approvalInputs = approvalBlob.inputs;
+const approvalRealNow = Date.now;
+Date.now = () => approvalInputs.now * 1000;
+try {
+  const opened = await openResponse({
+    jwe: approvalBlob.approval.jwe,
+    recipientPrivateKey: approvalInputs.appResponsePrivateKey,
+    expected: {
+      clientDid: approvalBlob.approval.response.aud,
+      nonce: approvalBlob.approval.response.nonce,
+      state: approvalBlob.approval.response.state,
+      providerDid: approvalBlob.approval.response.providerDid,
+      handshakeKey: approvalInputs.handshakeKey,
+    },
+  });
+  assert.deepEqual(opened, approvalBlob.approval.response, 'connectApprovalResponse');
+
+  const { DidJwk } = await import(resolve(enboxTsRoot, 'packages/dids/src/index.ts'));
+  const delegate = await DidJwk.import({ portableDid: opened.delegatePortableDid });
+  assert.equal(delegate.uri, opened.delegateDid, 'imported delegate URI');
+} finally {
+  Date.now = approvalRealNow;
+}
+
+console.log(
+  'connect-kernel rust-to-ts: all 5 vectors open under @enbox/connect; '
+  + 'approval response opens and its delegate imports under @enbox/dids',
+);

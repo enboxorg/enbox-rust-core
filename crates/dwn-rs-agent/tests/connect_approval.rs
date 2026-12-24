@@ -20,7 +20,7 @@ use dwn_rs_agent::connect::provider::ConnectProvider;
 use dwn_rs_agent::connect::sas::create_verification_handshake;
 use dwn_rs_agent::connect::types::{
     ConnectClientMetadata, ConnectPermissionRequest, ConnectRequest, ConnectRequestType,
-    ReplyDescriptor, X25519PrivateJwk,
+    ConnectResponse, ReplyDescriptor, X25519PrivateJwk, X25519PublicJwk,
 };
 use dwn_rs_agent::permissions::{
     NativePermissionBackend, PermissionFuture, PermissionRecordSigner,
@@ -1124,5 +1124,142 @@ async fn revocation_delivery_failure_does_not_fail_the_approval() {
     assert!(
         transport.rejected_revocations.load(Ordering::SeqCst) > 0,
         "revocation grant writes were attempted and rejected"
+    );
+}
+
+const APPROVAL_BLOB_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/tests/fixtures/connect-approval-rust-to-ts.json"
+);
+const TS_KERNEL_FIXTURE_PATH: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../fixtures/interop/connect-kernel.json"
+);
+const INTEROP_NOW: i64 = 1_800_000_000;
+
+#[tokio::test]
+// Covers: ENBOX-CONNECT-004, ENBOX-CONNECT-006, ENBOX-CONNECT-007
+async fn rust_connect_approval_for_ts_consumer() {
+    let ts_fixture: Value =
+        serde_json::from_str(&std::fs::read_to_string(TS_KERNEL_FIXTURE_PATH).unwrap())
+            .expect("TS connect kernel fixture parses");
+    let request_value = ts_fixture["vectors"]["dirRequest"]["request"].clone();
+    let request_jwe = ts_fixture["vectors"]["dirRequest"]["jwe"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let request: ConnectRequest =
+        serde_json::from_value(request_value).expect("TS-sealed request parses");
+    let app_private_jwk = ts_fixture["inputs"]["appResponsePrivateKey"].clone();
+
+    let mut handshake = create_verification_handshake(&request, &request_jwe)
+        .expect("verification handshake for the TS-sealed request");
+    let symbols = *handshake.symbols();
+    let selection: Vec<u8> = symbols.iter().map(|symbol| symbol.id).collect();
+    let evidence = handshake
+        .verify_selection(&selection)
+        .expect("matching SAS selection");
+    let handshake_key = evidence.wallet_epk().clone();
+
+    let fixture = fixture().await;
+    let transport = Arc::new(FakeTransport::new(&[ENDPOINT_1, ENDPOINT_2], &[]));
+    let api = fixture.api(transport);
+    let output = api
+        .execute_connect_approval(ExecuteConnectApprovalParams {
+            owner: fixture.owner.clone(),
+            request: request.clone(),
+            verified_requester_origin: None,
+            approved_session_ttl_seconds: None,
+            approved_module_overrides: Vec::new(),
+            sas_evidence: Some(evidence),
+        })
+        .await
+        .expect("approval of the TS-sealed request succeeds");
+    let delegate_did = output.approval.delegate_did.clone();
+    let portable = output
+        .approval
+        .delegate_portable_did
+        .clone()
+        .expect("minted delegate portable DID");
+    let expected_response = serde_json::to_value(ConnectResponse {
+        provider_did: OWNER.to_string(),
+        delegate_did: delegate_did.clone(),
+        aud: request.client_did.clone(),
+        iat: INTEROP_NOW,
+        exp: INTEROP_NOW + 600,
+        nonce: request.nonce.clone(),
+        state: request.state.clone(),
+        delegate_grants: output.approval.delegate_grants.clone(),
+        delegate_portable_did: Some(portable),
+        session_revocations: output.approval.session_revocations.clone(),
+        authentication_proof: None,
+        response_type: None,
+    })
+    .expect("expected response serializes");
+    let jwe = ConnectProvider::seal_approved_response(
+        &request,
+        OWNER,
+        output.approval,
+        &output.response_signer,
+        Some(&handshake_key),
+        None,
+        INTEROP_NOW,
+    )
+    .expect("approved response seals");
+
+    let generated = json!({
+        "schemaVersion": 1,
+        "oracle": "rust",
+        "source": {
+            "repository": "enboxorg/enbox-rust-core",
+            "tool": "crates/dwn-rs-agent/tests/connect_approval.rs",
+            "generator": "BLESS_CONNECT_FIXTURES=1",
+            "requestFixture": "fixtures/interop/connect-kernel.json#/vectors/dirRequest"
+        },
+        "inputs": {
+            "now": INTEROP_NOW,
+            "handshakeKey": handshake_key.to_value(),
+            "appResponsePrivateKey": app_private_jwk,
+        },
+        "approval": {
+            "jwe": jwe,
+            "response": expected_response,
+        }
+    });
+
+    if std::env::var("BLESS_CONNECT_FIXTURES").is_ok() {
+        std::fs::write(
+            APPROVAL_BLOB_PATH,
+            serde_json::to_string_pretty(&generated).unwrap() + "\n",
+        )
+        .unwrap();
+    }
+    let checked_in: Value = serde_json::from_str(
+        &std::fs::read_to_string(APPROVAL_BLOB_PATH)
+            .expect("run with BLESS_CONNECT_FIXTURES=1 to create the approval blob"),
+    )
+    .expect("checked-in approval blob parses");
+    let inputs = &checked_in["inputs"];
+    let checked_app_private: X25519PrivateJwk =
+        serde_json::from_value(inputs["appResponsePrivateKey"].clone()).unwrap();
+    let checked_handshake: X25519PublicJwk =
+        serde_json::from_value(inputs["handshakeKey"].clone()).unwrap();
+    let opened = open_response(
+        checked_in["approval"]["jwe"].as_str().unwrap(),
+        &checked_app_private,
+        &ExpectedResponse {
+            client_did: request.client_did.as_str(),
+            nonce: request.nonce.as_str(),
+            state: request.state.as_str(),
+            provider_did: Some(OWNER),
+            handshake_key: Some(&checked_handshake),
+        },
+        None,
+        inputs["now"].as_i64().unwrap(),
+    )
+    .expect("checked-in approval opens in Rust");
+    assert_eq!(
+        serde_json::to_value(&opened).unwrap(),
+        checked_in["approval"]["response"]
     );
 }
