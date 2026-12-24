@@ -43,7 +43,6 @@ pub(crate) struct RecordSendOutcome {
     pub detail: String,
     pub endpoint: String,
     pub item_index: usize,
-    pub quorum_skipped: bool,
 }
 
 /// Fan-out outcome: every attempt plus per-item acceptance.
@@ -57,13 +56,14 @@ pub(crate) struct FanOutResult {
 /// out of band as request data.
 pub(crate) fn prepare_records(
     records: &[DataEncodedRecord],
+    phase: ConnectApprovalPhase,
 ) -> ConnectApprovalResult<Vec<PreparedRecord>> {
     records
         .iter()
         .map(|record| {
             let encoded = record.encoded_data().ok_or_else(|| {
                 ConnectApprovalError::new(
-                    ConnectApprovalPhase::PermissionGrants,
+                    phase,
                     ConnectApprovalErrorKind::InvalidRecord {
                         detail: format!("record '{}' has no encodedData", record.record_id),
                     },
@@ -71,7 +71,7 @@ pub(crate) fn prepare_records(
             })?;
             let data = base64url.decode(encoded).map_err(|error| {
                 ConnectApprovalError::new(
-                    ConnectApprovalPhase::PermissionGrants,
+                    phase,
                     ConnectApprovalErrorKind::InvalidRecord {
                         detail: format!(
                             "record '{}' encodedData is not base64url: {error}",
@@ -189,7 +189,6 @@ async fn send_one_record(
                 ),
                 endpoint: endpoint.to_string(),
                 item_index,
-                quorum_skipped: false,
             }
         }
         Some(Err(error)) => RecordSendOutcome {
@@ -197,7 +196,6 @@ async fn send_one_record(
             detail: format!("failed: {error}"),
             endpoint: endpoint.to_string(),
             item_index,
-            quorum_skipped: false,
         },
         None => {
             let now = tokio::time::Instant::now();
@@ -207,33 +205,24 @@ async fn send_one_record(
                 .expect("quorum lock")
                 .tail_token
                 .is_cancelled();
-            let (detail, quorum_skipped) = if batch_timed_out {
-                (
-                    format!(
-                        "{} batch timed out after {}ms",
-                        item_label,
-                        batch_timeout.as_millis()
-                    ),
-                    false,
+            let detail = if batch_timed_out {
+                format!(
+                    "{} batch timed out after {}ms",
+                    item_label,
+                    batch_timeout.as_millis()
                 )
             } else if tail_aborted {
-                (
-                    format!(
-                        "secondary endpoint skipped after {}ms quorum tail grace",
-                        CONNECT_QUORUM_TAIL_GRACE.as_millis()
-                    ),
-                    true,
+                format!(
+                    "secondary endpoint skipped after {}ms quorum tail grace",
+                    CONNECT_QUORUM_TAIL_GRACE.as_millis()
                 )
             } else {
-                (
-                    format!(
-                        "{} request timed out after {}ms",
-                        item_label,
-                        request_timeout
-                            .unwrap_or(CONNECT_REQUEST_TIMEOUT)
-                            .as_millis()
-                    ),
-                    false,
+                format!(
+                    "{} request timed out after {}ms",
+                    item_label,
+                    request_timeout
+                        .unwrap_or(CONNECT_REQUEST_TIMEOUT)
+                        .as_millis()
                 )
             };
             RecordSendOutcome {
@@ -241,7 +230,6 @@ async fn send_one_record(
                 detail,
                 endpoint: endpoint.to_string(),
                 item_index,
-                quorum_skipped,
             }
         }
     }
@@ -256,7 +244,7 @@ fn append_skipped(
     batch_timed_out: bool,
     quorum_skipped: bool,
 ) {
-    let reason = if quorum_skipped {
+    let reason = if quorum_skipped && !batch_timed_out {
         format!(
             "was not attempted because quorum was reached and the {}ms secondary tail grace elapsed",
             CONNECT_QUORUM_TAIL_GRACE.as_millis()
@@ -270,7 +258,6 @@ fn append_skipped(
             detail: reason.clone(),
             endpoint: endpoint.to_string(),
             item_index,
-            quorum_skipped: quorum_skipped && !batch_timed_out,
         });
     }
 }
@@ -466,7 +453,6 @@ mod tests {
             .find(|outcome| outcome.endpoint == "https://b.example")
             .expect("b outcome");
         assert!(!skipped.accepted);
-        assert!(skipped.quorum_skipped);
         assert!(
             skipped.detail.contains("quorum tail grace"),
             "{}",
@@ -493,7 +479,6 @@ mod tests {
         assert_eq!(result.accepted_per_item, vec![false]);
         assert_eq!(result.outcomes.len(), 1);
         assert!(!result.outcomes[0].accepted);
-        assert!(!result.outcomes[0].quorum_skipped);
         assert!(
             result.outcomes[0].detail.contains("request timed out"),
             "{}",
@@ -521,7 +506,6 @@ mod tests {
         assert_eq!(result.outcomes.len(), 3);
         assert!(result.outcomes[1].detail.contains("batch timed out"));
         assert!(result.outcomes[2].detail.contains("not attempted"));
-        assert!(!result.outcomes[2].quorum_skipped);
     }
 
     #[tokio::test]
@@ -618,7 +602,7 @@ mod tests {
             record_id: "r1".to_string(),
             message: json!({"descriptor": {"x": 1}, "encodedData": encoded}),
         };
-        let prepared = prepare_records(&[record]).unwrap();
+        let prepared = prepare_records(&[record], ConnectApprovalPhase::PermissionGrants).unwrap();
         assert_eq!(prepared.len(), 1);
         assert_eq!(prepared[0].data.as_ref(), b"hello");
         assert_eq!(prepared[0].message, json!({"descriptor": {"x": 1}}));
@@ -628,7 +612,9 @@ mod tests {
             message: json!({"descriptor": {}}),
         };
         assert_eq!(
-            prepare_records(&[missing]).unwrap_err().code(),
+            prepare_records(&[missing], ConnectApprovalPhase::PermissionGrants)
+                .unwrap_err()
+                .code(),
             "invalid_record"
         );
         let invalid = DataEncodedRecord {
@@ -636,7 +622,9 @@ mod tests {
             message: json!({"descriptor": {}, "encodedData": "!!!"}),
         };
         assert_eq!(
-            prepare_records(&[invalid]).unwrap_err().code(),
+            prepare_records(&[invalid], ConnectApprovalPhase::PermissionGrants)
+                .unwrap_err()
+                .code(),
             "invalid_record"
         );
     }

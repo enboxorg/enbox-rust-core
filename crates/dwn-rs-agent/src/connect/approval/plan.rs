@@ -858,6 +858,12 @@ pub(crate) async fn resolve_connect_module_preparation_plan(
     approved_module_overrides: &BTreeSet<String>,
     now: DateTime<Utc>,
 ) -> ConnectApprovalResult<ConnectModulePreparationPlan> {
+    if permission_requests.is_empty() {
+        return Ok(ConnectModulePreparationPlan {
+            permission_requests: Vec::new(),
+            inferred_provider_uris: BTreeSet::new(),
+        });
+    }
     let used_uris: BTreeSet<String> = permission_requests
         .iter()
         .flat_map(|request| {

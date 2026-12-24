@@ -5,6 +5,7 @@ mod checks;
 mod delegate;
 mod fanout;
 mod modules;
+mod operation;
 mod plan;
 mod prepare;
 
@@ -14,18 +15,8 @@ pub use self::checks::{
     CONNECT_SESSION_MAX_TTL_SECONDS,
 };
 pub use self::delegate::MintedConnectDelegate;
-pub(crate) use self::fanout::{
-    fan_out_records, prepare_records, FanOutResult, PreparedRecord, RecordSendOutcome,
-    CONNECT_GRANT_BATCH_TIMEOUT, CONNECT_QUORUM_TAIL_GRACE, CONNECT_REQUEST_TIMEOUT,
-    CONNECT_REVOCATION_FANOUT_TIMEOUT,
-};
-pub(crate) use self::modules::query_local_module;
-pub(crate) use self::plan::{
-    order_permission_requests_by_uses_dependencies, resolve_connect_module_preparation_plan,
-    ConnectModulePreparationPlan,
-};
-pub(crate) use self::prepare::{
-    prepare_connect_modules, prepare_module, PrepareModuleParams, PrepareModulesParams,
+pub use self::operation::{
+    ConnectApprovalApi, ConnectApprovalOutput, ExecuteConnectApprovalParams,
 };
 
 use crate::connect::error::ConnectError;
@@ -152,6 +143,30 @@ pub enum ConnectApprovalErrorKind {
     },
     #[error("module '{module_uri}' did not converge: {detail}")]
     ModuleNotConverged { module_uri: String, detail: String },
+    #[error("DID endpoint resolution for '{did}' timed out")]
+    EndpointResolutionTimeout { did: String },
+    #[error("DID endpoint resolution for '{did}' failed: {detail}")]
+    EndpointResolutionFailed { did: String, detail: String },
+    #[error("delegate key resolution for '{did}' timed out")]
+    DelegateKeyResolutionTimeout { did: String },
+    #[error("delegate key resolution for '{did}' failed: {detail}")]
+    DelegateKeyResolutionFailed { did: String, detail: String },
+    #[error("could not create permission grant: {detail}")]
+    GrantCreationFailed { detail: String },
+    #[error("{detail}")]
+    GrantDeliveryFailed {
+        grant_index: usize,
+        scope: String,
+        detail: String,
+    },
+    #[error("could not create grant-key records: {detail}")]
+    GrantKeyCreationFailed { detail: String },
+    #[error("{detail}")]
+    GrantKeyDeliveryFailed { detail: String },
+    #[error("could not create revocation grant: {detail}")]
+    RevocationCreationFailed { detail: String },
+    #[error("grant '{grant_id}' binding mismatch: {detail}")]
+    GrantBindingMismatch { grant_id: String, detail: String },
 }
 
 impl ConnectApprovalErrorKind {
@@ -186,6 +201,16 @@ impl ConnectApprovalErrorKind {
             Self::ModuleEndpointConflict { .. } => "module_endpoint_conflict",
             Self::LocalModuleConfigureFailed { .. } => "local_module_configure_failed",
             Self::ModuleNotConverged { .. } => "module_not_converged",
+            Self::EndpointResolutionTimeout { .. } => "endpoint_resolution_timeout",
+            Self::EndpointResolutionFailed { .. } => "endpoint_resolution_failed",
+            Self::DelegateKeyResolutionTimeout { .. } => "delegate_key_resolution_timeout",
+            Self::DelegateKeyResolutionFailed { .. } => "delegate_key_resolution_failed",
+            Self::GrantCreationFailed { .. } => "grant_creation_failed",
+            Self::GrantDeliveryFailed { .. } => "grant_delivery_failed",
+            Self::GrantKeyCreationFailed { .. } => "grant_key_creation_failed",
+            Self::GrantKeyDeliveryFailed { .. } => "grant_key_delivery_failed",
+            Self::RevocationCreationFailed { .. } => "revocation_creation_failed",
+            Self::GrantBindingMismatch { .. } => "grant_binding_mismatch",
         }
     }
 }
