@@ -4,7 +4,10 @@ use std::sync::Arc;
 
 use ssi_jwk::JWK;
 
-use crate::agent::{verification_method_jwk, IdentityMetadata, PortableDid, PortableIdentity};
+use crate::agent::{
+    ed25519_private_to_x25519_jwk, jwk_curve, verification_method_jwk, IdentityMetadata,
+    PortableDid, PortableIdentity,
+};
 use crate::stores::{AgentDataStore, StoreError, KEY_URI_PREFIX_JWK};
 
 use super::session_state::PersistedSession;
@@ -147,6 +150,7 @@ impl IdentityDiscovery {
             });
         }
         if let Some(portable_did) = self.dids.get(Some(tenant), did_uri, false).await? {
+            let mut derived_x25519_key_ids = Vec::new();
             for method in &portable_did.document.verification_method {
                 let Some(jwk) = verification_method_jwk(method) else {
                     continue;
@@ -155,6 +159,21 @@ impl IdentityDiscovery {
                     continue;
                 };
                 let key_id = format!("{KEY_URI_PREFIX_JWK}{thumbprint}");
+                if jwk_curve(&jwk) == Some("Ed25519") {
+                    if let Some(private_key) =
+                        self.keys.get(Some(tenant), &key_id, false).await?
+                    {
+                        if let Ok(derived) = ed25519_private_to_x25519_jwk(&private_key) {
+                            if let Ok(derived_thumbprint) = derived.thumbprint() {
+                                derived_x25519_key_ids
+                                    .push(format!("{KEY_URI_PREFIX_JWK}{derived_thumbprint}"));
+                            }
+                        }
+                    }
+                }
+                self.keys.delete(Some(tenant), &key_id).await?;
+            }
+            for key_id in derived_x25519_key_ids {
                 self.keys.delete(Some(tenant), &key_id).await?;
             }
             self.dids.delete(Some(tenant), did_uri).await?;
@@ -463,5 +482,47 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code(), "AuthIdentityNotFound");
+    }
+
+    #[tokio::test]
+    async fn deletes_derived_x25519_key_alongside_documented_keys() {
+        let fixture = Fixture::new();
+        let metadata = identity(
+            "did:example:delegate",
+            "Delegate",
+            Some("did:example:owner"),
+        );
+        let ed25519_key = fixture.store_identity(metadata, 7).await;
+        let ed25519_key_id = ed25519_key.key_id.clone().unwrap();
+        let derived = crate::agent::ed25519_private_to_x25519_jwk(&ed25519_key).unwrap();
+        let derived_key_id = format!(
+            "{KEY_URI_PREFIX_JWK}{}",
+            derived.thumbprint().unwrap()
+        );
+        fixture
+            .keys
+            .set(
+                Some(TENANT),
+                &derived_key_id,
+                derived,
+                SetOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fixture.keys.list(Some(TENANT)).await.unwrap().len(), 2);
+
+        fixture
+            .discovery
+            .delete(TENANT, "did:example:delegate")
+            .await
+            .unwrap();
+
+        assert!(fixture.keys.list(Some(TENANT)).await.unwrap().is_empty());
+        assert!(fixture
+            .keys
+            .get(Some(TENANT), &ed25519_key_id, false)
+            .await
+            .unwrap()
+            .is_none());
     }
 }
