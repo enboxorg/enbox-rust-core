@@ -1,0 +1,180 @@
+{
+  "schemaVersion": 1,
+  "oracle": "enbox",
+  "source": {
+    "repository": "enboxorg/enbox",
+    "commit": "b619c75878b68cd4f21ffa76d60f760d43b0bacd",
+    "path": "packages/agent/src/connect-approval.ts",
+    "tool": "crates/dwn-rs-agent/tests/fixtures/generate-connect-session-fixture.ts"
+  },
+  "request": {
+    "clientDid": "did:jwk:eyJjcnYiOiJFZDI1NTE5Iiwia3R5IjoiT0tQIiwieCI6InV2NHBKS1hwNzhaZjd4UmFGOTBEeDl3VGlrbDIxYzZQbXpUUHpPTHR2RG8iLCJraWQiOiJIZ1hvM25fLWNUN29Bc0UzUFVkM1hMOUwwNHlRcklKM0c3MDBXRzZMNWx3IiwiYWxnIjoiRWREU0EifQ",
+    "appName": "Test App",
+    "permissionRequests": [
+      {
+        "moduleDefinition": {
+          "module": "https://example.com/notes",
+          "published": false,
+          "types": {},
+          "structure": {}
+        },
+        "permissionScopes": [
+          {
+            "interface": "Records",
+            "method": "Read",
+            "module": "https://example.com/notes"
+          }
+        ]
+      }
+    ],
+    "supportedDidMethods": [
+      "did:jwk"
+    ],
+    "nonce": "nonce-1",
+    "state": "state_1",
+    "responseKey": {
+      "kty": "OKP",
+      "crv": "X25519",
+      "x": "ERERERERERERERERERERERERERERERERERERERERERE"
+    },
+    "reply": {
+      "mode": "direct_post",
+      "callbackUrl": "https://relay.example/connect/callback"
+    }
+  },
+  "response": {
+    "providerDid": "did:jwk:eyJjcnYiOiJFZDI1NTE5Iiwia3R5IjoiT0tQIiwieCI6Ing3YmhfUTR2elNMR1lhUno5WkdPWHNRbGRiTWhyOFQ1eHFacTFtUnRKaUkiLCJraWQiOiJ0SW9aTWtNb1BiWFhkRThlUW9iSHpFMDFaUUNGanJHZGgyaEdmNFJ3VWpvIiwiYWxnIjoiRWREU0EifQ",
+    "delegateDid": "did:jwk:eyJjcnYiOiJFZDI1NTE5Iiwia3R5IjoiT0tQIiwieCI6IkRfa3BMcld2SU02QkxrazlmNWtPakp0bHYzMjVvSXZrcTcta08zaWZULW8iLCJraWQiOiJTMEs0N21kR3pJa2F5VzNYR0RpbkZpNmpMUk0xcFFLY09MZndPYVFGMlZBIiwiYWxnIjoiRWREU0EifQ",
+    "aud": "did:jwk:eyJjcnYiOiJFZDI1NTE5Iiwia3R5IjoiT0tQIiwieCI6InV2NHBKS1hwNzhaZjd4UmFGOTBEeDl3VGlrbDIxYzZQbXpUUHpPTHR2RG8iLCJraWQiOiJIZ1hvM25fLWNUN29Bc0UzUFVkM1hMOUwwNHlRcklKM0c3MDBXRzZMNWx3IiwiYWxnIjoiRWREU0EifQ",
+    "iat": 1700000000,
+    "exp": 1700000600,
+    "nonce": "nonce-1",
+    "state": "state_1",
+    "delegateGrants": [
+      {
+        "recordId": "bafyreibgzcjxs7y2x72bcqnshpovaa6w5kzqezidtzc55na62yhsctwdse",
+        "descriptor": {
+          "interface": "Records",
+          "method": "Write",
+          "module": "https://identity.foundation/dwn/permissions",
+          "modulePath": "grant",
+          "recipient": "did:jwk:eyJjcnYiOiJFZDI1NTE5Iiwia3R5IjoiT0tQIiwieCI6IkRfa3BMcld2SU02QkxrazlmNWtPakp0bHYzMjVvSXZrcTcta08zaWZULW8iLCJraWQiOiJTMEs0N21kR3pJa2F5VzNYR0RpbkZpNmpMUk0xcFFLY09MZndPYVFGMlZBIiwiYWxnIjoiRWREU0EifQ",
+          "tags": {
+            "module": "https://example.com/notes"
+          },
+          "dataCid": "bafkreibxnxmfcp5xxqt3p5gebm5d2gopyzjav3etijbulfssz5txwxupq4",
+          "dataSize": 338,
+          "dateCreated": "2025-01-01T00:00:00.000000Z",
+          "messageTimestamp": "2025-01-01T00:00:00.000000Z",
+          "dataFormat": "application/json"
+        },
+        "contextId": "bafyreibgzcjxs7y2x72bcqnshpovaa6w5kzqezidtzc55na62yhsctwdse",
+        "authorization": {
+          "signature": {
+            "payload": "eyJyZWNvcmRJZCI6ImJhZnlyZWliZ3pjanhzN3kyeDcyYmNxbnNocG92YWE2dzVrenFlemlkdHpjNTVuYTYyeWhzY3R3ZHNlIiwiZGVzY3JpcHRvckNpZCI6ImJhZnlyZWlma2VpdmVjNGVwN3l4MnJweDRscmlqZTNpaGd5d2JqNncyb3BtZzN5YWJreG1ydXQ0dnM0IiwiY29udGV4dElkIjoiYmFmeXJlaWJnemNqeHM3eTJ4NzJiY3Fuc2hwb3ZhYTZ3NWt6cWV6aWR0emM1NW5hNjJ5aHNjdHdkc2UifQ",
+            "signatures": [
+              {
+                "protected": "eyJraWQiOiJkaWQ6andrOmV5SmpjbllpT2lKRlpESTFOVEU1SWl3aWEzUjVJam9pVDB0UUlpd2llQ0k2SW5nM1ltaGZVVFIyZWxOTVIxbGhVbm81V2tkUFdITlJiR1JpVFdoeU9GUTFlSEZhY1RGdFVuUkthVWtpTENKcmFXUWlPaUowU1c5YVRXdE5iMUJpV0Zoa1JUaGxVVzlpU0hwRk1ERmFVVU5HYW5KSFpHZ3lhRWRtTkZKM1ZXcHZJaXdpWVd4bklqb2lSV1JFVTBFaWZRIzAiLCJhbGciOiJFZERTQSJ9",
+                "signature": "DFxh9OgIv7n1p8eSE3dWqnC-wNcIqQE-RAC0HH9BnIeQwg32yg9adcIJCZKuHSClHqNxK7x9BMtBOedKUAVbDw"
+              }
+            ]
+          }
+        },
+        "encodedData": "eyJkYXRlRXhwaXJlcyI6IjIwMjUtMDEtMDFUMDE6MDA6MDAuMDAwMDAwWiIsInNjb3BlIjp7ImludGVyZmFjZSI6IlJlY29yZHMiLCJtZXRob2QiOiJSZWFkIiwibW9kdWxlIjoiaHR0cHM6Ly9leGFtcGxlLmNvbS9ub3RlcyJ9LCJkZWxlZ2F0ZWQiOnRydWUsImNvbm5lY3RTZXNzaW9uIjp7ImlkIjoic2Vzc2lvbi0xIiwiYXBwbGljYXRpb25JZCI6ImFwcC0xIiwiYXBwTmFtZSI6IlRlc3QgQXBwIiwidHJhbnNwb3J0IjoicG9zdE1lc3NhZ2UiLCJjcmVhdGVkQXQiOiIyMDI1LTAxLTAxVDAwOjAwOjAwLjAwMDAwMFoiLCJleHBpcmVzQXQiOiIyMDI1LTAxLTAxVDAxOjAwOjAwLjAwMDAwMFoifX0"
+      },
+      {
+        "recordId": "bafyreie2tk53uahgybxuxt543s74xo4vecqfpkdkde2pfo5ad6f2erdiyq",
+        "descriptor": {
+          "interface": "Records",
+          "method": "Write",
+          "module": "https://identity.foundation/dwn/permissions",
+          "modulePath": "grant",
+          "recipient": "did:jwk:eyJjcnYiOiJFZDI1NTE5Iiwia3R5IjoiT0tQIiwieCI6IkRfa3BMcld2SU02QkxrazlmNWtPakp0bHYzMjVvSXZrcTcta08zaWZULW8iLCJraWQiOiJTMEs0N21kR3pJa2F5VzNYR0RpbkZpNmpMUk0xcFFLY09MZndPYVFGMlZBIiwiYWxnIjoiRWREU0EifQ",
+          "tags": {
+            "module": "https://identity.foundation/dwn/permissions"
+          },
+          "dataCid": "bafkreia3loes5ssmrg7dqnhpdrcphmixet6zftwt2at3jz5hguo7izayxy",
+          "dataSize": 431,
+          "dateCreated": "2025-01-01T00:00:00.000000Z",
+          "messageTimestamp": "2025-01-01T00:00:00.000000Z",
+          "dataFormat": "application/json"
+        },
+        "contextId": "bafyreie2tk53uahgybxuxt543s74xo4vecqfpkdkde2pfo5ad6f2erdiyq",
+        "authorization": {
+          "signature": {
+            "payload": "eyJyZWNvcmRJZCI6ImJhZnlyZWllMnRrNTN1YWhneWJ4dXh0NTQzczc0eG80dmVjcWZwa2RrZGUycGZvNWFkNmYyZXJkaXlxIiwiZGVzY3JpcHRvckNpZCI6ImJhZnlyZWlncGh5ZWVveXljYjZnZ3BmcWFscm1pMzN5ZWtoYmh3d2VscHNveWpiMnE2NDVvanVpcm95IiwiY29udGV4dElkIjoiYmFmeXJlaWUydGs1M3VhaGd5Ynh1eHQ1NDNzNzR4bzR2ZWNxZnBrZGtkZTJwZm81YWQ2ZjJlcmRpeXEifQ",
+            "signatures": [
+              {
+                "protected": "eyJraWQiOiJkaWQ6andrOmV5SmpjbllpT2lKRlpESTFOVEU1SWl3aWEzUjVJam9pVDB0UUlpd2llQ0k2SW5nM1ltaGZVVFIyZWxOTVIxbGhVbm81V2tkUFdITlJiR1JpVFdoeU9GUTFlSEZhY1RGdFVuUkthVWtpTENKcmFXUWlPaUowU1c5YVRXdE5iMUJpV0Zoa1JUaGxVVzlpU0hwRk1ERmFVVU5HYW5KSFpHZ3lhRWRtTkZKM1ZXcHZJaXdpWVd4bklqb2lSV1JFVTBFaWZRIzAiLCJhbGciOiJFZERTQSJ9",
+                "signature": "csMfzfa0VL4fpbFa6TjUDhAODEBPNACDQQaDeHE2MHUfM4LvZfFEOwCeNnScoVSt05XwXrs0yHB6EGc3uYjuDg"
+              }
+            ]
+          }
+        },
+        "encodedData": "eyJkYXRlRXhwaXJlcyI6IjIwMjUtMDEtMDFUMDE6MDA6MDAuMDAwMDAwWiIsInNjb3BlIjp7ImludGVyZmFjZSI6IlJlY29yZHMiLCJtZXRob2QiOiJXcml0ZSIsIm1vZHVsZSI6Imh0dHBzOi8vaWRlbnRpdHkuZm91bmRhdGlvbi9kd24vcGVybWlzc2lvbnMiLCJjb250ZXh0SWQiOiJiYWZ5cmVpYmd6Y2p4czd5Mng3MmJjcW5zaHBvdmFhNnc1a3pxZXppZHR6YzU1bmE2Mnloc2N0d2RzZSJ9LCJkZWxlZ2F0ZWQiOnRydWUsImNvbm5lY3RTZXNzaW9uIjp7ImlkIjoic2Vzc2lvbi0xIiwiYXBwbGljYXRpb25JZCI6ImFwcC0xIiwiYXBwTmFtZSI6IlRlc3QgQXBwIiwidHJhbnNwb3J0IjoicG9zdE1lc3NhZ2UiLCJjcmVhdGVkQXQiOiIyMDI1LTAxLTAxVDAwOjAwOjAwLjAwMDAwMFoiLCJleHBpcmVzQXQiOiIyMDI1LTAxLTAxVDAxOjAwOjAwLjAwMDAwMFoifX0"
+      }
+    ],
+    "delegatePortableDid": {
+      "uri": "did:jwk:eyJjcnYiOiJFZDI1NTE5Iiwia3R5IjoiT0tQIiwieCI6IkRfa3BMcld2SU02QkxrazlmNWtPakp0bHYzMjVvSXZrcTcta08zaWZULW8iLCJraWQiOiJTMEs0N21kR3pJa2F5VzNYR0RpbkZpNmpMUk0xcFFLY09MZndPYVFGMlZBIiwiYWxnIjoiRWREU0EifQ",
+      "document": {
+        "@context": [
+          "https://www.w3.org/ns/did/v1"
+        ],
+        "id": "did:jwk:eyJjcnYiOiJFZDI1NTE5Iiwia3R5IjoiT0tQIiwieCI6IkRfa3BMcld2SU02QkxrazlmNWtPakp0bHYzMjVvSXZrcTcta08zaWZULW8iLCJraWQiOiJTMEs0N21kR3pJa2F5VzNYR0RpbkZpNmpMUk0xcFFLY09MZndPYVFGMlZBIiwiYWxnIjoiRWREU0EifQ",
+        "verificationMethod": [
+          {
+            "id": "did:jwk:eyJjcnYiOiJFZDI1NTE5Iiwia3R5IjoiT0tQIiwieCI6IkRfa3BMcld2SU02QkxrazlmNWtPakp0bHYzMjVvSXZrcTcta08zaWZULW8iLCJraWQiOiJTMEs0N21kR3pJa2F5VzNYR0RpbkZpNmpMUk0xcFFLY09MZndPYVFGMlZBIiwiYWxnIjoiRWREU0EifQ#0",
+            "type": "JsonWebKey",
+            "controller": "did:jwk:eyJjcnYiOiJFZDI1NTE5Iiwia3R5IjoiT0tQIiwieCI6IkRfa3BMcld2SU02QkxrazlmNWtPakp0bHYzMjVvSXZrcTcta08zaWZULW8iLCJraWQiOiJTMEs0N21kR3pJa2F5VzNYR0RpbkZpNmpMUk0xcFFLY09MZndPYVFGMlZBIiwiYWxnIjoiRWREU0EifQ",
+            "publicKeyJwk": {
+              "crv": "Ed25519",
+              "kty": "OKP",
+              "x": "D_kpLrWvIM6BLkk9f5kOjJtlv325oIvkq7-kO3ifT-o",
+              "kid": "S0K47mdGzIkayW3XGDinFi6jLRM1pQKcOLfwOaQF2VA",
+              "alg": "EdDSA"
+            }
+          }
+        ],
+        "authentication": [
+          "did:jwk:eyJjcnYiOiJFZDI1NTE5Iiwia3R5IjoiT0tQIiwieCI6IkRfa3BMcld2SU02QkxrazlmNWtPakp0bHYzMjVvSXZrcTcta08zaWZULW8iLCJraWQiOiJTMEs0N21kR3pJa2F5VzNYR0RpbkZpNmpMUk0xcFFLY09MZndPYVFGMlZBIiwiYWxnIjoiRWREU0EifQ#0"
+        ],
+        "assertionMethod": [
+          "did:jwk:eyJjcnYiOiJFZDI1NTE5Iiwia3R5IjoiT0tQIiwieCI6IkRfa3BMcld2SU02QkxrazlmNWtPakp0bHYzMjVvSXZrcTcta08zaWZULW8iLCJraWQiOiJTMEs0N21kR3pJa2F5VzNYR0RpbkZpNmpMUk0xcFFLY09MZndPYVFGMlZBIiwiYWxnIjoiRWREU0EifQ#0"
+        ],
+        "capabilityInvocation": [
+          "did:jwk:eyJjcnYiOiJFZDI1NTE5Iiwia3R5IjoiT0tQIiwieCI6IkRfa3BMcld2SU02QkxrazlmNWtPakp0bHYzMjVvSXZrcTcta08zaWZULW8iLCJraWQiOiJTMEs0N21kR3pJa2F5VzNYR0RpbkZpNmpMUk0xcFFLY09MZndPYVFGMlZBIiwiYWxnIjoiRWREU0EifQ#0"
+        ],
+        "capabilityDelegation": [
+          "did:jwk:eyJjcnYiOiJFZDI1NTE5Iiwia3R5IjoiT0tQIiwieCI6IkRfa3BMcld2SU02QkxrazlmNWtPakp0bHYzMjVvSXZrcTcta08zaWZULW8iLCJraWQiOiJTMEs0N21kR3pJa2F5VzNYR0RpbkZpNmpMUk0xcFFLY09MZndPYVFGMlZBIiwiYWxnIjoiRWREU0EifQ#0"
+        ],
+        "keyAgreement": [
+          "did:jwk:eyJjcnYiOiJFZDI1NTE5Iiwia3R5IjoiT0tQIiwieCI6IkRfa3BMcld2SU02QkxrazlmNWtPakp0bHYzMjVvSXZrcTcta08zaWZULW8iLCJraWQiOiJTMEs0N21kR3pJa2F5VzNYR0RpbkZpNmpMUk0xcFFLY09MZndPYVFGMlZBIiwiYWxnIjoiRWREU0EifQ#0"
+        ]
+      },
+      "metadata": {},
+      "privateKeys": [
+        {
+          "crv": "Ed25519",
+          "d": "9SZ2O924Np1WILmNtCddHbgJkZ7nNXmzeZaLmJfsHmA",
+          "kty": "OKP",
+          "x": "D_kpLrWvIM6BLkk9f5kOjJtlv325oIvkq7-kO3ifT-o",
+          "kid": "S0K47mdGzIkayW3XGDinFi6jLRM1pQKcOLfwOaQF2VA",
+          "alg": "EdDSA"
+        },
+        {
+          "kty": "OKP",
+          "crv": "X25519",
+          "d": "cEBn5xqNJKNQ5qmiiLDUV8xMDF3aCo2AvkVdc3byon0",
+          "x": "NKXk8s_9XUYRvxvXR6TsPXr85GjTi155FY-IDLKUCRc",
+          "kid": "cTisDWswJIB8ESWAHeF_8m1N7hJSHyv1AlVOF50Oh44"
+        }
+      ]
+    },
+    "sessionRevocations": [
+      {
+        "grantId": "bafyreibgzcjxs7y2x72bcqnshpovaa6w5kzqezidtzc55na62yhsctwdse",
+        "revocationGrantId": "bafyreie2tk53uahgybxuxt543s74xo4vecqfpkdkde2pfo5ad6f2erdiyq"
+      }
+    ]
+  }
+}

@@ -104,13 +104,13 @@ pub fn reconcile_connection_status_grants(
     owner_grants
         .into_iter()
         .filter(|grant| {
-            grant.connect_session.as_ref().is_some_and(|session| {
-                complete_sessions.contains(&session.id)
-            })
+            grant
+                .connect_session
+                .as_ref()
+                .is_some_and(|session| complete_sessions.contains(&session.id))
         })
         .map(|grant| {
-            let revoked = active_owner_grant_ids
-                .is_some_and(|active| !active.contains(&grant.id));
+            let revoked = active_owner_grant_ids.is_some_and(|active| !active.contains(&grant.id));
             ConnectionStatusGrant { revoked, ..grant }
         })
         .collect()
@@ -202,10 +202,8 @@ fn derive_status_from_group(
         .min()
         .unwrap_or(first.date_expires);
     let lifetime_ms = (expires_at - newest.created_at).num_milliseconds();
-    let default_threshold_ms =
-        ((lifetime_ms as f64 / 1000.0 * 0.1).max(0.0) * 1000.0).min(
-            MAX_DEFAULT_EXPIRING_SOON_THRESHOLD_SECONDS as f64 * 1000.0,
-        );
+    let default_threshold_ms = ((lifetime_ms as f64 / 1000.0 * 0.1).max(0.0) * 1000.0)
+        .min(MAX_DEFAULT_EXPIRING_SOON_THRESHOLD_SECONDS as f64 * 1000.0);
     let threshold_ms = threshold_override
         .map(|seconds| seconds as f64 * 1000.0)
         .unwrap_or(default_threshold_ms);
@@ -230,7 +228,9 @@ fn derive_status_from_group(
     }
 }
 
-fn collect_session_grant_ids(grants: &[ConnectionStatusGrant]) -> BTreeMap<String, BTreeSet<String>> {
+fn collect_session_grant_ids(
+    grants: &[ConnectionStatusGrant],
+) -> BTreeMap<String, BTreeSet<String>> {
     let mut ids: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for grant in grants {
         let Some(session) = &grant.connect_session else {
@@ -253,7 +253,11 @@ mod tests {
         value.parse().unwrap()
     }
 
-    fn session(id: &str, created_at: DateTime<Utc>, expires_at: DateTime<Utc>) -> ConnectSessionMetadata {
+    fn session(
+        id: &str,
+        created_at: DateTime<Utc>,
+        expires_at: DateTime<Utc>,
+    ) -> ConnectSessionMetadata {
         ConnectSessionMetadata {
             id: id.to_string(),
             application_id: None,
@@ -305,12 +309,9 @@ mod tests {
 
         // Exactly at expiry is expired, one millisecond before is expiring-soon.
         assert_eq!(
-            compute_connection_status(
-                &[base_grant.clone()],
-                &options(expires, None),
-            )
-            .unwrap()
-            .state,
+            compute_connection_status(&[base_grant.clone()], &options(expires, None),)
+                .unwrap()
+                .state,
             ConnectionState::Expired
         );
         assert_eq!(
@@ -335,7 +336,10 @@ mod tests {
         assert_eq!(
             compute_connection_status(
                 &[base_grant.clone()],
-                &options(expires - chrono::Duration::seconds(360) - chrono::Duration::milliseconds(1), None),
+                &options(
+                    expires - chrono::Duration::seconds(360) - chrono::Duration::milliseconds(1),
+                    None
+                ),
             )
             .unwrap()
             .state,
@@ -374,10 +378,13 @@ mod tests {
         // Newest approval by creation time; tie goes to higher session id.
         let older = grant("old", Some(session("s0", created, expires)), expires, false);
         assert_eq!(
-            compute_connection_status(&[older.clone(), base_grant.clone()], &options(created, None))
-                .unwrap()
-                .connect_session_id
-                .as_deref(),
+            compute_connection_status(
+                &[older.clone(), base_grant.clone()],
+                &options(created, None)
+            )
+            .unwrap()
+            .connect_session_id
+            .as_deref(),
             Some("s1")
         );
         let tie = grant("tie", Some(session("s2", created, expires)), expires, false);
@@ -430,15 +437,27 @@ mod tests {
         assert!(reconciled.iter().find(|g| g.id == "g2").unwrap().revoked);
 
         // Incomplete approvals contribute no status.
-        let incomplete = vec![grant("g3", Some(session("s2", created, expires)), expires, false)];
+        let incomplete = vec![grant(
+            "g3",
+            Some(session("s2", created, expires)),
+            expires,
+            false,
+        )];
         let owner_both = [owner_two, incomplete].concat();
         let delegate_both = [
             delegate_two,
-            vec![grant("g4", Some(session("s2", created, expires)), expires, false)],
+            vec![grant(
+                "g4",
+                Some(session("s2", created, expires)),
+                expires,
+                false,
+            )],
         ]
         .concat();
         let reconciled = reconcile_connection_status_grants(owner_both, &delegate_both, None);
-        assert!(reconciled.iter().all(|g| g.connect_session.as_ref().unwrap().id == "s1"));
+        assert!(reconciled
+            .iter()
+            .all(|g| g.connect_session.as_ref().unwrap().id == "s1"));
     }
 
     #[test]
@@ -449,7 +468,9 @@ mod tests {
             Err(ConnectionStatusError::InvalidThreshold)
         );
         assert_eq!(
-            compute_connection_status(&[], &options(now, None)).unwrap().state,
+            compute_connection_status(&[], &options(now, None))
+                .unwrap()
+                .state,
             ConnectionState::None
         );
     }
