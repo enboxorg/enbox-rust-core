@@ -18,7 +18,7 @@ use dwn_rs_core::descriptors::records::{DateSort, QueryDescriptor, ReadDescripto
 use dwn_rs_core::descriptors::{Descriptor, MessageDescriptor, ModulesQueryDescriptor, Records};
 use dwn_rs_core::encryption::resolution::{
     parse_grant_key_payload, verify_grant_key_resolution, DeliveryTags, GrantKeyPayload,
-    KeyMaterial, PayloadScope, ResolutionError, ResolutionInput, ResolutionTarget,
+    ResolutionError, ResolutionInput, ResolutionTarget,
 };
 use dwn_rs_core::encryption::{
     derive_private_key_bytes, ContentEncryptionAlgorithm, DerivationScheme, EncryptionEnvelope,
@@ -274,12 +274,12 @@ impl DelegateDecryptionKeyCache {
         let module = "https://example.com/notes".to_string();
         let payload = GrantKeyPayload {
             grant_id: "grant-test".to_string(),
-            scope: PayloadScope {
+            scope: dwn_rs_core::encryption::resolution::PayloadScope {
                 scheme: "modulePath".to_string(),
                 module: module.clone(),
                 module_path: None,
             },
-            key_material: KeyMaterial {
+            key_material: dwn_rs_core::encryption::resolution::KeyMaterial {
                 algorithm: KEY_AGREEMENT_ALGORITHM.to_string(),
                 derivation_scheme: "modulePath".to_string(),
                 key_id: key_id.clone(),
@@ -2127,12 +2127,12 @@ mod tests {
             }
             GrantKeyPayload {
                 grant_id: self.grant_id(),
-                scope: PayloadScope {
+                scope: dwn_rs_core::encryption::resolution::PayloadScope {
                     scheme: "modulePath".to_string(),
                     module: MODULE.to_string(),
                     module_path: module_path.map(str::to_string),
                 },
-                key_material: KeyMaterial {
+                key_material: dwn_rs_core::encryption::resolution::KeyMaterial {
                     algorithm: KEY_AGREEMENT_ALGORITHM.to_string(),
                     derivation_scheme: "modulePath".to_string(),
                     key_id,
@@ -2480,12 +2480,12 @@ mod tests {
         }
         let payload = GrantKeyPayload {
             grant_id: "grant-1".to_string(),
-            scope: PayloadScope {
+            scope: dwn_rs_core::encryption::resolution::PayloadScope {
                 scheme: "modulePath".to_string(),
                 module: MODULE.to_string(),
                 module_path: module_path.map(str::to_string),
             },
-            key_material: KeyMaterial {
+            key_material: dwn_rs_core::encryption::resolution::KeyMaterial {
                 algorithm: KEY_AGREEMENT_ALGORITHM.to_string(),
                 derivation_scheme: "modulePath".to_string(),
                 key_id,
