@@ -1205,6 +1205,7 @@ impl AuthManager {
         let session = self.current_session();
         let did = session.as_ref().map(|session| session.did().to_string());
         let lock_result = self.sessions.lock().await;
+        self.delegate_key_cleaner.clear_all_delegate_decryption_keys();
         lock_unpoisoned(&self.inner).session = None;
         match lock_result {
             Ok(()) => {
@@ -2903,6 +2904,30 @@ mod tests {
             old.ensure_active().await.unwrap_err().code(),
             "AgentSessionEnded"
         );
+    }
+
+    #[tokio::test]
+    async fn lock_clears_all_delegate_decryption_keys() {
+        let fixture = fixture_with_vault(true).await;
+        fixture.manager.lock().await.unwrap();
+        fixture.vault.unlock(PASSWORD).await.unwrap();
+        let cache = Arc::new(DelegateDecryptionKeyCache::new(system_clock()));
+        cache.seed_entry_for_test("did:example:first-delegate");
+        cache.seed_entry_for_test("did:example:second-delegate");
+        assert_eq!(cache.entry_count(), 2);
+        let mut options = AuthManagerOptions::new(
+            fixture.vault.clone(),
+            fixture.storage.clone(),
+            IdentityDiscovery::new(
+                fixture.identities.clone(),
+                fixture.dids.clone(),
+                fixture.keys.clone(),
+            ),
+        );
+        options.delegate_key_cleaner = Some(cache.clone());
+        let manager = AuthManager::create(options).await.unwrap();
+        manager.lock().await.unwrap();
+        assert_eq!(cache.entry_count(), 0);
     }
 
     #[tokio::test]
