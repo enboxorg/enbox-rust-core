@@ -6915,6 +6915,40 @@ mod tests {
         }
     }
 
+    struct FailingSessionStorage {
+        inner: Arc<MemoryStorage>,
+        fail_session_sets: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl StorageAdapter for FailingSessionStorage {
+        fn get<'a>(&'a self, key: &'a str) -> StorageFuture<'a, Option<String>> {
+            self.inner.get(key)
+        }
+
+        fn set<'a>(&'a self, key: &'a str, value: &'a str) -> StorageFuture<'a, ()> {
+            if key == STORAGE_KEY_SESSION
+                && self
+                    .fail_session_sets
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Box::pin(async { Err(StorageError::failed("injected session failure")) });
+            }
+            self.inner.set(key, value)
+        }
+
+        fn remove<'a>(&'a self, key: &'a str) -> StorageFuture<'a, ()> {
+            self.inner.remove(key)
+        }
+
+        fn clear(&self) -> StorageFuture<'_, ()> {
+            self.inner.clear()
+        }
+
+        fn close(&self) -> StorageFuture<'_, ()> {
+            self.inner.close()
+        }
+    }
+
     struct GatedStorage {
         inner: Arc<MemoryStorage>,
         gate_armed: std::sync::atomic::AtomicBool,
@@ -7639,6 +7673,88 @@ mod tests {
                     revocation_grant_id: "old-rev-keep".to_string(),
                 },
             ]
+        );
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-010
+    async fn refresh_persist_failure_leaves_the_old_session_unchanged() {
+        let fixture = fixture_with_vault(true).await;
+        fixture.manager.lock().await.unwrap();
+        fixture
+            .add_identity(
+                "did:example:delegate",
+                "Delegate",
+                Some("did:example:owner"),
+                2,
+            )
+            .await;
+        persist_session_binding(
+            fixture.storage.as_ref(),
+            "did:example:owner",
+            Some("did:example:delegate"),
+            Some(vec![RevocationEntry {
+                grant_id: "old-grant".to_string(),
+                revocation_grant_id: "old-rev".to_string(),
+            }]),
+        )
+        .await
+        .unwrap();
+        let fail_session_sets = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let storage = Arc::new(FailingSessionStorage {
+            inner: fixture.storage.clone(),
+            fail_session_sets: fail_session_sets.clone(),
+        });
+        let source = RecordingGrantSource::new(false);
+        let mut options = manager_options(&fixture);
+        options.storage = storage;
+        options.remote_grant_source = Some(source);
+        options.clock = Some(Arc::new(Utc::now));
+        let manager = AuthManager::create(options).await.unwrap();
+        let old_session = manager
+            .connect_headless(HeadlessConnectOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        let persisted_before = read_persisted_session(fixture.storage.as_ref())
+            .await
+            .unwrap();
+        let keys_before = fixture
+            .keys
+            .list(Some(&fixture.tenant))
+            .await
+            .unwrap()
+            .len();
+        let request = refresh_request("did:example:delegate", "did:example:owner");
+        let response = refresh_response(
+            "did:example:delegate",
+            "did:example:owner",
+            "new-grant",
+            "new-rev",
+        );
+        fail_session_sets.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let pending = manager.begin_refresh().await.unwrap();
+        let error = manager
+            .complete_refresh(pending, &request, response)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "AuthStorageFailed");
+        assert!(manager.session().is_some());
+        assert!(old_session.ensure_active().await.is_ok());
+        assert_eq!(
+            read_persisted_session(fixture.storage.as_ref())
+                .await
+                .unwrap(),
+            persisted_before
+        );
+        assert_eq!(
+            fixture
+                .keys
+                .list(Some(&fixture.tenant))
+                .await
+                .unwrap()
+                .len(),
+            keys_before
         );
     }
 
