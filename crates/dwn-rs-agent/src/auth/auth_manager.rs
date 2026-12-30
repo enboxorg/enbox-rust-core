@@ -740,10 +740,10 @@ fn merge_refresh_revocations(
         if grant_ids.contains(&old.grant_id) || revocation_ids.contains(&old.revocation_grant_id) {
             continue;
         }
-        let Some(expires_at) = expiry.get(&old.grant_id) else {
-            continue;
-        };
-        if *expires_at <= now {
+        if expiry
+            .get(&old.grant_id)
+            .is_some_and(|expires_at| *expires_at <= now)
+        {
             continue;
         }
         grant_ids.insert(old.grant_id.clone());
@@ -7514,12 +7514,20 @@ mod tests {
         let fixture = fixture_with_vault(true).await;
         let source = RecordingGrantSource::new(false);
         let now = Utc::now();
-        source.set_local_grants(vec![connect_grant_entry(
-            "old-grant-keep",
-            "did:example:owner",
-            "did:example:delegate",
-            now + chrono::Duration::hours(1),
-        )]);
+        source.set_local_grants(vec![
+            connect_grant_entry(
+                "old-grant-keep",
+                "did:example:owner",
+                "did:example:delegate",
+                now + chrono::Duration::hours(1),
+            ),
+            connect_grant_entry(
+                "old-grant-expired",
+                "did:example:owner",
+                "did:example:delegate",
+                now - chrono::Duration::hours(1),
+            ),
+        ]);
         let (manager, old_session) = refresh_manager(&fixture, source.clone()).await;
         let request = refresh_request("did:example:delegate", "did:example:owner");
         let response = refresh_response(
@@ -7539,6 +7547,52 @@ mod tests {
         assert_eq!(new_session.delegate_did(), Some("did:example:delegate"));
         assert_ne!(new_session.generation(), old_session.generation());
         assert!(old_session.ensure_active().await.is_err());
+        let persisted = read_persisted_session(fixture.storage.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            persisted.revocations,
+            vec![
+                RevocationEntry {
+                    grant_id: "new-grant".to_string(),
+                    revocation_grant_id: "new-rev".to_string(),
+                },
+                RevocationEntry {
+                    grant_id: "old-grant-keep".to_string(),
+                    revocation_grant_id: "old-rev-keep".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-010
+    async fn refresh_keeps_earlier_mapping_when_grant_is_not_found_locally() {
+        let fixture = fixture_with_vault(true).await;
+        let source = RecordingGrantSource::new(false);
+        let now = Utc::now();
+        source.set_local_grants(vec![connect_grant_entry(
+            "old-grant-expired",
+            "did:example:owner",
+            "did:example:delegate",
+            now - chrono::Duration::hours(1),
+        )]);
+        let (manager, _old_session) = refresh_manager(&fixture, source.clone()).await;
+        let request = refresh_request("did:example:delegate", "did:example:owner");
+        let response = refresh_response(
+            "did:example:delegate",
+            "did:example:owner",
+            "new-grant",
+            "new-rev",
+        );
+
+        let pending = manager.begin_refresh().await.unwrap();
+        manager
+            .complete_refresh(pending, &request, response)
+            .await
+            .unwrap();
+
         let persisted = read_persisted_session(fixture.storage.as_ref())
             .await
             .unwrap()
