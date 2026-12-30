@@ -14,6 +14,7 @@ use std::fmt;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -24,6 +25,8 @@ use crate::permissions::{PermissionsApi, PermissionsError};
 use crate::stores::StoreDwnProcessor;
 
 mod sync;
+
+const SYNC_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub use self::sync::{
     MemorySessionSyncControl, MemorySessionSyncState, SessionSyncBinding, SessionSyncControl,
@@ -430,8 +433,17 @@ impl AgentSession {
         }
 
         if let Some(control) = &self.runtime.sync {
-            if let Err(error) = control.stop(self.sync_binding()).await {
-                first_error.get_or_insert(error);
+            match tokio::time::timeout(SYNC_STOP_TIMEOUT, control.stop(self.sync_binding())).await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    first_error.get_or_insert(error);
+                }
+                Err(_) => {
+                    first_error.get_or_insert(SessionError::Sync {
+                        operation: "stop sync",
+                        detail: "timed out after 2s".to_string(),
+                    });
+                }
             }
         }
 
