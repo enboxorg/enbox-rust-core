@@ -485,12 +485,9 @@ where
                 .await
                 .map_err(|error| error.to_string().into());
         }
-        if permissions::authorize_delegated_records_write(message, auth, &self.message_store)
+        permissions::authorize_delegated_records_write(message, auth, &self.message_store)
             .await
-            .map_err(|error| error.to_string())?
-        {
-            return Ok(());
-        }
+            .map_err(|error| error.to_string())?;
         if auth.author == tenant {
             return Ok(());
         }
