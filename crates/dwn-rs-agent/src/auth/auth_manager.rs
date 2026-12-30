@@ -1341,32 +1341,84 @@ impl AuthManager {
                 metadata
             }
         };
+        self.finish_connect_import(
+            &attempt,
+            &tenant,
+            &identity,
+            &provider_did,
+            &delegate_did,
+            validated,
+            revocations,
+            created_identity,
+        )
+        .await
+    }
+
+    async fn cleanup_failed_first_connect(&self, tenant: &str, delegate_did: &str) {
+        if self.current_session().is_some_and(|session| {
+            !session.lifecycle().is_ended()
+                && session.delegate_did() == Some(delegate_did)
+        }) {
+            return;
+        }
+        let binding_names_delegate = match read_persisted_session(self.storage.as_ref()).await {
+            Ok(Some(session)) => session.delegate_did.as_deref() == Some(delegate_did),
+            Ok(None) => false,
+            Err(_) => true,
+        };
+        if binding_names_delegate {
+            self.emit(AuthEvent::SessionCleanupFailed {
+                error: SessionError::Cleanup {
+                    operation: "restore persisted session binding",
+                    target: delegate_did.to_string(),
+                    detail: "binding still names the failed delegate; keeping its identity"
+                        .to_string(),
+                },
+            });
+            return;
+        }
+        if let Err(error) = self.identity_discovery.delete(tenant, delegate_did).await {
+            self.emit(AuthEvent::SessionCleanupFailed {
+                error: SessionError::Cleanup {
+                    operation: "remove failed delegate identity",
+                    target: delegate_did.to_string(),
+                    detail: error.to_string(),
+                },
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_connect_import(
+        &self,
+        attempt: &ConnectionAttempt<'_>,
+        tenant: &str,
+        identity: &IdentityMetadata,
+        connected_did: &str,
+        delegate_did: &str,
+        validated: Vec<ValidatedGrant>,
+        revocations: Vec<RevocationEntry>,
+        created_identity: bool,
+    ) -> Result<AgentSession, AuthManagerError> {
         let result = self
-            .finish_connect_import(
-                &attempt,
-                &identity,
-                &provider_did,
-                &delegate_did,
+            .drive_connect_import(
+                attempt,
+                identity,
+                connected_did,
+                delegate_did,
                 validated,
                 revocations,
                 created_identity,
             )
             .await;
         if result.is_err() && created_identity {
-            let binding_names_delegate = match read_persisted_session(self.storage.as_ref()).await {
-                Ok(Some(session)) => session.delegate_did.as_deref() == Some(delegate_did.as_str()),
-                Ok(None) => false,
-                Err(_) => true,
-            };
-            if !binding_names_delegate {
-                let _ = self.identity_discovery.delete(&tenant, &delegate_did).await;
-            }
+            self.cleanup_failed_first_connect(tenant, delegate_did).await;
         }
         result
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn finish_connect_import(
+    async fn drive_connect_import(
         &self,
         attempt: &ConnectionAttempt<'_>,
         identity: &IdentityMetadata,
@@ -8935,6 +8987,12 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+        assert!(!fixture
+            .keys
+            .list(Some(&fixture.tenant))
+            .await
+            .unwrap()
+            .is_empty());
         let persisted = read_persisted_session(fixture.storage.as_ref())
             .await
             .unwrap()
@@ -9034,5 +9092,174 @@ mod tests {
             outcome.session.unwrap().delegate_did(),
             Some("did:example:old-delegate")
         );
+    }
+
+    struct RollbackFailingStorage {
+        inner: Arc<MemoryStorage>,
+        gate_armed: std::sync::atomic::AtomicBool,
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl StorageAdapter for RollbackFailingStorage {
+        fn get<'a>(&'a self, key: &'a str) -> StorageFuture<'a, Option<String>> {
+            self.inner.get(key)
+        }
+
+        fn set<'a>(&'a self, key: &'a str, value: &'a str) -> StorageFuture<'a, ()> {
+            if key == STORAGE_KEY_SESSION
+                && self
+                    .gate_armed
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let started = self.started.clone();
+                let release = self.release.clone();
+                let inner = self.inner.clone();
+                let key = key.to_string();
+                let value = value.to_string();
+                return Box::pin(async move {
+                    started.notify_one();
+                    release.notified().await;
+                    inner.set(&key, &value).await
+                });
+            }
+            self.inner.set(key, value)
+        }
+
+        fn remove<'a>(&'a self, key: &'a str) -> StorageFuture<'a, ()> {
+            if key == STORAGE_KEY_SESSION {
+                return Box::pin(async { Err(StorageError::failed("injected rollback failure")) });
+            }
+            self.inner.remove(key)
+        }
+
+        fn clear(&self) -> StorageFuture<'_, ()> {
+            self.inner.clear()
+        }
+
+        fn close(&self) -> StorageFuture<'_, ()> {
+            self.inner.close()
+        }
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-008
+    async fn failed_first_connect_removes_identity_keys_and_binding() {
+        let fixture = fixture_with_vault(true).await;
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let storage = Arc::new(GatedStorage {
+            inner: fixture.storage.clone(),
+            gate_armed: std::sync::atomic::AtomicBool::new(true),
+            started: started.clone(),
+            release: release.clone(),
+        });
+        let mut options = manager_options(&fixture);
+        options.storage = storage;
+        options.remote_grant_source = Some(RecordingGrantSource::new(false));
+        let manager = AuthManager::create(options).await.unwrap();
+        let (delegate_did, portable) = connect_delegate_portable(37);
+        let (request, response) = connect_exchange(
+            &delegate_did,
+            Some(portable),
+            "did:example:owner",
+            "grant-1",
+        );
+        let pending = manager.begin_connect().unwrap();
+        let mut complete = Box::pin(manager.complete_connect(
+            pending,
+            &request,
+            response,
+            CompleteConnectOptions::with_password(PASSWORD),
+        ));
+        tokio::select! {
+            _ = &mut complete => panic!("connect completed before the binding write"),
+            _ = started.notified() => {}
+        }
+        manager.invalidate_connection_attempts();
+        release.notify_one();
+        let error = complete.await.unwrap_err();
+        assert_eq!(error.code(), "AuthManagerConnectionInvalidated");
+
+        assert!(manager
+            .identity_discovery
+            .get(&fixture.tenant, &delegate_did)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(fixture
+            .keys
+            .list(Some(&fixture.tenant))
+            .await
+            .unwrap()
+            .is_empty());
+        let persisted = read_persisted_session(fixture.storage.as_ref())
+            .await
+            .unwrap();
+        assert!(persisted
+            .as_ref()
+            .and_then(|session| session.delegate_did.as_deref())
+            .is_none_or(|delegate| delegate != delegate_did));
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-008
+    async fn failed_first_connect_keeps_identity_and_reports_when_binding_rollback_fails() {
+        let fixture = fixture_with_vault(true).await;
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let storage = Arc::new(RollbackFailingStorage {
+            inner: fixture.storage.clone(),
+            gate_armed: std::sync::atomic::AtomicBool::new(true),
+            started: started.clone(),
+            release: release.clone(),
+        });
+        let mut options = manager_options(&fixture);
+        options.storage = storage;
+        options.remote_grant_source = Some(RecordingGrantSource::new(false));
+        let manager = AuthManager::create(options).await.unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let _subscription = manager.on(move |event| captured.lock().unwrap().push(event.clone()));
+        let (delegate_did, portable) = connect_delegate_portable(38);
+        let (request, response) = connect_exchange(
+            &delegate_did,
+            Some(portable),
+            "did:example:owner",
+            "grant-1",
+        );
+        let pending = manager.begin_connect().unwrap();
+        let mut complete = Box::pin(manager.complete_connect(
+            pending,
+            &request,
+            response,
+            CompleteConnectOptions::with_password(PASSWORD),
+        ));
+        tokio::select! {
+            _ = &mut complete => panic!("connect completed before the binding write"),
+            _ = started.notified() => {}
+        }
+        manager.invalidate_connection_attempts();
+        release.notify_one();
+        let error = complete.await.unwrap_err();
+        assert_eq!(error.code(), "AuthManagerConnectionInvalidated");
+
+        assert!(manager
+            .identity_discovery
+            .get(&fixture.tenant, &delegate_did)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(!fixture
+            .keys
+            .list(Some(&fixture.tenant))
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(events.lock().unwrap().iter().any(|event| matches!(
+            event,
+            AuthEvent::SessionCleanupFailed { error }
+                if error.code() == "AgentSessionCleanupFailed"
+        )));
     }
 }
