@@ -759,6 +759,7 @@ fn merge_refresh_revocations(
 async fn restore_persisted_session(
     storage: &dyn StorageAdapter,
     previous: Option<&PersistedSession>,
+    retry_context_before: Option<&str>,
 ) {
     match previous {
         Some(previous) => {
@@ -768,6 +769,16 @@ async fn restore_persisted_session(
         }
         None => {
             let _ = storage.remove(STORAGE_KEY_SESSION).await;
+        }
+    }
+    match retry_context_before {
+        Some(value) => {
+            let _ = storage
+                .set(STORAGE_KEY_REVOCATION_RETRY_CONTEXT, value)
+                .await;
+        }
+        None => {
+            let _ = storage.remove(STORAGE_KEY_REVOCATION_RETRY_CONTEXT).await;
         }
     }
 }
@@ -1389,6 +1400,10 @@ impl AuthManager {
         self.assert_attempt_active(attempt)?;
 
         let previous = read_persisted_session(self.storage.as_ref()).await?;
+        let retry_context_before = self
+            .storage
+            .get(STORAGE_KEY_REVOCATION_RETRY_CONTEXT)
+            .await?;
         let previous_delegate = previous
             .as_ref()
             .and_then(|session| session.delegate_did.clone());
@@ -1400,16 +1415,12 @@ impl AuthManager {
         )
         .await?;
         if let Err(error) = self.assert_attempt_active(attempt) {
-            match previous.as_ref() {
-                Some(previous) => {
-                    if let Ok(json) = serde_json::to_string(previous) {
-                        let _ = self.storage.set(STORAGE_KEY_SESSION, &json).await;
-                    }
-                }
-                None => {
-                    let _ = self.storage.remove(STORAGE_KEY_SESSION).await;
-                }
-            }
+            restore_persisted_session(
+                self.storage.as_ref(),
+                previous.as_ref(),
+                retry_context_before.as_deref(),
+            )
+            .await;
             return Err(error);
         }
         self.push_pending_sync_actions(outcome.pending_sync_actions);
@@ -1593,6 +1604,10 @@ impl AuthManager {
         }
 
         let previous = read_persisted_session(self.storage.as_ref()).await?;
+        let retry_context_before = self
+            .storage
+            .get(STORAGE_KEY_REVOCATION_RETRY_CONTEXT)
+            .await?;
         let old_revocations = previous
             .as_ref()
             .filter(|persisted| {
@@ -1624,11 +1639,21 @@ impl AuthManager {
         )
         .await?;
         if let Err(error) = self.assert_attempt_active(&attempt) {
-            restore_persisted_session(self.storage.as_ref(), previous.as_ref()).await;
+            restore_persisted_session(
+                self.storage.as_ref(),
+                previous.as_ref(),
+                retry_context_before.as_deref(),
+            )
+            .await;
             return Err(error);
         }
         if !self.is_session_current(&session) {
-            restore_persisted_session(self.storage.as_ref(), previous.as_ref()).await;
+            restore_persisted_session(
+                self.storage.as_ref(),
+                previous.as_ref(),
+                retry_context_before.as_deref(),
+            )
+            .await;
             return Err(AuthManagerError::ConnectionInvalidated {
                 detail: "Refresh was invalidated by a session lifecycle change.".to_string(),
             });
@@ -6890,6 +6915,51 @@ mod tests {
         }
     }
 
+    struct GatedStorage {
+        inner: Arc<MemoryStorage>,
+        gate_armed: std::sync::atomic::AtomicBool,
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl StorageAdapter for GatedStorage {
+        fn get<'a>(&'a self, key: &'a str) -> StorageFuture<'a, Option<String>> {
+            self.inner.get(key)
+        }
+
+        fn set<'a>(&'a self, key: &'a str, value: &'a str) -> StorageFuture<'a, ()> {
+            if key == STORAGE_KEY_SESSION
+                && self
+                    .gate_armed
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let started = self.started.clone();
+                let release = self.release.clone();
+                let inner = self.inner.clone();
+                let key = key.to_string();
+                let value = value.to_string();
+                return Box::pin(async move {
+                    started.notify_one();
+                    release.notified().await;
+                    inner.set(&key, &value).await
+                });
+            }
+            self.inner.set(key, value)
+        }
+
+        fn remove<'a>(&'a self, key: &'a str) -> StorageFuture<'a, ()> {
+            self.inner.remove(key)
+        }
+
+        fn clear(&self) -> StorageFuture<'_, ()> {
+            self.inner.clear()
+        }
+
+        fn close(&self) -> StorageFuture<'_, ()> {
+            self.inner.close()
+        }
+    }
+
     struct HookedStorage {
         inner: Arc<MemoryStorage>,
         session_reads: AtomicUsize,
@@ -8756,6 +8826,97 @@ mod tests {
         assert_eq!(
             persisted.delegate_did.as_deref(),
             Some(delegate_did.as_str())
+        );
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-011
+    async fn failed_delegate_replacement_restores_binding_and_journal() {
+        let fixture = fixture_with_vault(true).await;
+        fixture
+            .add_identity(
+                "did:example:old-delegate",
+                "Old Delegate",
+                Some("did:example:owner"),
+                41,
+            )
+            .await;
+        persist_session_binding(
+            fixture.storage.as_ref(),
+            "did:example:owner",
+            Some("did:example:old-delegate"),
+            Some(vec![RevocationEntry {
+                grant_id: "old-grant".to_string(),
+                revocation_grant_id: "old-rev".to_string(),
+            }]),
+        )
+        .await
+        .unwrap();
+        fixture.manager.lock().await.unwrap();
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let storage = Arc::new(GatedStorage {
+            inner: fixture.storage.clone(),
+            gate_armed: std::sync::atomic::AtomicBool::new(true),
+            started: started.clone(),
+            release: release.clone(),
+        });
+        let source = RecordingGrantSource::new(false);
+        let mut options = manager_options(&fixture);
+        options.storage = storage;
+        options.remote_grant_source = Some(source);
+        let manager = AuthManager::create(options).await.unwrap();
+        let (delegate_did, portable) = connect_delegate_portable(43);
+        let (request, response) = connect_exchange(
+            &delegate_did,
+            Some(portable),
+            "did:example:owner",
+            "grant-1",
+        );
+        let pending = manager.begin_connect().unwrap();
+        let mut complete = Box::pin(manager.complete_connect(
+            pending,
+            &request,
+            response,
+            CompleteConnectOptions::with_password(PASSWORD),
+        ));
+        tokio::select! {
+            _ = &mut complete => panic!("connect completed before the binding write"),
+            _ = started.notified() => {}
+        }
+        manager.invalidate_connection_attempts();
+        release.notify_one();
+        let error = complete.await.unwrap_err();
+        assert_eq!(error.code(), "AuthManagerConnectionInvalidated");
+
+        let persisted = read_persisted_session(fixture.storage.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            persisted.delegate_did.as_deref(),
+            Some("did:example:old-delegate")
+        );
+        assert!(read_revocation_retry_entries(fixture.storage.as_ref())
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(manager
+            .identity_discovery
+            .get(&fixture.tenant, &delegate_did)
+            .await
+            .unwrap()
+            .is_none());
+
+        manager.lock().await.unwrap();
+        let outcome = manager
+            .restore_session(RestoreSessionOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, RestoreStatus::Restored);
+        assert_eq!(
+            outcome.session.unwrap().delegate_did(),
+            Some("did:example:old-delegate")
         );
     }
 }
