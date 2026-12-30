@@ -72,6 +72,7 @@ pub enum DwnErrorCode {
     RecordsWriteMissingDataInPrevious,
     RecordsWriteMissingEncodedDataInPrevious,
     RecordsWriteNotAllowedAfterDelete,
+    RecordsWriteOwnerAndTenantMismatch,
     RecordsWriteDataCidMismatch,
     RecordsWriteDataSizeMismatch,
     RecordsWriteImmutablePropertyChanged,
@@ -237,6 +238,7 @@ impl DwnErrorCode {
                 "RecordsWriteMissingEncodedDataInPrevious"
             }
             Self::RecordsWriteNotAllowedAfterDelete => "RecordsWriteNotAllowedAfterDelete",
+            Self::RecordsWriteOwnerAndTenantMismatch => "RecordsWriteOwnerAndTenantMismatch",
             Self::RecordsWriteDataCidMismatch => "RecordsWriteDataCidMismatch",
             Self::RecordsWriteDataSizeMismatch => "RecordsWriteDataSizeMismatch",
             Self::RecordsWriteImmutablePropertyChanged => "RecordsWriteImmutablePropertyChanged",
@@ -469,6 +471,7 @@ impl TryFrom<&str> for DwnErrorCode {
                 Ok(Self::RecordsWriteMissingEncodedDataInPrevious)
             }
             "RecordsWriteNotAllowedAfterDelete" => Ok(Self::RecordsWriteNotAllowedAfterDelete),
+            "RecordsWriteOwnerAndTenantMismatch" => Ok(Self::RecordsWriteOwnerAndTenantMismatch),
             "RecordsWriteDataCidMismatch" => Ok(Self::RecordsWriteDataCidMismatch),
             "RecordsWriteDataSizeMismatch" => Ok(Self::RecordsWriteDataSizeMismatch),
             "RecordsWriteImmutablePropertyChanged" => {
