@@ -291,15 +291,24 @@ async fn countersigned_foreign_grant_is_admitted_in_delegate_partition() {
         response.status.code, response.status.detail
     );
 
+    // The delegate countersignature names a different owner than the tenant.
     let owner_response = fixture
         .processor
         .process(OWNER, message, Some(data))
         .await
         .unwrap();
     assert_eq!(
-        owner_response.status.code, 202,
+        owner_response.status.code, 401,
         "owner admission: {} {}",
         owner_response.status.code, owner_response.status.detail
+    );
+    assert!(
+        owner_response
+            .status
+            .detail
+            .contains("RecordsWriteOwnerAndTenantMismatch"),
+        "owner admission detail: {}",
+        owner_response.status.detail
     );
 }
 
