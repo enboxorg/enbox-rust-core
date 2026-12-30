@@ -80,13 +80,14 @@ impl NativeRemoteGrantSource {
             .signer
             .sign(
                 delegate_did,
-                serde_json::to_vec(&json!({ "descriptorCid": descriptor_cid }))
-                    .map_err(|error| {
+                serde_json::to_vec(&json!({ "descriptorCid": descriptor_cid })).map_err(
+                    |error| {
                         AgentIdentityError::new(
                             "ConnectGrantImportFailed",
                             format!("countersignature payload failed: {error}"),
                         )
-                    })?,
+                    },
+                )?,
             )
             .await
             .map_err(identity_error)?;

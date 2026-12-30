@@ -2,8 +2,8 @@
 
 use chrono::{DateTime, Utc};
 use dwn_rs_core::permissions::{
-    message_signer, parse_permission_grant_record, PermissionGrant, PermissionScope,
-    RecordsMethod, PERMISSIONS_MODULE_URI,
+    message_signer, parse_permission_grant_record, PermissionGrant, PermissionScope, RecordsMethod,
+    PERMISSIONS_MODULE_URI,
 };
 use dwn_rs_core::{Descriptor, Message};
 use serde_json::Value;
@@ -79,9 +79,11 @@ pub fn validate_connect_grants(
     let mut parsed = Vec::new();
     for value in &response.delegate_grants {
         let record = parse_grant_record(value)?;
-        let message: Message<Descriptor> = serde_json::from_value(record.message.clone())
-            .map_err(|error| ValidateGrantsError::InvalidGrant {
-                detail: error.to_string(),
+        let message: Message<Descriptor> =
+            serde_json::from_value(record.message.clone()).map_err(|error| {
+                ValidateGrantsError::InvalidGrant {
+                    detail: error.to_string(),
+                }
             })?;
         let signer = message_signer(&message).ok_or_else(|| ValidateGrantsError::InvalidGrant {
             detail: "grant message has no signer".to_string(),
@@ -186,7 +188,10 @@ fn validate_revocation_mappings(
                 ),
             });
         }
-        validated.push((mapping.grant_id.clone(), mapping.revocation_grant_id.clone()));
+        validated.push((
+            mapping.grant_id.clone(),
+            mapping.revocation_grant_id.clone(),
+        ));
     }
     Ok(validated)
 }
@@ -301,9 +306,8 @@ mod tests {
             permission_grant_id: None,
             squash: None,
         };
-        let protected = base64url.encode(
-            json!({ "kid": format!("{grantor}#key1"), "alg": "EdDSA" }).to_string(),
-        );
+        let protected = base64url
+            .encode(json!({ "kid": format!("{grantor}#key1"), "alg": "EdDSA" }).to_string());
         json!({
             "recordId": id,
             "contextId": id,
@@ -328,9 +332,10 @@ mod tests {
 
     fn write_scope(module_path: Option<&str>) -> PermissionScope {
         PermissionScope::Records(RecordsScope {
-            method:RecordsMethod::Write,
+            method: RecordsMethod::Write,
             module: MODULE.to_string(),
-            selector: module_path.map(|path| RecordsSelector::ModulePath(ModulePath(path.to_string()))),
+            selector: module_path
+                .map(|path| RecordsSelector::ModulePath(ModulePath(path.to_string()))),
         })
     }
 
@@ -386,7 +391,10 @@ mod tests {
     // Covers: ENBOX-CONNECT-008
     fn accepts_requested_scope_and_narrower_grants() {
         let grants = validate_connect_grants(
-            &response(vec![valid(write_scope(Some("team"))), valid(read_scope())], vec![]),
+            &response(
+                vec![valid(write_scope(Some("team"))), valid(read_scope())],
+                vec![],
+            ),
             &request(vec![write_scope(None), read_scope()]),
             now(),
         );
@@ -522,7 +530,11 @@ mod tests {
             now() - Duration::seconds(1),
         );
         assert!(matches!(
-            validate_connect_grants(&response(vec![expired], vec![]), &request(vec![read_scope()]), now()),
+            validate_connect_grants(
+                &response(vec![expired], vec![]),
+                &request(vec![read_scope()]),
+                now()
+            ),
             Err(ValidateGrantsError::ExpiredGrant { .. })
         ));
     }
@@ -598,7 +610,9 @@ mod tests {
             ),
         ] {
             let error = result.unwrap_err();
-            assert!(error.to_string().contains("Revoke the approved session in your wallet."));
+            assert!(error
+                .to_string()
+                .contains("Revoke the approved session in your wallet."));
         }
     }
 }

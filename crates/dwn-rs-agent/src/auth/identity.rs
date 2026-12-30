@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use dwn_rs_core::auth::resolver::{DidMethodResolver, JwkResolver};
 use ssi_dids_core::Document;
-use ssi_jwk::{JWK, OctetParams, Params};
+use ssi_jwk::{OctetParams, Params, JWK};
 
 use crate::agent::{
     ed25519_private_to_x25519_jwk, jwk_curve, verification_method_jwk, DidMetadata,
@@ -33,10 +33,7 @@ fn same_key_material(left: &JWK, right: &JWK) -> bool {
         (Some(left), Some(right)) => {
             left.curve == right.curve
                 && left.public_key.0 == right.public_key.0
-                && left
-                    .private_key
-                    .as_ref()
-                    .map(|value| &value.0)
+                && left.private_key.as_ref().map(|value| &value.0)
                     == right.private_key.as_ref().map(|value| &value.0)
         }
         _ => false,
@@ -205,35 +202,39 @@ impl IdentityDiscovery {
                 ),
             });
         }
-        let document: Document = serde_json::from_value(portable.document().clone())
-            .map_err(|_| IdentityDiscoveryError::InvalidDelegateDid {
-                detail: "portable DID document is invalid".to_string(),
+        let document: Document =
+            serde_json::from_value(portable.document().clone()).map_err(|_| {
+                IdentityDiscoveryError::InvalidDelegateDid {
+                    detail: "portable DID document is invalid".to_string(),
+                }
             })?;
-        let parsed_did: ssi_dids_core::DIDBuf = delegate_did.parse().map_err(|_| {
-            IdentityDiscoveryError::InvalidDelegateDid {
-                detail: "delegate DID is not a valid DID".to_string(),
-            }
-        })?;
+        let parsed_did: ssi_dids_core::DIDBuf =
+            delegate_did
+                .parse()
+                .map_err(|_| IdentityDiscoveryError::InvalidDelegateDid {
+                    detail: "delegate DID is not a valid DID".to_string(),
+                })?;
         if document.id != parsed_did {
             return Err(IdentityDiscoveryError::InvalidDelegateDid {
                 detail: "portable DID document id does not match the delegate DID".to_string(),
             });
         }
-        let metadata: DidMetadata = serde_json::from_value(portable.metadata().clone())
-            .map_err(|_| IdentityDiscoveryError::InvalidDelegateDid {
-                detail: "portable DID metadata is invalid".to_string(),
+        let metadata: DidMetadata =
+            serde_json::from_value(portable.metadata().clone()).map_err(|_| {
+                IdentityDiscoveryError::InvalidDelegateDid {
+                    detail: "portable DID metadata is invalid".to_string(),
+                }
             })?;
         if parsed_did.method_name() != "jwk" {
             return Err(IdentityDiscoveryError::InvalidDelegateDid {
                 detail: "delegate DID method cannot be resolved locally".to_string(),
             });
         }
-        let resolution = JwkResolver
-            .resolve(&parsed_did)
-            .await
-            .map_err(|_| IdentityDiscoveryError::InvalidDelegateDid {
+        let resolution = JwkResolver.resolve(&parsed_did).await.map_err(|_| {
+            IdentityDiscoveryError::InvalidDelegateDid {
                 detail: "delegate DID does not resolve locally".to_string(),
-            })?;
+            }
+        })?;
         let resolved = serde_json::to_value(&resolution.document).map_err(|_| {
             IdentityDiscoveryError::InvalidDelegateDid {
                 detail: "delegate DID document cannot be serialized".to_string(),
@@ -282,9 +283,10 @@ impl IdentityDiscovery {
                 }
             }
         }
-        let ed25519_private = ed25519_private.ok_or(IdentityDiscoveryError::InvalidDelegateKeys {
-            detail: "delegate Ed25519 private key is missing".to_string(),
-        })?;
+        let ed25519_private =
+            ed25519_private.ok_or(IdentityDiscoveryError::InvalidDelegateKeys {
+                detail: "delegate Ed25519 private key is missing".to_string(),
+            })?;
         let document_signing_keys: Vec<JWK> = document
             .verification_method
             .iter()
@@ -295,8 +297,7 @@ impl IdentityDiscovery {
             || !same_public_key(&document_signing_keys[0], &ed25519_private)
         {
             return Err(IdentityDiscoveryError::InvalidDelegateKeys {
-                detail: "delegate Ed25519 private key does not match the DID document"
-                    .to_string(),
+                detail: "delegate Ed25519 private key does not match the DID document".to_string(),
             });
         }
         let derived_x25519 = ed25519_private_to_x25519_jwk(&ed25519_private).map_err(|_| {
@@ -315,11 +316,11 @@ impl IdentityDiscovery {
 
         let mut stored_keys = Vec::new();
         for key in [ed25519_private, derived_x25519] {
-            let thumbprint = key.thumbprint().map_err(|_| {
-                IdentityDiscoveryError::InvalidDelegateKeys {
-                    detail: "delegate key cannot be thumbprinted".to_string(),
-                }
-            })?;
+            let thumbprint =
+                key.thumbprint()
+                    .map_err(|_| IdentityDiscoveryError::InvalidDelegateKeys {
+                        detail: "delegate key cannot be thumbprinted".to_string(),
+                    })?;
             let key_id = format!("{KEY_URI_PREFIX_JWK}{thumbprint}");
             let mut stored = key;
             stored.key_id = Some(key_id.clone());
@@ -352,7 +353,12 @@ impl IdentityDiscovery {
         };
         if let Err(error) = self
             .identities
-            .set(Some(tenant), delegate_did, metadata.clone(), Default::default())
+            .set(
+                Some(tenant),
+                delegate_did,
+                metadata.clone(),
+                Default::default(),
+            )
             .await
         {
             let _ = self.dids.delete(Some(tenant), delegate_did).await;
@@ -704,14 +710,12 @@ mod tests {
         assert_eq!(error.code(), "AuthIdentityNotFound");
     }
 
-    fn sealed_delegate_did(uri: &str, document: serde_json::Value, private_keys: Vec<serde_json::Value>) -> SealedDelegateDid {
-        SealedDelegateDid::new(
-            uri.to_string(),
-            document,
-            json!({}),
-            Some(private_keys),
-        )
-        .unwrap()
+    fn sealed_delegate_did(
+        uri: &str,
+        document: serde_json::Value,
+        private_keys: Vec<serde_json::Value>,
+    ) -> SealedDelegateDid {
+        SealedDelegateDid::new(uri.to_string(), document, json!({}), Some(private_keys)).unwrap()
     }
 
     fn jwk_value(key: &JWK) -> serde_json::Value {
@@ -787,9 +791,7 @@ mod tests {
         assert_eq!(keys.len(), 2);
         let derived = ed25519_private_to_x25519_jwk(&private_key).unwrap();
         assert!(keys.iter().any(|key| jwk_curve(key) == Some("Ed25519")));
-        assert!(keys
-            .iter()
-            .any(|key| same_key_material(key, &derived)));
+        assert!(keys.iter().any(|key| same_key_material(key, &derived)));
     }
 
     #[tokio::test]

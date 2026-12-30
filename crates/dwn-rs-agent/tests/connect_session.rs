@@ -5,15 +5,26 @@ use std::sync::Arc;
 
 use base64::prelude::{Engine as _, BASE64_URL_SAFE_NO_PAD as base64url};
 use chrono::{DateTime, Utc};
+use dwn_rs_agent::agent::{
+    AgentDidNetwork, AgentDidSigner, AgentIdentityFuture, DeterministicDidJwkProvider,
+    DidResolution, IdentityVault, MemorySecretStore, PortableDid, ResolvedAgentDid,
+};
 use dwn_rs_agent::auth::native_remote_grants::NativeRemoteGrantSource;
-use dwn_rs_agent::auth::{RemoteGrantFetchRequest, RemoteGrantImportRequest, RemoteGrantSource};
+use dwn_rs_agent::auth::{
+    AuthManager, AuthManagerOptions, CompleteConnectOptions, IdentityDiscovery, MemoryStorage,
+    RemoteGrantFetchRequest, RemoteGrantImportRequest, RemoteGrantSource,
+};
+use dwn_rs_agent::connect::status::{ConnectionCheckOptions, ConnectionState};
+use dwn_rs_agent::connect::types::{ConnectRequest, ConnectResponse};
 use dwn_rs_agent::permissions::{
     DataEncodedRecord, FetchGrantsParams, NativePermissionBackend, PermissionFuture,
     PermissionGrantEntry, PermissionRecordSigner, PermissionsApi, PermissionsError,
 };
+use dwn_rs_agent::stores::{InMemoryDidStore, InMemoryIdentityStore, InMemoryKeyStore};
 use dwn_rs_agent::stores::{StoreDwnProcessor, StoreError, StoreFuture};
 use dwn_rs_core::auth::jws::Algorithm;
-use dwn_rs_core::auth::{ed25519_jwk, Authorization, Jws, PrivateJwkSigner, StaticPublicKeyResolver};
+use dwn_rs_core::auth::{ed25519_jwk, PrivateJwkSigner, StaticPublicKeyResolver};
+use dwn_rs_core::auth::{Authorization, Jws};
 use dwn_rs_core::descriptors::records::{entry_id, WriteDescriptor};
 use dwn_rs_core::descriptors::MessageDescriptor;
 use dwn_rs_core::fields::WriteFields;
@@ -245,10 +256,7 @@ async fn owner_signed_grant(signer: &MapSigner) -> (Value, Vec<u8>) {
         Fields::Write(fields),
     )
     .unwrap();
-    (
-        serde_json::to_value(&message).unwrap(),
-        data,
-    )
+    (serde_json::to_value(&message).unwrap(), data)
 }
 
 #[tokio::test]
@@ -300,7 +308,12 @@ async fn descriptor_cid(message: &Value) -> String {
     parsed.descriptor.cid().to_string()
 }
 
-async fn countersign_as(signer: &MapSigner, message: &mut Value, did: &str, descriptor_cid: String) {
+async fn countersign_as(
+    signer: &MapSigner,
+    message: &mut Value,
+    did: &str,
+    descriptor_cid: String,
+) {
     let countersignature = signer
         .sign_did(
             did,
@@ -378,8 +391,7 @@ async fn owner_countersignature_bypass_requires_verified_tenant_countersignature
     assert_eq!(
         owner_response.status.code, 202,
         "owner-authored write in owner tenant: {} {}",
-        owner_response.status.code,
-        owner_response.status.detail
+        owner_response.status.code, owner_response.status.detail
     );
     let delegate_response = fixture
         .processor
@@ -438,10 +450,7 @@ async fn source_fixture() -> SourceFixture {
     build_source(processor, signer)
 }
 
-fn build_source(
-    processor: Arc<dyn StoreDwnProcessor>,
-    signer: Arc<MapSigner>,
-) -> SourceFixture {
+fn build_source(processor: Arc<dyn StoreDwnProcessor>, signer: Arc<MapSigner>) -> SourceFixture {
     let backend = Arc::new(NativePermissionBackend::new(
         processor.clone(),
         signer.clone(),
@@ -559,7 +568,9 @@ async fn native_remote_grant_source_leaves_admitted_grants_when_owner_partition_
         .await
         .unwrap_err();
     assert_eq!(error.code(), "ConnectGrantImportFailed");
-    assert!(error.to_string().contains("owner partition admission failed"));
+    assert!(error
+        .to_string()
+        .contains("owner partition admission failed"));
 
     // The delegate-partition grant was admitted and is left in place.
     let local = base
@@ -609,4 +620,191 @@ async fn native_remote_grant_source_refuses_forged_grant_without_admission() {
         .await
         .unwrap();
     assert!(local.is_empty());
+}
+
+struct ReadyNetwork;
+
+impl AgentDidNetwork for ReadyNetwork {
+    fn resolve<'a>(&'a self, did_uri: &'a str) -> AgentIdentityFuture<'a, DidResolution> {
+        Box::pin(async move {
+            Ok(DidResolution::Found(Box::new(ResolvedAgentDid {
+                document: serde_json::from_value(json!({
+                    "id": did_uri,
+                    "service": [{
+                        "id": format!("{did_uri}#dwn"),
+                        "type": "DecentralizedWebNode",
+                        "serviceEndpoint": ["https://dwn.example"],
+                    }],
+                }))
+                .unwrap(),
+                sequence: 1,
+                types: None,
+            })))
+        })
+    }
+
+    fn publish<'a>(
+        &'a self,
+        _document: &'a ssi_dids_core::Document,
+        _types: &'a [u64],
+        _sequence: u64,
+        _signer: &'a dyn AgentDidSigner,
+    ) -> AgentIdentityFuture<'a, u64> {
+        Box::pin(async move { Ok(1) })
+    }
+}
+
+fn decode_did_jwk(did: &str) -> ssi_jwk::JWK {
+    let encoded = did.strip_prefix("did:jwk:").expect("did:jwk");
+    let bytes = base64url.decode(encoded).expect("did:jwk payload");
+    serde_json::from_slice(&bytes).expect("did:jwk JWK")
+}
+
+fn protected_kid(message: &Value) -> String {
+    let protected = message["authorization"]["signature"]["signatures"][0]["protected"]
+        .as_str()
+        .expect("protected header");
+    let header: Value = serde_json::from_slice(&base64url.decode(protected).unwrap()).unwrap();
+    header["kid"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+// Covers: ENBOX-CONNECT-008, ENBOX-CONNECT-009, DWN-AUTH-006
+async fn completes_a_typescript_connect_response_in_rust() {
+    let fixture: Value = serde_json::from_str(
+        &std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/interop/connect-session.json"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let request: ConnectRequest = serde_json::from_value(fixture["request"].clone()).unwrap();
+    let response: ConnectResponse = serde_json::from_value(fixture["response"].clone()).unwrap();
+    let provider_did = response.provider_did.clone();
+    let delegate_did = response.delegate_did.clone();
+    let provider_kid = protected_kid(&response.delegate_grants[0]);
+    let provider_public = decode_did_jwk(&provider_did);
+
+    let portable_value = fixture["response"]["delegatePortableDid"].clone();
+    let portable: PortableDid = serde_json::from_value(portable_value.clone()).unwrap();
+    let delegate_kid = portable_value["document"]["verificationMethod"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let delegate_ed = portable_value["privateKeys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|key| key["crv"] == "Ed25519")
+        .unwrap()
+        .clone();
+    let _ = portable;
+    let (delegate_public_jwk, delegate_private_jwk) = {
+        let x = delegate_ed["x"].as_str().unwrap();
+        let d = delegate_ed["d"].as_str().unwrap();
+        (
+            ed25519_jwk(x, None, Some(&delegate_kid)).unwrap(),
+            ed25519_jwk(x, Some(d), Some(&delegate_kid)).unwrap(),
+        )
+    };
+
+    let mut public = BTreeMap::new();
+    public.insert(provider_kid.clone(), provider_public);
+    public.insert(delegate_kid.clone(), delegate_public_jwk);
+    let node = Arc::new(
+        SqliteNativeDwn::open_in_memory(StaticPublicKeyResolver::new(public))
+            .await
+            .expect("DWN opens"),
+    );
+    let processor: Arc<dyn StoreDwnProcessor> = Arc::new(NodeProcessor(node));
+    let mut signers = BTreeMap::new();
+    signers.insert(
+        delegate_did.clone(),
+        PrivateJwkSigner::new(delegate_kid.clone(), Algorithm::EdDSA, delegate_private_jwk),
+    );
+    let signer = Arc::new(MapSigner { signers });
+    let backend = Arc::new(NativePermissionBackend::new(
+        processor.clone(),
+        signer.clone(),
+    ));
+    let permissions = Arc::new(PermissionsApi::with_clock(
+        backend,
+        Arc::new(|| at("2025-01-01T00:30:00Z")),
+    ));
+    let source = Arc::new(NativeRemoteGrantSource::new(
+        permissions.clone(),
+        processor.clone(),
+        signer.clone(),
+    ));
+
+    let vault = IdentityVault::with_did_network(
+        Arc::new(MemorySecretStore::default()),
+        Arc::new(DeterministicDidJwkProvider::default()),
+        1,
+        Arc::new(ReadyNetwork),
+    );
+    vault
+        .initialize("password", None, Vec::new())
+        .await
+        .unwrap();
+    let vault = Arc::new(vault);
+    let identities = Arc::new(InMemoryIdentityStore::default());
+    let dids = Arc::new(InMemoryDidStore::default());
+    let keys = Arc::new(InMemoryKeyStore::default());
+    let mut options = AuthManagerOptions::new(
+        vault,
+        Arc::new(MemoryStorage::new()),
+        IdentityDiscovery::new(identities, dids, keys),
+    );
+    options.remote_grant_source = Some(source);
+    options.clock = Some(Arc::new(|| at("2025-01-01T00:30:00Z")));
+    options.session_runtime.permissions = Some(permissions.clone());
+    let manager = AuthManager::create(options).await.unwrap();
+
+    let pending = manager.begin_connect().unwrap();
+    let session = manager
+        .complete_connect(
+            pending,
+            &request,
+            response,
+            CompleteConnectOptions::with_password("password"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(session.did(), provider_did);
+    assert_eq!(session.delegate_did(), Some(delegate_did.as_str()));
+
+    let owner_grants = permissions
+        .fetch_grants(FetchGrantsParams {
+            author: delegate_did.clone(),
+            target: provider_did.clone(),
+            grantor: Some(provider_did.clone()),
+            grantee: Some(delegate_did.clone()),
+            module: None,
+            remote: false,
+            check_revoked: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(owner_grants.len(), 2);
+    let delegate_grants = permissions
+        .fetch_grants(FetchGrantsParams {
+            author: delegate_did.clone(),
+            target: delegate_did.clone(),
+            grantor: Some(provider_did.clone()),
+            grantee: Some(delegate_did.clone()),
+            module: None,
+            remote: false,
+            check_revoked: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(delegate_grants.len(), 2);
+
+    let check = manager
+        .check_connection(ConnectionCheckOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(check.status.state, ConnectionState::Active);
 }

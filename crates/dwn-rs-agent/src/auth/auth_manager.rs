@@ -15,12 +15,12 @@ use crate::agent::{
     normalize_dwn_endpoints, system_clock, AgentClock, AgentIdentityError, AgentIdentityResult,
     CredentialStore, IdentityMetadata, IdentityVault,
 };
-use crate::connect::types::{ConnectRequest, ConnectRequestType, ConnectResponse};
 use crate::connect::status::{
     compute_connection_status, reconcile_connection_status_grants, ConnectionCheckOptions,
     ConnectionCheckResult, ConnectionState, ConnectionStatus, ConnectionStatusGrant,
     ConnectionStatusOptions,
 };
+use crate::connect::types::{ConnectRequest, ConnectRequestType, ConnectResponse};
 use crate::connect::validate_grants::{
     validate_connect_grants, ValidateGrantsError, ValidatedGrant,
 };
@@ -729,15 +729,14 @@ fn merge_refresh_revocations(
     now: chrono::DateTime<chrono::Utc>,
 ) -> Vec<RevocationEntry> {
     let mut merged = new_revocations.to_vec();
-    let mut grant_ids: BTreeSet<String> = merged.iter().map(|entry| entry.grant_id.clone()).collect();
+    let mut grant_ids: BTreeSet<String> =
+        merged.iter().map(|entry| entry.grant_id.clone()).collect();
     let mut revocation_ids: BTreeSet<String> = merged
         .iter()
         .map(|entry| entry.revocation_grant_id.clone())
         .collect();
     for old in old_revocations {
-        if grant_ids.contains(&old.grant_id)
-            || revocation_ids.contains(&old.revocation_grant_id)
-        {
+        if grant_ids.contains(&old.grant_id) || revocation_ids.contains(&old.revocation_grant_id) {
             continue;
         }
         let Some(expires_at) = expiry.get(&old.grant_id) else {
@@ -1029,10 +1028,7 @@ impl AuthManager {
             }
         })?;
         let map_permissions_error = |error: crate::permissions::PermissionsError| {
-            AuthManagerError::RemoteGrants(AgentIdentityError::new(
-                error.code(),
-                error.to_string(),
-            ))
+            AuthManagerError::RemoteGrants(AgentIdentityError::new(error.code(), error.to_string()))
         };
         let owner_entries = permissions
             .fetch_grants(crate::permissions::FetchGrantsParams {
@@ -1108,8 +1104,10 @@ impl AuthManager {
         let mut parked = false;
         let mut parking_pending = false;
         let mut reported = false;
-        if matches!(status.state, ConnectionState::Expired | ConnectionState::Revoked)
-            && self.is_session_current(&session)
+        if matches!(
+            status.state,
+            ConnectionState::Expired | ConnectionState::Revoked
+        ) && self.is_session_current(&session)
         {
             match session.sync() {
                 Ok(sync) => {
@@ -1287,10 +1285,7 @@ impl AuthManager {
             )
             .await;
         if result.is_err() && created_identity {
-            let _ = self
-                .identity_discovery
-                .delete(&tenant, &delegate_did)
-                .await;
+            let _ = self.identity_discovery.delete(&tenant, &delegate_did).await;
         }
         result
     }
@@ -1330,7 +1325,9 @@ impl AuthManager {
         self.assert_attempt_active(attempt)?;
 
         let previous = read_persisted_session(self.storage.as_ref()).await?;
-        let previous_delegate = previous.as_ref().and_then(|session| session.delegate_did.clone());
+        let previous_delegate = previous
+            .as_ref()
+            .and_then(|session| session.delegate_did.clone());
         let outcome = persist_session_binding(
             self.storage.as_ref(),
             connected_did,
@@ -7284,7 +7281,9 @@ mod tests {
         connect_session: Option<dwn_rs_core::permissions::ConnectSessionMetadata>,
     ) -> serde_json::Value {
         use dwn_rs_core::descriptors::records::WriteDescriptor;
-        use dwn_rs_core::permissions::{PermissionGrantData, PERMISSIONS_GRANT_PATH, PERMISSIONS_MODULE_URI};
+        use dwn_rs_core::permissions::{
+            PermissionGrantData, PERMISSIONS_GRANT_PATH, PERMISSIONS_MODULE_URI,
+        };
         let data = PermissionGrantData {
             date_expires: expires,
             scope,
@@ -7316,9 +7315,8 @@ mod tests {
             permission_grant_id: None,
             squash: None,
         };
-        let protected = base64url.encode(
-            json!({ "kid": format!("{owner}#key1"), "alg": "EdDSA" }).to_string(),
-        );
+        let protected =
+            base64url.encode(json!({ "kid": format!("{owner}#key1"), "alg": "EdDSA" }).to_string());
         json!({
             "recordId": id,
             "contextId": id,
@@ -7407,12 +7405,7 @@ mod tests {
         owner_did: &str,
     ) -> crate::connect::types::ConnectRequest {
         use crate::connect::types::ConnectRequestType;
-        let (mut request, _) = connect_exchange(
-            delegate_did,
-            None,
-            owner_did,
-            "unused",
-        );
+        let (mut request, _) = connect_exchange(delegate_did, None, owner_did, "unused");
         request.request_type = Some(ConnectRequestType::Refresh);
         request.delegate_did = Some(delegate_did.to_string());
         request.expected_provider_did = Some(owner_did.to_string());
@@ -7514,7 +7507,13 @@ mod tests {
     #[tokio::test]
     // Covers: ENBOX-CONNECT-010
     async fn refresh_failures_leave_the_old_session_and_binding_unchanged() {
-        let cases = ["request_type", "request_delegate", "response_provider", "invalid_grants", "import_failure"];
+        let cases = [
+            "request_type",
+            "request_delegate",
+            "response_provider",
+            "invalid_grants",
+            "import_failure",
+        ];
         for case in cases {
             let fixture = fixture_with_vault(true).await;
             let source = RecordingGrantSource::new(case == "import_failure");
@@ -7531,9 +7530,7 @@ mod tests {
             );
             match case {
                 "request_type" => request.request_type = None,
-                "request_delegate" => {
-                    request.delegate_did = Some("did:example:other".to_string())
-                }
+                "request_delegate" => request.delegate_did = Some("did:example:other".to_string()),
                 "response_provider" => response.provider_did = "did:example:other".to_string(),
                 "invalid_grants" => {
                     response.delegate_grants = vec![connect_grant_value(
@@ -7616,13 +7613,9 @@ mod tests {
             "x": public,
             "d": private
         });
-        let sealed = SealedDelegateDid::new(
-            did.clone(),
-            document,
-            json!({}),
-            Some(vec![private_jwk]),
-        )
-        .unwrap();
+        let sealed =
+            SealedDelegateDid::new(did.clone(), document, json!({}), Some(vec![private_jwk]))
+                .unwrap();
         (did, sealed)
     }
 
@@ -7699,7 +7692,12 @@ mod tests {
         options.delegate_key_cleaner = Some(fixture.cleaner.clone());
         let manager = AuthManager::create(options).await.unwrap();
         let (delegate_did, portable) = connect_delegate_portable(21);
-        let (request, response) = connect_exchange(&delegate_did, Some(portable), "did:example:owner", "grant-1");
+        let (request, response) = connect_exchange(
+            &delegate_did,
+            Some(portable),
+            "did:example:owner",
+            "grant-1",
+        );
 
         let pending = manager.begin_connect().unwrap();
         let session = manager
@@ -7720,7 +7718,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(persisted.connected_did, "did:example:owner");
-        assert_eq!(persisted.delegate_did.as_deref(), Some(delegate_did.as_str()));
+        assert_eq!(
+            persisted.delegate_did.as_deref(),
+            Some(delegate_did.as_str())
+        );
         assert_eq!(lock_unpoisoned(&source.imports).len(), 1);
         assert!(fixture
             .manager
@@ -7740,7 +7741,12 @@ mod tests {
         options.remote_grant_source = Some(source.clone());
         let manager = AuthManager::create(options).await.unwrap();
         let (delegate_did, portable) = connect_delegate_portable(22);
-        let (request, response) = connect_exchange(&delegate_did, Some(portable), "did:example:owner", "grant-1");
+        let (request, response) = connect_exchange(
+            &delegate_did,
+            Some(portable),
+            "did:example:owner",
+            "grant-1",
+        );
 
         let pending = manager.begin_connect().unwrap();
         manager.lock().await.unwrap();
@@ -7778,11 +7784,21 @@ mod tests {
         options.remote_grant_source = Some(source);
         let manager = AuthManager::create(options).await.unwrap();
         let (delegate_did, portable) = connect_delegate_portable(23);
-        let (request, response) = connect_exchange(&delegate_did, Some(portable), "did:example:owner", "grant-1");
+        let (request, response) = connect_exchange(
+            &delegate_did,
+            Some(portable),
+            "did:example:owner",
+            "grant-1",
+        );
 
         let pending = manager.begin_connect().unwrap();
         let error = manager
-            .complete_connect(pending, &request, response, CompleteConnectOptions::default())
+            .complete_connect(
+                pending,
+                &request,
+                response,
+                CompleteConnectOptions::default(),
+            )
             .await
             .unwrap_err();
         assert_eq!(error.code(), "TestImportFailed");
@@ -7836,15 +7852,28 @@ mod tests {
         options.delegate_key_cleaner = Some(fixture.cleaner.clone());
         let manager = AuthManager::create(options).await.unwrap();
         let (delegate_did, portable) = connect_delegate_portable(25);
-        let (request, response) = connect_exchange(&delegate_did, Some(portable), "did:example:owner", "grant-1");
+        let (request, response) = connect_exchange(
+            &delegate_did,
+            Some(portable),
+            "did:example:owner",
+            "grant-1",
+        );
 
         let pending = manager.begin_connect().unwrap();
         manager
-            .complete_connect(pending, &request, response, CompleteConnectOptions::default())
+            .complete_connect(
+                pending,
+                &request,
+                response,
+                CompleteConnectOptions::default(),
+            )
             .await
             .unwrap();
 
-        assert!(fixture.cleaner.cleared().contains(&"did:example:old-delegate".to_string()));
+        assert!(fixture
+            .cleaner
+            .cleared()
+            .contains(&"did:example:old-delegate".to_string()));
         let entries = read_revocation_retry_entries(fixture.storage.as_ref())
             .await
             .unwrap();
@@ -7855,7 +7884,10 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(persisted.delegate_did.as_deref(), Some(delegate_did.as_str()));
+        assert_eq!(
+            persisted.delegate_did.as_deref(),
+            Some(delegate_did.as_str())
+        );
     }
 
     #[derive(Default)]
@@ -7873,7 +7905,8 @@ mod tests {
         fn query<'a>(
             &'a self,
             request: crate::permissions::PermissionQuery,
-        ) -> crate::permissions::PermissionFuture<'a, Vec<crate::permissions::DataEncodedRecord>> {
+        ) -> crate::permissions::PermissionFuture<'a, Vec<crate::permissions::DataEncodedRecord>>
+        {
             let target = request.target.clone();
             let remote = request.remote;
             let fail_remote = *lock_unpoisoned(&self.fail_remote) && remote;
@@ -7907,7 +7940,8 @@ mod tests {
         fn read<'a>(
             &'a self,
             request: crate::permissions::PermissionRecordRead,
-        ) -> crate::permissions::PermissionFuture<'a, Option<crate::permissions::DataEncodedRecord>> {
+        ) -> crate::permissions::PermissionFuture<'a, Option<crate::permissions::DataEncodedRecord>>
+        {
             let revoked = if request.remote {
                 self.revoked_remote.lock().unwrap()
             } else {
@@ -7941,8 +7975,15 @@ mod tests {
         }
     }
 
-    fn status_grant_value(id: &str, created_at: chrono::DateTime<Utc>, expires: chrono::DateTime<Utc>) -> serde_json::Value {
-        use dwn_rs_core::permissions::{ConnectSessionMetadata, ConnectSessionTransport, PermissionScope, RecordsMethod, RecordsScope};
+    fn status_grant_value(
+        id: &str,
+        created_at: chrono::DateTime<Utc>,
+        expires: chrono::DateTime<Utc>,
+    ) -> serde_json::Value {
+        use dwn_rs_core::permissions::{
+            ConnectSessionMetadata, ConnectSessionTransport, PermissionScope, RecordsMethod,
+            RecordsScope,
+        };
         connect_grant_value_full(
             id,
             "did:example:owner",
@@ -8074,12 +8115,14 @@ mod tests {
         assert!(first.parked);
         assert!(!first.parking_pending);
         assert!(first.reported);
-        assert!(fixture
-            .sync
-            .state(&fixture.session.sync_binding())
-            .unwrap()
-            .unwrap()
-            .parked);
+        assert!(
+            fixture
+                .sync
+                .state(&fixture.session.sync_binding())
+                .unwrap()
+                .unwrap()
+                .parked
+        );
         assert!(fixture
             .fixture
             .cleaner
@@ -8187,7 +8230,12 @@ mod tests {
         *lock_unpoisoned(&fixture.backend.remote_release) = Some(release.clone());
         let (request, response) = (
             refresh_request("did:example:delegate", "did:example:owner"),
-            refresh_response("did:example:delegate", "did:example:owner", "new-grant", "new-rev"),
+            refresh_response(
+                "did:example:delegate",
+                "did:example:owner",
+                "new-grant",
+                "new-rev",
+            ),
         );
         let manager = &fixture.manager;
         let check = manager.check_connection(ConnectionCheckOptions {
