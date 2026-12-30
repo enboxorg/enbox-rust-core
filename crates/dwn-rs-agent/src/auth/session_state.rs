@@ -241,6 +241,7 @@ where
     };
     validate_persisted_session(&session)?;
 
+    let retry_context_before = storage.get(STORAGE_KEY_REVOCATION_RETRY_CONTEXT).await?;
     let mut staged_revocation_retry = false;
     let mut pending_sync_actions = Vec::new();
     if let Some(previous) = &previous {
@@ -269,7 +270,21 @@ where
             "could not serialize persisted session: {error}"
         )))
     })?;
-    storage.set(STORAGE_KEY_SESSION, &json).await?;
+    if let Err(error) = storage.set(STORAGE_KEY_SESSION, &json).await {
+        if staged_revocation_retry {
+            match retry_context_before {
+                Some(value) => {
+                    let _ = storage
+                        .set(STORAGE_KEY_REVOCATION_RETRY_CONTEXT, &value)
+                        .await;
+                }
+                None => {
+                    let _ = storage.remove(STORAGE_KEY_REVOCATION_RETRY_CONTEXT).await;
+                }
+            }
+        }
+        return Err(error.into());
+    }
     Ok(PersistSessionBindingOutcome {
         staged_revocation_retry,
         pending_sync_actions,
@@ -720,6 +735,76 @@ mod tests {
                 .unwrap_err()
                 .code(),
             "AuthRevocationBindingInvalid"
+        );
+    }
+
+    struct FailingSessionStorage {
+        inner: MemoryStorage,
+    }
+
+    impl StorageAdapter for FailingSessionStorage {
+        fn get<'a>(
+            &'a self,
+            key: &'a str,
+        ) -> crate::auth::storage::StorageFuture<'a, Option<String>> {
+            self.inner.get(key)
+        }
+
+        fn set<'a>(
+            &'a self,
+            key: &'a str,
+            value: &'a str,
+        ) -> crate::auth::storage::StorageFuture<'a, ()> {
+            if key == STORAGE_KEY_SESSION {
+                return Box::pin(async { Err(StorageError::failed("injected session failure")) });
+            }
+            self.inner.set(key, value)
+        }
+
+        fn remove<'a>(&'a self, key: &'a str) -> crate::auth::storage::StorageFuture<'a, ()> {
+            self.inner.remove(key)
+        }
+
+        fn clear(&self) -> crate::auth::storage::StorageFuture<'_, ()> {
+            self.inner.clear()
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_binding_write_restores_staged_revocation_journal() {
+        let storage = FailingSessionStorage {
+            inner: MemoryStorage::new(),
+        };
+        let previous = PersistedSession {
+            connected_did: "did:example:owner".to_string(),
+            delegate_did: Some("did:example:old-delegate".to_string()),
+            revocations: vec![revocation("g1", "r1")],
+        };
+        storage
+            .inner
+            .set(
+                STORAGE_KEY_SESSION,
+                &serde_json::to_string(&previous).unwrap(),
+            )
+            .await
+            .unwrap();
+
+        let error = persist_session_binding(
+            &storage,
+            "did:example:owner",
+            Some("did:example:new-delegate"),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code(), "AuthStorageFailed");
+        assert!(read_revocation_retry_entries(&storage)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            read_persisted_session(&storage).await.unwrap(),
+            Some(previous)
         );
     }
 }
