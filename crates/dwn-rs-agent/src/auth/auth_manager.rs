@@ -1159,15 +1159,16 @@ impl AuthManager {
             ConnectionState::Expired | ConnectionState::Revoked
         ) && self.is_session_current(&session)
         {
+            let mut park_error: Option<SessionError> = None;
             match session.sync() {
-                Ok(sync) => {
-                    sync.park().await?;
-                    parked = true;
-                }
+                Ok(sync) => match sync.park().await {
+                    Ok(()) => parked = true,
+                    Err(error) => park_error = Some(error),
+                },
                 Err(SessionError::Unavailable { capability: "sync" }) => {
                     parking_pending = true;
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => park_error = Some(error),
             }
             if self.is_session_current(&session) {
                 if let Some(permissions) = &self.session_runtime.permissions {
@@ -1200,6 +1201,9 @@ impl AuthManager {
                     });
                     reported = true;
                 }
+            }
+            if let Some(error) = park_error {
+                return Err(error.into());
             }
         }
         Ok(ConnectionCheckResult {
@@ -8371,6 +8375,123 @@ mod tests {
             .unwrap();
         assert_eq!(local.status.state, ConnectionState::Revoked);
         assert!(!local.reported);
+    }
+
+    struct ParkFailsSync;
+
+    impl crate::session::SessionSyncControl for ParkFailsSync {
+        fn stop<'a>(
+            &'a self,
+            _binding: crate::session::SessionSyncBinding,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), SessionError>> + Send + 'a>,
+        > {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn park<'a>(
+            &'a self,
+            _binding: crate::session::SessionSyncBinding,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), SessionError>> + Send + 'a>,
+        > {
+            Box::pin(async {
+                Err(SessionError::Sync {
+                    operation: "park",
+                    detail: "park failed".to_string(),
+                })
+            })
+        }
+
+        fn resume<'a>(
+            &'a self,
+            _binding: crate::session::SessionSyncBinding,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), SessionError>> + Send + 'a>,
+        > {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn refresh_registration<'a>(
+            &'a self,
+            _binding: crate::session::SessionSyncBinding,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<(), SessionError>> + Send + 'a>,
+        > {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-009
+    async fn check_connection_clears_caches_and_reports_when_parking_fails() {
+        let now = Utc::now();
+        let fixture = fixture_with_vault(true).await;
+        let backend = Arc::new(GrantBackend::default());
+        let record = status_record(
+            status_grant_value(
+                "grant-status",
+                now - chrono::Duration::hours(2),
+                now - chrono::Duration::hours(1),
+            ),
+            "grant-status",
+        );
+        lock_unpoisoned(&backend.owner).push(record.clone());
+        lock_unpoisoned(&backend.delegate).push(record);
+        let permissions = Arc::new(crate::permissions::PermissionsApi::new(backend));
+        let runtime = SessionRuntime {
+            permissions: Some(permissions),
+            sync: Some(Arc::new(ParkFailsSync)),
+            ..Default::default()
+        };
+        fixture.manager.lock().await.unwrap();
+        fixture
+            .add_identity(
+                "did:example:delegate",
+                "Delegate",
+                Some("did:example:owner"),
+                2,
+            )
+            .await;
+        persist_session_binding(
+            fixture.storage.as_ref(),
+            "did:example:owner",
+            Some("did:example:delegate"),
+            Some(vec![]),
+        )
+        .await
+        .unwrap();
+        let mut options = manager_options(&fixture);
+        options.delegate_key_cleaner = Some(fixture.cleaner.clone());
+        options.remote_grant_source = Some(RecordingGrantSource::new(false));
+        options.clock = Some(Arc::new(move || now));
+        options.session_runtime = runtime;
+        let manager = AuthManager::create(options).await.unwrap();
+        manager
+            .connect_headless(HeadlessConnectOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let _subscription = manager.on(move |event| captured.lock().unwrap().push(event.clone()));
+
+        let error = manager
+            .check_connection(ConnectionCheckOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "AgentSessionSyncFailed");
+        assert!(fixture
+            .cleaner
+            .cleared()
+            .contains(&"did:example:delegate".to_string()));
+        assert!(manager.session().is_some());
+        let status_events = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| matches!(event, AuthEvent::ConnectionStatus { .. }))
+            .count();
+        assert_eq!(status_events, 1);
     }
 
     #[tokio::test]
