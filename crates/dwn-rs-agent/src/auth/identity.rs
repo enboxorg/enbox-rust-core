@@ -315,19 +315,29 @@ impl IdentityDiscovery {
         }
 
         let mut stored_keys = Vec::new();
-        for key in [ed25519_private, derived_x25519] {
-            let thumbprint =
-                key.thumbprint()
-                    .map_err(|_| IdentityDiscoveryError::InvalidDelegateKeys {
-                        detail: "delegate key cannot be thumbprinted".to_string(),
-                    })?;
-            let key_id = format!("{KEY_URI_PREFIX_JWK}{thumbprint}");
-            let mut stored = key;
-            stored.key_id = Some(key_id.clone());
-            self.keys
-                .set(Some(tenant), &key_id, stored, Default::default())
-                .await?;
-            stored_keys.push(key_id);
+        let key_result: Result<(), IdentityDiscoveryError> = async {
+            for key in [ed25519_private, derived_x25519] {
+                let thumbprint =
+                    key.thumbprint()
+                        .map_err(|_| IdentityDiscoveryError::InvalidDelegateKeys {
+                            detail: "delegate key cannot be thumbprinted".to_string(),
+                        })?;
+                let key_id = format!("{KEY_URI_PREFIX_JWK}{thumbprint}");
+                let mut stored = key;
+                stored.key_id = Some(key_id.clone());
+                self.keys
+                    .set(Some(tenant), &key_id, stored, Default::default())
+                    .await?;
+                stored_keys.push(key_id);
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = key_result {
+            for key_id in &stored_keys {
+                let _ = self.keys.delete(Some(tenant), key_id).await;
+            }
+            return Err(error);
         }
         let stored_did = PortableDid {
             uri: delegate_did.to_string(),
@@ -864,6 +874,78 @@ mod tests {
         );
         assert!(fixture.keys.list(Some(TENANT)).await.unwrap().is_empty());
         assert!(fixture.dids.list(Some(TENANT)).await.unwrap().is_empty());
+    }
+
+    struct FailingKeyStore {
+        inner: InMemoryKeyStore,
+        sets: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::stores::AgentDataStore<JWK> for FailingKeyStore {
+        fn set<'a>(
+            &'a self,
+            tenant: Option<&'a str>,
+            id: &'a str,
+            data: JWK,
+            options: SetOptions,
+        ) -> StoreFuture<'a, Result<(), StoreError>> {
+            if self.sets.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                return Box::pin(async {
+                    Err(StoreError::Client("injected key store failure".to_string()))
+                });
+            }
+            self.inner.set(tenant, id, data, options)
+        }
+
+        fn get<'a>(
+            &'a self,
+            tenant: Option<&'a str>,
+            id: &'a str,
+            use_cache: bool,
+        ) -> StoreFuture<'a, Result<Option<JWK>, StoreError>> {
+            self.inner.get(tenant, id, use_cache)
+        }
+
+        fn list<'a>(
+            &'a self,
+            tenant: Option<&'a str>,
+        ) -> StoreFuture<'a, Result<Vec<JWK>, StoreError>> {
+            self.inner.list(tenant)
+        }
+
+        fn delete<'a>(
+            &'a self,
+            tenant: Option<&'a str>,
+            id: &'a str,
+        ) -> StoreFuture<'a, Result<bool, StoreError>> {
+            self.inner.delete(tenant, id)
+        }
+
+        fn clear_caches(&self) {
+            self.inner.clear_caches();
+        }
+    }
+
+    #[tokio::test]
+    async fn import_removes_both_keys_when_second_key_write_fails() {
+        let identities = Arc::new(InMemoryIdentityStore::default());
+        let dids = Arc::new(InMemoryDidStore::default());
+        let keys = Arc::new(FailingKeyStore {
+            inner: InMemoryKeyStore::default(),
+            sets: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let discovery = IdentityDiscovery::new(identities.clone(), dids.clone(), keys.clone());
+        let (did, document, private_key) = did_jwk_delegate(31);
+        let portable = sealed_delegate_did(&did, document, vec![jwk_value(&private_key)]);
+
+        let error = discovery
+            .import(TENANT, "did:example:owner", &did, "Default", &portable)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "AuthIdentityStoreFailed");
+        assert!(keys.list(Some(TENANT)).await.unwrap().is_empty());
+        assert!(dids.list(Some(TENANT)).await.unwrap().is_empty());
+        assert!(identities.list(Some(TENANT)).await.unwrap().is_empty());
     }
 
     #[tokio::test]
