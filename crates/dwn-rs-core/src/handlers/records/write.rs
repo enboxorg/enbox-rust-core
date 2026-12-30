@@ -477,6 +477,18 @@ where
         message: &Message<Descriptor>,
         auth: &AuthorizationContext,
     ) -> Result<(), ModuleAuthorizationError> {
+        if let Some(owner) = &auth.owner {
+            if owner.owner != tenant {
+                return Err(DwnError::new(
+                    DwnErrorCode::RecordsWriteOwnerAndTenantMismatch,
+                    format!(
+                        "Owner {} must be the same as tenant {} when specified.",
+                        owner.owner, tenant
+                    ),
+                )
+                .into());
+            }
+        }
         // Control writes carry their own authority question — may this actor
         // mint this role's key material — so they do not fall through to the
         // ordinary grant and module-action ladder.
