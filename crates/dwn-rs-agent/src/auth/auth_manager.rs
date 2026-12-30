@@ -2508,6 +2508,7 @@ mod tests {
         MemoryStorage, ProviderAuthCallback, ProviderAuthResult, RegistrationTokensCallback,
         RemoteGrantsFuture, StorageAdapter, StorageFuture, SyncScopeFuture, SyncScopeModules,
     };
+    use crate::delegate_decryption::DelegateDecryptionKeyCache;
     use crate::permissions::{DataEncodedRecord, PermissionGrantEntry};
     use crate::stores::{
         AgentDataStore, InMemoryDidStore, InMemoryIdentityStore, InMemoryKeyStore, SetOptions,
@@ -2950,6 +2951,51 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(restored.did(), "did:example:local");
+    }
+
+    #[tokio::test]
+    async fn disconnect_clears_cached_delegate_decryption_keys() {
+        let fixture = fixture_with_vault(true).await;
+        fixture.manager.lock().await.unwrap();
+        fixture
+            .add_identity(
+                "did:example:delegate",
+                "Delegate",
+                Some("did:example:owner"),
+                2,
+            )
+            .await;
+        persist_session_binding(
+            fixture.storage.as_ref(),
+            "did:example:owner",
+            Some("did:example:delegate"),
+            Some(vec![]),
+        )
+        .await
+        .unwrap();
+        let cache = Arc::new(DelegateDecryptionKeyCache::new(system_clock()));
+        cache.seed_entry_for_test("did:example:delegate");
+        assert_eq!(cache.entry_count(), 1);
+        let mut options = AuthManagerOptions::new(
+            fixture.vault.clone(),
+            fixture.storage.clone(),
+            IdentityDiscovery::new(
+                fixture.identities.clone(),
+                fixture.dids.clone(),
+                fixture.keys.clone(),
+            ),
+        );
+        options.delegate_key_cleaner = Some(cache.clone());
+        let manager = AuthManager::create(options).await.unwrap();
+        manager
+            .connect_headless(HeadlessConnectOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        manager
+            .disconnect(DisconnectOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(cache.entry_count(), 0);
     }
 
     #[tokio::test]
