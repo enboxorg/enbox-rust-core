@@ -1115,7 +1115,7 @@ impl AuthManager {
                     confirmed.push(entry.grant.id.clone());
                 }
             }
-            if !confirmed.is_empty() {
+            if !confirmed.is_empty() && self.is_session_current(&session) {
                 let mut remembered = lock_unpoisoned(&self.confirmed_remote_revocations);
                 match remembered.as_mut() {
                     Some((generation, ids)) if *generation == session.generation() => {
@@ -9261,5 +9261,68 @@ mod tests {
             AuthEvent::SessionCleanupFailed { error }
                 if error.code() == "AgentSessionCleanupFailed"
         )));
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-009
+    async fn stale_check_after_refresh_preserves_new_lifetime_remembered_revocation() {
+        let now = Utc::now();
+        let fixture = connection_fixture(
+            now,
+            now - chrono::Duration::hours(1),
+            now + chrono::Duration::hours(1),
+            true,
+        )
+        .await;
+        lock_unpoisoned(&fixture.backend.revoked_remote).insert("grant-status".to_string());
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        *lock_unpoisoned(&fixture.backend.remote_started) = Some(started.clone());
+        *lock_unpoisoned(&fixture.backend.remote_release) = Some(release.clone());
+        let manager = &fixture.manager;
+        let mut stale = Box::pin(manager.check_connection(ConnectionCheckOptions {
+            expiring_soon_threshold_seconds: None,
+            check_remote_revoked: true,
+        }));
+        tokio::select! {
+            _ = &mut stale => panic!("stale check finished before the remote read gate"),
+            _ = started.notified() => {}
+        }
+
+        let request = refresh_request("did:example:delegate", "did:example:owner");
+        let response = refresh_response(
+            "did:example:delegate",
+            "did:example:owner",
+            "new-grant",
+            "new-rev",
+        );
+        let pending = manager.begin_refresh().await.unwrap();
+        let new_session = manager
+            .complete_refresh(pending, &request, response)
+            .await
+            .unwrap();
+        let _ = fixture.sync.register(new_session.sync_binding());
+        *lock_unpoisoned(&fixture.backend.remote_started) = None;
+        *lock_unpoisoned(&fixture.backend.remote_release) = None;
+
+        let new_check = manager
+            .check_connection(ConnectionCheckOptions {
+                expiring_soon_threshold_seconds: None,
+                check_remote_revoked: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(new_check.status.state, ConnectionState::Revoked);
+
+        release.notify_one();
+        let stale_result = stale.await.unwrap();
+        assert_eq!(stale_result.status.state, ConnectionState::Revoked);
+        assert!(!stale_result.parked);
+
+        let local_check = manager
+            .check_connection(ConnectionCheckOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(local_check.status.state, ConnectionState::Revoked);
     }
 }
