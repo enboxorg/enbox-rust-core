@@ -685,6 +685,7 @@ pub struct AuthManager {
     registration_token_test_gate: Mutex<Option<Arc<RegistrationTokenStepGate>>>,
     registration_flights: RegistrationFlightMap,
     remote_grant_sync: Arc<Mutex<RemoteGrantSyncState>>,
+    confirmed_remote_revocations: Mutex<Option<(u64, BTreeSet<String>)>>,
     inner: Mutex<ManagerState>,
     generation: AtomicU64,
     operations: tokio::sync::Mutex<()>,
@@ -849,6 +850,7 @@ impl AuthManager {
             registration_token_test_gate: Mutex::new(None),
             registration_flights: Arc::new(Mutex::new(BTreeMap::new())),
             remote_grant_sync: Arc::new(Mutex::new(RemoteGrantSyncState::default())),
+            confirmed_remote_revocations: Mutex::new(None),
             inner: Mutex::new(ManagerState {
                 auth_state,
                 session: None,
@@ -1054,20 +1056,68 @@ impl AuthManager {
             })
             .await
             .map_err(map_permissions_error)?;
-        let active_owner_entries = permissions
+        let local_active_owner_entries = permissions
             .fetch_grants(crate::permissions::FetchGrantsParams {
                 author: delegate.clone(),
                 target: connected.clone(),
                 grantor: Some(connected.clone()),
                 grantee: Some(delegate.clone()),
                 module: None,
-                remote: options.check_remote_revoked,
+                remote: false,
                 check_revoked: true,
             })
             .await
             .map_err(map_permissions_error)?;
-        let active_owner_ids: BTreeSet<String> = active_owner_entries
+        let local_active_owner_ids: BTreeSet<String> = local_active_owner_entries
             .iter()
+            .map(|entry| entry.grant.id.clone())
+            .collect();
+        let mut revoked_ids: BTreeSet<String> = owner_entries
+            .iter()
+            .filter(|entry| !local_active_owner_ids.contains(&entry.grant.id))
+            .map(|entry| entry.grant.id.clone())
+            .collect();
+        {
+            let remembered = lock_unpoisoned(&self.confirmed_remote_revocations);
+            if let Some((generation, ids)) = remembered.as_ref() {
+                if *generation == session.generation() {
+                    revoked_ids.extend(ids.iter().cloned());
+                }
+            }
+        }
+        if options.check_remote_revoked {
+            let mut confirmed = Vec::new();
+            for entry in &owner_entries {
+                let revoked = permissions
+                    .is_grant_revoked(crate::permissions::IsGrantRevokedParams {
+                        author: delegate.clone(),
+                        target: connected.clone(),
+                        grant_record_id: entry.grant.id.clone(),
+                        remote: true,
+                    })
+                    .await
+                    .map_err(map_permissions_error)?;
+                if revoked {
+                    confirmed.push(entry.grant.id.clone());
+                }
+            }
+            if !confirmed.is_empty() {
+                let mut remembered = lock_unpoisoned(&self.confirmed_remote_revocations);
+                match remembered.as_mut() {
+                    Some((generation, ids)) if *generation == session.generation() => {
+                        ids.extend(confirmed.iter().cloned());
+                    }
+                    _ => {
+                        *remembered =
+                            Some((session.generation(), confirmed.iter().cloned().collect()));
+                    }
+                }
+            }
+            revoked_ids.extend(confirmed);
+        }
+        let active_owner_ids: BTreeSet<String> = owner_entries
+            .iter()
+            .filter(|entry| !revoked_ids.contains(&entry.grant.id))
             .map(|entry| entry.grant.id.clone())
             .collect();
         let to_status_grants = |entries: &[PermissionGrantEntry]| -> Vec<ConnectionStatusGrant> {
@@ -7896,6 +7946,7 @@ mod tests {
         delegate: Mutex<Vec<crate::permissions::DataEncodedRecord>>,
         revoked_local: Mutex<BTreeSet<String>>,
         revoked_remote: Mutex<BTreeSet<String>>,
+        remote_grants_missing: Mutex<bool>,
         fail_remote: Mutex<bool>,
         remote_started: Mutex<Option<Arc<Notify>>>,
         remote_release: Mutex<Option<Arc<Notify>>>,
@@ -7910,6 +7961,7 @@ mod tests {
             let target = request.target.clone();
             let remote = request.remote;
             let fail_remote = *lock_unpoisoned(&self.fail_remote) && remote;
+            let remote_grants_missing = remote && *lock_unpoisoned(&self.remote_grants_missing);
             let started = lock_unpoisoned(&self.remote_started).clone();
             let release = lock_unpoisoned(&self.remote_release).clone();
             Box::pin(async move {
@@ -7928,6 +7980,9 @@ mod tests {
                         detail: "remote failure".to_string(),
                     });
                 }
+                if remote_grants_missing {
+                    return Ok(Vec::new());
+                }
                 let source = if target == "did:example:owner" {
                     &self.owner
                 } else {
@@ -7942,14 +7997,33 @@ mod tests {
             request: crate::permissions::PermissionRecordRead,
         ) -> crate::permissions::PermissionFuture<'a, Option<crate::permissions::DataEncodedRecord>>
         {
-            let revoked = if request.remote {
+            let remote = request.remote;
+            let fail_remote = remote && *lock_unpoisoned(&self.fail_remote);
+            let revoked = if remote {
                 self.revoked_remote.lock().unwrap()
             } else {
                 self.revoked_local.lock().unwrap()
             }
             .clone();
+            let started = lock_unpoisoned(&self.remote_started).clone();
+            let release = lock_unpoisoned(&self.remote_release).clone();
             let parent = request.filter.parent_id.clone();
             Box::pin(async move {
+                if remote {
+                    if let Some(started) = started {
+                        started.notify_one();
+                    }
+                    if let Some(release) = release {
+                        release.notified().await;
+                    }
+                }
+                if fail_remote {
+                    return Err(crate::permissions::PermissionsError::ReadFailed {
+                        operation: "remote revocation check",
+                        code: 500,
+                        detail: "remote failure".to_string(),
+                    });
+                }
                 if parent.is_some_and(|id| revoked.contains(&id)) {
                     Ok(Some(crate::permissions::DataEncodedRecord {
                         record_id: "revocation".to_string(),
@@ -8210,6 +8284,93 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code(), "PermissionsReadFailed");
         assert!(events.lock().unwrap().is_empty());
+
+        let local_after = fixture
+            .manager
+            .check_connection(ConnectionCheckOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(local_after.status.state, ConnectionState::Revoked);
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-009
+    async fn check_connection_sees_local_revocation_with_remote_check_enabled() {
+        let now = Utc::now();
+        let fixture = connection_fixture(
+            now,
+            now - chrono::Duration::hours(1),
+            now + chrono::Duration::hours(1),
+            true,
+        )
+        .await;
+        lock_unpoisoned(&fixture.backend.revoked_local).insert("grant-status".to_string());
+        let check = fixture
+            .manager
+            .check_connection(ConnectionCheckOptions {
+                expiring_soon_threshold_seconds: None,
+                check_remote_revoked: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(check.status.state, ConnectionState::Revoked);
+        assert!(check.parked);
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-009
+    async fn check_connection_ignores_grants_absent_from_the_remote_list() {
+        let now = Utc::now();
+        let fixture = connection_fixture(
+            now,
+            now - chrono::Duration::hours(1),
+            now + chrono::Duration::hours(1),
+            true,
+        )
+        .await;
+        *lock_unpoisoned(&fixture.backend.remote_grants_missing) = true;
+        let check = fixture
+            .manager
+            .check_connection(ConnectionCheckOptions {
+                expiring_soon_threshold_seconds: None,
+                check_remote_revoked: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(check.status.state, ConnectionState::Active);
+        assert!(!check.parked);
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-009
+    async fn check_connection_remembers_confirmed_remote_revocation() {
+        let now = Utc::now();
+        let fixture = connection_fixture(
+            now,
+            now - chrono::Duration::hours(1),
+            now + chrono::Duration::hours(1),
+            true,
+        )
+        .await;
+        lock_unpoisoned(&fixture.backend.revoked_remote).insert("grant-status".to_string());
+        let remote = fixture
+            .manager
+            .check_connection(ConnectionCheckOptions {
+                expiring_soon_threshold_seconds: None,
+                check_remote_revoked: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(remote.status.state, ConnectionState::Revoked);
+        assert!(remote.parked);
+
+        let local = fixture
+            .manager
+            .check_connection(ConnectionCheckOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(local.status.state, ConnectionState::Revoked);
+        assert!(!local.reported);
     }
 
     #[tokio::test]
