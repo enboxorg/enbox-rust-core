@@ -763,12 +763,17 @@ async fn restore_persisted_session(
 ) {
     match previous {
         Some(previous) => {
-            if let Ok(json) = serde_json::to_string(previous) {
-                let _ = storage.set(STORAGE_KEY_SESSION, &json).await;
+            let Ok(json) = serde_json::to_string(previous) else {
+                return;
+            };
+            if storage.set(STORAGE_KEY_SESSION, &json).await.is_err() {
+                return;
             }
         }
         None => {
-            let _ = storage.remove(STORAGE_KEY_SESSION).await;
+            if storage.remove(STORAGE_KEY_SESSION).await.is_err() {
+                return;
+            }
         }
     }
     match retry_context_before {
@@ -9324,5 +9329,137 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(local_check.status.state, ConnectionState::Revoked);
+    }
+
+    struct RollbackSetFailingStorage {
+        inner: Arc<MemoryStorage>,
+        gate_armed: std::sync::atomic::AtomicBool,
+        fail_session_sets: std::sync::atomic::AtomicBool,
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl StorageAdapter for RollbackSetFailingStorage {
+        fn get<'a>(&'a self, key: &'a str) -> StorageFuture<'a, Option<String>> {
+            self.inner.get(key)
+        }
+
+        fn set<'a>(&'a self, key: &'a str, value: &'a str) -> StorageFuture<'a, ()> {
+            if key == STORAGE_KEY_SESSION {
+                if self
+                    .gate_armed
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    let started = self.started.clone();
+                    let release = self.release.clone();
+                    let inner = self.inner.clone();
+                    let key = key.to_string();
+                    let value = value.to_string();
+                    return Box::pin(async move {
+                        started.notify_one();
+                        release.notified().await;
+                        inner.set(&key, &value).await
+                    });
+                }
+                if self
+                    .fail_session_sets
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Box::pin(async {
+                        Err(StorageError::failed("injected rollback set failure"))
+                    });
+                }
+            }
+            self.inner.set(key, value)
+        }
+
+        fn remove<'a>(&'a self, key: &'a str) -> StorageFuture<'a, ()> {
+            self.inner.remove(key)
+        }
+
+        fn clear(&self) -> StorageFuture<'_, ()> {
+            self.inner.clear()
+        }
+
+        fn close(&self) -> StorageFuture<'_, ()> {
+            self.inner.close()
+        }
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-011
+    async fn failed_connect_rollback_keeps_staged_journal_when_session_restore_fails() {
+        let fixture = fixture_with_vault(true).await;
+        fixture
+            .add_identity(
+                "did:example:old-delegate",
+                "Old Delegate",
+                Some("did:example:owner"),
+                41,
+            )
+            .await;
+        persist_session_binding(
+            fixture.storage.as_ref(),
+            "did:example:owner",
+            Some("did:example:old-delegate"),
+            Some(vec![RevocationEntry {
+                grant_id: "old-grant".to_string(),
+                revocation_grant_id: "old-rev".to_string(),
+            }]),
+        )
+        .await
+        .unwrap();
+        fixture.manager.lock().await.unwrap();
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let storage = Arc::new(RollbackSetFailingStorage {
+            inner: fixture.storage.clone(),
+            gate_armed: std::sync::atomic::AtomicBool::new(true),
+            fail_session_sets: std::sync::atomic::AtomicBool::new(false),
+            started: started.clone(),
+            release: release.clone(),
+        });
+        let mut options = manager_options(&fixture);
+        options.storage = storage.clone();
+        options.remote_grant_source = Some(RecordingGrantSource::new(false));
+        let manager = AuthManager::create(options).await.unwrap();
+        let (delegate_did, portable) = connect_delegate_portable(45);
+        let (request, response) = connect_exchange(
+            &delegate_did,
+            Some(portable),
+            "did:example:owner",
+            "grant-1",
+        );
+        let pending = manager.begin_connect().unwrap();
+        let mut complete = Box::pin(manager.complete_connect(
+            pending,
+            &request,
+            response,
+            CompleteConnectOptions::with_password(PASSWORD),
+        ));
+        tokio::select! {
+            _ = &mut complete => panic!("connect completed before the binding write"),
+            _ = started.notified() => {}
+        }
+        manager.invalidate_connection_attempts();
+        storage
+            .fail_session_sets
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        release.notify_one();
+        let error = complete.await.unwrap_err();
+        assert_eq!(error.code(), "AuthManagerConnectionInvalidated");
+
+        let entries = read_revocation_retry_entries(fixture.storage.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].delegate_did, "did:example:old-delegate");
+        assert_eq!(
+            entries[0].revocations,
+            vec![RevocationEntry {
+                grant_id: "old-grant".to_string(),
+                revocation_grant_id: "old-rev".to_string(),
+            }]
+        );
     }
 }
