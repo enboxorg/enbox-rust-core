@@ -75,7 +75,6 @@ pub fn validate_connect_grants(
     permission_requests: &[ConnectPermissionRequest],
     now: DateTime<Utc>,
 ) -> Result<Vec<ValidatedGrant>, ValidateGrantsError> {
-    let mut returned_ids = Vec::new();
     let mut parsed = Vec::new();
     for value in &response.delegate_grants {
         let record = parse_grant_record(value)?;
@@ -105,14 +104,13 @@ pub fn validate_connect_grants(
                 delegate: response.delegate_did.clone(),
             });
         }
-        returned_ids.push(grant.id.clone());
         parsed.push(ValidatedGrant {
             grant,
             message: record,
         });
     }
 
-    let mappings = validate_revocation_mappings(&response.session_revocations, &returned_ids)?;
+    let mappings = validate_revocation_mappings(&response.session_revocations, &parsed)?;
 
     let mut has_non_revocation = false;
     for entry in &parsed {
@@ -153,25 +151,36 @@ fn parse_grant_record(value: &Value) -> Result<DataEncodedRecord, ValidateGrants
 
 fn validate_revocation_mappings(
     mappings: &[super::types::SessionRevocation],
-    returned_ids: &[String],
+    parsed: &[ValidatedGrant],
 ) -> Result<Vec<(String, String)>, ValidateGrantsError> {
     let mut seen_grant_ids = std::collections::BTreeSet::new();
     let mut seen_revocation_ids = std::collections::BTreeSet::new();
     let mut validated = Vec::with_capacity(mappings.len());
     for mapping in mappings {
-        if !returned_ids.iter().any(|id| id == &mapping.grant_id) {
+        if !parsed
+            .iter()
+            .any(|entry| entry.grant.id == mapping.grant_id)
+        {
             return Err(ValidateGrantsError::InvalidRevocationMapping {
                 detail: format!("mapping names unknown grant '{}'", mapping.grant_id),
             });
         }
-        if !returned_ids
+        let Some(revocation_grant) = parsed
             .iter()
-            .any(|id| id == &mapping.revocation_grant_id)
-        {
+            .find(|entry| entry.grant.id == mapping.revocation_grant_id)
+        else {
             return Err(ValidateGrantsError::InvalidRevocationMapping {
                 detail: format!(
                     "mapping names unknown revocation grant '{}'",
                     mapping.revocation_grant_id
+                ),
+            });
+        };
+        if !is_revocation_grant_for(&revocation_grant.grant, &mapping.grant_id) {
+            return Err(ValidateGrantsError::InvalidRevocationMapping {
+                detail: format!(
+                    "grant '{}' is not a revocation grant for '{}'",
+                    mapping.revocation_grant_id, mapping.grant_id
                 ),
             });
         }
@@ -203,21 +212,21 @@ fn revocation_mapping_grant<'a>(
     let mapping = mappings
         .iter()
         .find(|(_, revocation_grant_id)| revocation_grant_id == &grant.id)?;
+    is_revocation_grant_for(grant, &mapping.0).then_some(mapping.0.as_str())
+}
+
+fn is_revocation_grant_for(grant: &PermissionGrant, grant_id: &str) -> bool {
     let PermissionScope::Records(scope) = &grant.scope else {
-        return None;
+        return false;
     };
-    if scope.method != RecordsMethod::Write
-        || scope.module != PERMISSIONS_MODULE_URI
-        || scope.selector.as_ref().and_then(|selector| match selector {
-            dwn_rs_core::permissions::RecordsSelector::ContextId(
+    scope.method == RecordsMethod::Write
+        && scope.module == PERMISSIONS_MODULE_URI
+        && matches!(
+            scope.selector.as_ref(),
+            Some(dwn_rs_core::permissions::RecordsSelector::ContextId(
                 dwn_rs_core::permissions::ContextId(context_id),
-            ) => Some(context_id.as_str()),
-            _ => None,
-        }) != Some(mapping.0.as_str())
-    {
-        return None;
-    }
-    Some(mapping.0.as_str())
+            )) if context_id == grant_id
+        )
 }
 
 fn is_requested_scope(
@@ -489,6 +498,49 @@ mod tests {
             ),
             Err(ValidateGrantsError::GranteeMismatch { .. })
         ));
+        let wrong_revocation_grantee = grant_message(
+            "rev-1",
+            PROVIDER,
+            "did:example:other",
+            revocation_scope("grant-1"),
+            now() + Duration::hours(1),
+        );
+        let base = valid(read_scope());
+        assert!(matches!(
+            validate_connect_grants(
+                &response(vec![base, wrong_revocation_grantee], mappings),
+                &request(vec![read_scope()]),
+                now(),
+            ),
+            Err(ValidateGrantsError::GranteeMismatch { .. })
+        ));
+    }
+
+    #[test]
+    // Covers: ENBOX-CONNECT-008
+    fn rejects_mapping_whose_revocation_grant_is_ordinary() {
+        let base = valid(read_scope());
+        let ordinary = grant_message(
+            "rev-1",
+            PROVIDER,
+            DELEGATE,
+            read_scope(),
+            now() + Duration::hours(1),
+        );
+        assert!(matches!(
+            validate_connect_grants(
+                &response(
+                    vec![base, ordinary],
+                    vec![SessionRevocation {
+                        grant_id: "grant-1".to_string(),
+                        revocation_grant_id: "rev-1".to_string(),
+                    }],
+                ),
+                &request(vec![read_scope()]),
+                now(),
+            ),
+            Err(ValidateGrantsError::InvalidRevocationMapping { .. })
+        ));
     }
 
     #[test]
@@ -505,18 +557,10 @@ mod tests {
             revocation_scope("grant-1"),
             now() + Duration::hours(1),
         );
-        assert!(validate_connect_grants(
-            &response(
-                vec![only_revocation],
-                vec![SessionRevocation {
-                    grant_id: "grant-1".to_string(),
-                    revocation_grant_id: "rev-1".to_string(),
-                }]
-            ),
-            &[],
-            now(),
-        )
-        .is_err());
+        assert!(matches!(
+            validate_connect_grants(&response(vec![only_revocation], vec![]), &[], now(),),
+            Err(ValidateGrantsError::ScopeNotRequested)
+        ));
     }
 
     #[test]
