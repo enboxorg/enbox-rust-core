@@ -1208,7 +1208,8 @@ impl AuthManager {
         let session = self.current_session();
         let did = session.as_ref().map(|session| session.did().to_string());
         let lock_result = self.sessions.lock().await;
-        self.delegate_key_cleaner.clear_all_delegate_decryption_keys();
+        self.delegate_key_cleaner
+            .clear_all_delegate_decryption_keys();
         lock_unpoisoned(&self.inner).session = None;
         match lock_result {
             Ok(()) => {

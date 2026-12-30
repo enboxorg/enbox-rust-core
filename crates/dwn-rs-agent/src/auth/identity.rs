@@ -160,9 +160,7 @@ impl IdentityDiscovery {
                 };
                 let key_id = format!("{KEY_URI_PREFIX_JWK}{thumbprint}");
                 if jwk_curve(&jwk) == Some("Ed25519") {
-                    if let Some(private_key) =
-                        self.keys.get(Some(tenant), &key_id, false).await?
-                    {
+                    if let Some(private_key) = self.keys.get(Some(tenant), &key_id, false).await? {
                         if let Ok(derived) = ed25519_private_to_x25519_jwk(&private_key) {
                             if let Ok(derived_thumbprint) = derived.thumbprint() {
                                 derived_x25519_key_ids
@@ -495,10 +493,7 @@ mod tests {
         let ed25519_key = fixture.store_identity(metadata, 7).await;
         let ed25519_key_id = ed25519_key.key_id.clone().unwrap();
         let derived = crate::agent::ed25519_private_to_x25519_jwk(&ed25519_key).unwrap();
-        let derived_key_id = format!(
-            "{KEY_URI_PREFIX_JWK}{}",
-            derived.thumbprint().unwrap()
-        );
+        let derived_key_id = format!("{KEY_URI_PREFIX_JWK}{}", derived.thumbprint().unwrap());
         fixture
             .keys
             .set(
