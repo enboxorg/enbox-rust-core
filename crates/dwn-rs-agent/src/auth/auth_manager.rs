@@ -20,7 +20,7 @@ use crate::session::{
     SessionError, SessionRuntime,
 };
 
-use super::delegate_keys::{DelegateKeyCleaner, NoopDelegateKeyCleaner};
+use super::delegate_keys::DelegateKeyCleaner;
 use super::discovery::{
     clear_local_dwn_endpoint, discover_local_dwn_pairing, LocalDwnEndpointSink, LocalDwnError,
     LocalDwnTransport,
@@ -691,9 +691,12 @@ impl AuthManager {
             AuthState::Unlocked
         };
         let sessions = AgentSessionOwner::new(options.vault.clone());
-        let delegate_key_cleaner = options
-            .delegate_key_cleaner
-            .unwrap_or_else(|| Arc::new(NoopDelegateKeyCleaner));
+        let delegate_key_cleaner =
+            options
+                .delegate_key_cleaner
+                .ok_or_else(|| AuthManagerError::InvalidOptions {
+                    detail: "delegate_key_cleaner is required".to_string(),
+                })?;
         let default_password = options
             .default_password
             .filter(|password| !password.is_empty())
@@ -2535,23 +2538,33 @@ mod tests {
 
     struct RecordingCleaner {
         cleared: Mutex<Vec<String>>,
+        cleared_all: AtomicUsize,
     }
 
     impl RecordingCleaner {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 cleared: Mutex::new(Vec::new()),
+                cleared_all: AtomicUsize::new(0),
             })
         }
 
         fn cleared(&self) -> Vec<String> {
             lock_unpoisoned(&self.cleared).clone()
         }
+
+        fn cleared_all(&self) -> usize {
+            self.cleared_all.load(Ordering::SeqCst)
+        }
     }
 
     impl DelegateKeyCleaner for RecordingCleaner {
         fn clear_delegate_decryption_keys(&self, delegate_did: &str) {
             lock_unpoisoned(&self.cleared).push(delegate_did.to_string());
+        }
+
+        fn clear_all_delegate_decryption_keys(&self) {
+            self.cleared_all.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -2732,6 +2745,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_requires_a_delegate_key_cleaner() {
+        let fixture = fixture_with_vault(false).await;
+        let mut options = manager_options(&fixture);
+        options.delegate_key_cleaner = None;
+        let error = AuthManager::create(options).await.unwrap_err();
+        assert_eq!(error.code(), "AuthManagerInvalidOptions");
+    }
+
+    #[tokio::test]
     async fn create_reports_vault_state() {
         let fixture = fixture_with_vault(false).await;
         assert_eq!(fixture.manager.state(), AuthState::Uninitialized);
@@ -2747,13 +2769,13 @@ mod tests {
         let identities = Arc::new(InMemoryIdentityStore::default());
         let dids = Arc::new(InMemoryDidStore::default());
         let keys = Arc::new(InMemoryKeyStore::default());
-        let manager = AuthManager::create(AuthManagerOptions::new(
+        let mut options = AuthManagerOptions::new(
             fixture.vault.clone(),
             storage,
             IdentityDiscovery::new(identities, dids, keys),
-        ))
-        .await
-        .unwrap();
+        );
+        options.delegate_key_cleaner = Some(fixture.cleaner.clone());
+        let manager = AuthManager::create(options).await.unwrap();
         assert_eq!(manager.state(), AuthState::Locked);
 
         fixture.vault.unlock(PASSWORD).await.unwrap();
@@ -2761,13 +2783,13 @@ mod tests {
         let dids = Arc::new(InMemoryDidStore::default());
         let keys = Arc::new(InMemoryKeyStore::default());
         let storage: Arc<dyn StorageAdapter> = Arc::new(MemoryStorage::new());
-        let manager = AuthManager::create(AuthManagerOptions::new(
+        let mut options = AuthManagerOptions::new(
             fixture.vault.clone(),
             storage,
             IdentityDiscovery::new(identities, dids, keys),
-        ))
-        .await
-        .unwrap();
+        );
+        options.delegate_key_cleaner = Some(fixture.cleaner.clone());
+        let manager = AuthManager::create(options).await.unwrap();
         assert_eq!(manager.state(), AuthState::Unlocked);
     }
 
@@ -2866,6 +2888,7 @@ mod tests {
                 fixture.keys.clone(),
             ),
         );
+        options.delegate_key_cleaner = Some(fixture.cleaner.clone());
         options.password_provider = Some(unavailable);
         let manager = AuthManager::create(options).await.unwrap();
         let error = manager
@@ -2910,6 +2933,7 @@ mod tests {
     async fn lock_clears_all_delegate_decryption_keys() {
         let fixture = fixture_with_vault(true).await;
         fixture.manager.lock().await.unwrap();
+        assert_eq!(fixture.cleaner.cleared_all(), 1);
         fixture.vault.unlock(PASSWORD).await.unwrap();
         let cache = Arc::new(DelegateDecryptionKeyCache::new(system_clock()));
         cache.seed_entry_for_test("did:example:first-delegate");
@@ -3493,6 +3517,7 @@ mod tests {
                 fixture.keys.clone(),
             ),
         );
+        options.delegate_key_cleaner = Some(fixture.cleaner.clone());
         options.password_provider = Some(provider);
         let manager = Arc::new(AuthManager::create(options).await.unwrap());
 
@@ -4052,6 +4077,7 @@ mod tests {
                 fixture.keys.clone(),
             ),
         );
+        options.delegate_key_cleaner = Some(fixture.cleaner.clone());
         options.remote_identity_pull = Some(hook);
         let manager = AuthManager::create(options).await.unwrap();
         let outcome = manager
@@ -4089,6 +4115,7 @@ mod tests {
                 fixture.keys.clone(),
             ),
         );
+        options.delegate_key_cleaner = Some(fixture.cleaner.clone());
         options.remote_identity_pull = Some(hook);
         let manager = AuthManager::create(options).await.unwrap();
         let error = manager
@@ -4140,7 +4167,7 @@ mod tests {
     }
 
     fn options_for(fixture: &Fixture) -> AuthManagerOptions {
-        AuthManagerOptions::new(
+        let mut options = AuthManagerOptions::new(
             fixture.vault.clone(),
             fixture.storage.clone(),
             IdentityDiscovery::new(
@@ -4148,7 +4175,9 @@ mod tests {
                 fixture.dids.clone(),
                 fixture.keys.clone(),
             ),
-        )
+        );
+        options.delegate_key_cleaner = Some(fixture.cleaner.clone());
+        options
     }
 
     fn at_millis(millis: i64) -> DateTime<Utc> {
@@ -6161,7 +6190,7 @@ mod tests {
     }
 
     fn manager_options(fixture: &Fixture) -> AuthManagerOptions {
-        AuthManagerOptions::new(
+        let mut options = AuthManagerOptions::new(
             fixture.vault.clone(),
             fixture.storage.clone(),
             IdentityDiscovery::new(
@@ -6169,7 +6198,9 @@ mod tests {
                 fixture.dids.clone(),
                 fixture.keys.clone(),
             ),
-        )
+        );
+        options.delegate_key_cleaner = Some(fixture.cleaner.clone());
+        options
     }
 
     #[tokio::test]
