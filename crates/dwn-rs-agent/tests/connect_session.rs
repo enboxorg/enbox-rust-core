@@ -594,6 +594,73 @@ async fn native_remote_grant_source_leaves_admitted_grants_when_owner_partition_
     assert_eq!(local.len(), 1);
 }
 
+struct RevokedGrantBackend {
+    grants: Vec<dwn_rs_agent::permissions::DataEncodedRecord>,
+    revoked: Vec<String>,
+}
+
+impl dwn_rs_agent::permissions::PermissionRecordBackend for RevokedGrantBackend {
+    fn query<'a>(
+        &'a self,
+        _request: dwn_rs_agent::permissions::PermissionQuery,
+    ) -> PermissionFuture<'a, Vec<dwn_rs_agent::permissions::DataEncodedRecord>> {
+        Box::pin(async move { Ok(self.grants.clone()) })
+    }
+
+    fn read<'a>(
+        &'a self,
+        request: dwn_rs_agent::permissions::PermissionRecordRead,
+    ) -> PermissionFuture<'a, Option<dwn_rs_agent::permissions::DataEncodedRecord>> {
+        let revoked = request
+            .filter
+            .parent_id
+            .is_some_and(|id| self.revoked.iter().any(|entry| entry == &id));
+        Box::pin(async move {
+            Ok(revoked.then(|| DataEncodedRecord {
+                record_id: "revocation".to_string(),
+                message: json!({}),
+            }))
+        })
+    }
+
+    fn write<'a>(
+        &'a self,
+        _request: dwn_rs_agent::permissions::PermissionWrite,
+    ) -> PermissionFuture<'a, dwn_rs_agent::permissions::PermissionWriteOutcome> {
+        Box::pin(async {
+            Err(PermissionsError::Backend {
+                operation: "write",
+                detail: "read-only test backend".to_string(),
+            })
+        })
+    }
+}
+
+#[tokio::test]
+// Covers: ENBOX-CONNECT-008
+async fn native_remote_grant_source_local_grants_exclude_revoked() {
+    let base = source_fixture().await;
+    let entry = grant_entry(&base.signer).await;
+    let backend = Arc::new(RevokedGrantBackend {
+        grants: vec![entry.message.clone()],
+        revoked: vec![entry.grant.id.clone()],
+    });
+    let permissions = Arc::new(PermissionsApi::new(backend));
+    let source = NativeRemoteGrantSource::new(
+        permissions.clone(),
+        base.processor.clone(),
+        base.signer.clone(),
+    );
+    let local = source
+        .fetch_local_grants(RemoteGrantFetchRequest {
+            connected_did: OWNER.to_string(),
+            delegate_did: DELEGATE.to_string(),
+        })
+        .await
+        .unwrap();
+    assert!(local.is_empty());
+}
+
 #[tokio::test]
 // Covers: DWN-AUTH-006
 async fn native_remote_grant_source_refuses_forged_grant_without_admission() {
