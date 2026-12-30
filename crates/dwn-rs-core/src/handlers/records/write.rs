@@ -1,7 +1,10 @@
 use std::future::Future;
 use std::sync::Arc;
 
+use base64::Engine as _;
+
 use crate::auth::resolver::DidResolver;
+use crate::descriptors::MessageDescriptor;
 use crate::descriptors::records::is_initial_write;
 use crate::descriptors::{
     messages::record_id, records::records_write_descriptor, Descriptor, Records,
@@ -89,6 +92,18 @@ impl From<ModuleDefinitionLookupError> for RecordsWriteValidationError {
             ModuleDefinitionLookupError::InvalidMessage(detail) => Self::Detail(detail),
         }
     }
+}
+
+fn owner_signature_payload_descriptor_cid(signature: &crate::auth::Jws) -> Option<String> {
+    let payload = signature.payload.as_deref()?;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    value
+        .get("descriptorCid")
+        .and_then(|value| value.as_str())
+        .map(str::to_string)
 }
 
 impl<MessageStore, DataStore> Handler for RecordsWriteHandler<MessageStore, DataStore>
@@ -479,6 +494,12 @@ where
         if auth.author == tenant {
             return Ok(());
         }
+        if self
+            .owner_countersignature_authorizes_tenant(tenant, message, auth)
+            .await
+        {
+            return Ok(());
+        }
         if permissions::authorize_records_write_with_grant_id(
             tenant,
             message,
@@ -492,6 +513,36 @@ where
         }
         self.authorize_against_module(tenant, message, auth, RecordsAuthorizationKind::Write)
             .await
+    }
+
+    async fn owner_countersignature_authorizes_tenant(
+        &self,
+        tenant: &str,
+        message: &Message<Descriptor>,
+        auth: &AuthorizationContext,
+    ) -> bool {
+        let Some(owner) = &auth.owner else {
+            return false;
+        };
+        if owner.owner != tenant || owner.signer != tenant {
+            return false;
+        }
+        let Some(owner_signature) = message.fields.authorization().owner_signature.as_ref() else {
+            return false;
+        };
+        let Some(resolver) = self.did_resolver.as_deref() else {
+            return false;
+        };
+        let Some(descriptor_cid) = owner_signature_payload_descriptor_cid(owner_signature) else {
+            return false;
+        };
+        if descriptor_cid != message.descriptor.cid().to_string() {
+            return false;
+        }
+        matches!(
+            owner_signature.verify_signatures(resolver).await,
+            Ok(signers) if signers.len() == 1 && signers[0] == tenant
+        )
     }
 
     async fn authorize_against_module(
