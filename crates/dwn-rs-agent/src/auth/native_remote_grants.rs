@@ -188,7 +188,7 @@ impl RemoteGrantSource for NativeRemoteGrantSource {
                     grantee: Some(request.delegate_did),
                     module: None,
                     remote: false,
-                    check_revoked: true,
+                    check_revoked: request.check_revoked,
                 })
                 .await
                 .map_err(identity_error)
