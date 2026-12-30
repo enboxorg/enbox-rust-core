@@ -15,6 +15,11 @@ use crate::agent::{
     normalize_dwn_endpoints, system_clock, AgentClock, AgentIdentityError, AgentIdentityResult,
     CredentialStore, IdentityMetadata, IdentityVault,
 };
+use crate::connect::types::{ConnectRequest, ConnectRequestType, ConnectResponse};
+use crate::connect::validate_grants::{
+    validate_connect_grants, ValidateGrantsError, ValidatedGrant,
+};
+use crate::permissions::PermissionGrantEntry;
 use crate::session::{
     AgentSession, AgentSessionIdentity, AgentSessionOwner, AgentSessionParams, SessionEndReason,
     SessionError, SessionRuntime,
@@ -52,7 +57,7 @@ use super::remote_grants::{
 use super::session_state::{
     has_session_binding, merge_persisted_session_revocations, parse_revocation_retry_entries,
     persist_session_binding, read_persisted_session, read_revocation_retry_entries,
-    stage_revocation_retry_entry, PendingSyncAction, PersistedSession, RetryEntry,
+    stage_revocation_retry_entry, PendingSyncAction, PersistedSession, RetryEntry, RevocationEntry,
     SessionStateError,
 };
 use super::setup::{RegistrationTokenData, TenantRegistrationClient, REGISTRATION_TOKENS_KEY};
@@ -139,6 +144,10 @@ pub enum AuthManagerError {
     #[error("AuthManagerRegistrationUnavailable: {detail}")]
     RegistrationUnavailable { detail: String },
     #[error(transparent)]
+    ConnectGrants(#[from] ValidateGrantsError),
+    #[error("AuthManagerConnectInvalid: {detail}")]
+    ConnectInvalid { detail: String },
+    #[error(transparent)]
     RemoteGrants(AgentIdentityError),
     #[error("AuthManagerRemoteGrantsUnavailable: {detail}")]
     RemoteGrantsUnavailable { detail: String },
@@ -178,6 +187,8 @@ impl AuthManagerError {
             Self::RegistrationPersistence { .. } => "RegistrationTokenStorageError",
             Self::TenantRegistration { .. } => "DwnTenantRegistrationError",
             Self::RegistrationUnavailable { .. } => "AuthManagerRegistrationUnavailable",
+            Self::ConnectGrants(error) => error.code(),
+            Self::ConnectInvalid { .. } => "AuthManagerConnectInvalid",
             Self::RemoteGrants(error) => error.code(),
             Self::RemoteGrantsUnavailable { .. } => "AuthManagerRemoteGrantsUnavailable",
             Self::RemoteGrantsCancelled { .. } => "AuthManagerRemoteGrantsCancelled",
@@ -256,6 +267,43 @@ impl fmt::Debug for HeadlessConnectOptions {
         formatter
             .debug_struct("HeadlessConnectOptions")
             .field("has_password", &self.password.is_some())
+            .finish()
+    }
+}
+
+/// Options for [`AuthManager::complete_connect`].
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct CompleteConnectOptions {
+    pub password: Option<String>,
+}
+
+impl CompleteConnectOptions {
+    pub fn with_password(password: impl Into<String>) -> Self {
+        Self {
+            password: Some(password.into()),
+        }
+    }
+}
+
+impl fmt::Debug for CompleteConnectOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CompleteConnectOptions")
+            .field("has_password", &self.password.is_some())
+            .finish()
+    }
+}
+
+/// An owned pending Connect attempt holding the lifecycle generation it began at.
+pub struct PendingConnect<'a> {
+    attempt: ConnectionAttempt<'a>,
+}
+
+impl fmt::Debug for PendingConnect<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PendingConnect")
+            .field("generation", &self.attempt.generation)
             .finish()
     }
 }
@@ -862,6 +910,228 @@ impl AuthManager {
                 return Err(error);
             }
         };
+        Ok(session)
+    }
+
+    /// Begins a Connect approval attempt that will be completed with a wallet response.
+    pub fn begin_connect(&self) -> Result<PendingConnect<'_>, AuthManagerError> {
+        Ok(PendingConnect {
+            attempt: self.begin_attempt()?,
+        })
+    }
+
+    /// Completes a begun Connect attempt with the wallet's opened response.
+    pub async fn complete_connect(
+        &self,
+        pending: PendingConnect<'_>,
+        request: &ConnectRequest,
+        response: ConnectResponse,
+        options: CompleteConnectOptions,
+    ) -> Result<AgentSession, AuthManagerError> {
+        let PendingConnect { attempt } = pending;
+        if !std::ptr::eq(attempt.manager, self) {
+            return Err(AuthManagerError::ConnectInvalid {
+                detail: "pending Connect belongs to another manager".to_string(),
+            });
+        }
+        self.assert_attempt_active(&attempt)?;
+        if request
+            .request_type
+            .is_some_and(|request_type| request_type != ConnectRequestType::Connect)
+        {
+            return Err(AuthManagerError::ConnectInvalid {
+                detail: "Connect completion requires a connect request".to_string(),
+            });
+        }
+        if request
+            .expected_provider_did
+            .as_deref()
+            .is_some_and(|expected| expected != response.provider_did)
+        {
+            return Err(AuthManagerError::ConnectInvalid {
+                detail: "response providerDID does not match the expected provider".to_string(),
+            });
+        }
+        if request
+            .delegate_did
+            .as_deref()
+            .is_some_and(|delegate| delegate != response.delegate_did)
+        {
+            return Err(AuthManagerError::ConnectInvalid {
+                detail: "response delegateDID does not match the requested delegate".to_string(),
+            });
+        }
+        let now = (self.clock)();
+        let validated = validate_connect_grants(&response, &request.permission_requests, now)?;
+        let provider_did = response.provider_did.clone();
+        let delegate_did = response.delegate_did.clone();
+        let revocations: Vec<RevocationEntry> = response
+            .session_revocations
+            .iter()
+            .map(|mapping| RevocationEntry {
+                grant_id: mapping.grant_id.clone(),
+                revocation_grant_id: mapping.revocation_grant_id.clone(),
+            })
+            .collect();
+        let portable = response.delegate_portable_did.clone();
+
+        let _operations = self.operations.lock().await;
+        self.assert_attempt_active(&attempt)?;
+        let status = self.vault.status().await?;
+        self.assert_attempt_active(&attempt)?;
+        let is_first_launch = !status.initialized;
+        let needs_unlock = is_first_launch || self.vault.is_locked().await;
+        if needs_unlock {
+            let password = self
+                .resolve_password(options.password.as_deref(), is_first_launch)
+                .await?;
+            self.assert_attempt_active(&attempt)?;
+            let unlock_result = if is_first_launch {
+                self.vault
+                    .initialize(password.as_str(), None, Vec::new())
+                    .await
+                    .map(|_| ())
+            } else {
+                self.vault.unlock(password.as_str()).await
+            };
+            if let Err(error) = unlock_result {
+                self.on_auth_failure().await;
+                return Err(error.into());
+            }
+            self.assert_attempt_active(&attempt)?;
+        }
+        let tenant = self.vault.get_did().await?.uri;
+        let existing = self.identity_discovery.get(&tenant, &delegate_did).await?;
+        let mut created_identity = false;
+        let identity = match existing {
+            Some(identity) => {
+                if identity.connected_did.as_deref() != Some(provider_did.as_str()) {
+                    return Err(AuthManagerError::ConnectInvalid {
+                        detail: "stored delegate identity is bound to another owner".to_string(),
+                    });
+                }
+                identity
+            }
+            None => {
+                let Some(portable) = portable.as_ref() else {
+                    return Err(AuthManagerError::ConnectInvalid {
+                        detail: "first connect requires the delegate portable DID".to_string(),
+                    });
+                };
+                let metadata = self
+                    .identity_discovery
+                    .import(&tenant, &provider_did, &delegate_did, "Default", portable)
+                    .await?;
+                created_identity = true;
+                metadata
+            }
+        };
+        let result = self
+            .finish_connect_import(
+                &attempt,
+                &identity,
+                &provider_did,
+                &delegate_did,
+                validated,
+                revocations,
+                created_identity,
+            )
+            .await;
+        if result.is_err() && created_identity {
+            let _ = self
+                .identity_discovery
+                .delete(&tenant, &delegate_did)
+                .await;
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_connect_import(
+        &self,
+        attempt: &ConnectionAttempt<'_>,
+        identity: &IdentityMetadata,
+        connected_did: &str,
+        delegate_did: &str,
+        validated: Vec<ValidatedGrant>,
+        revocations: Vec<RevocationEntry>,
+        created_identity: bool,
+    ) -> Result<AgentSession, AuthManagerError> {
+        let source = self.remote_grant_source.clone().ok_or_else(|| {
+            AuthManagerError::RemoteGrantsUnavailable {
+                detail: "remote grant source is not configured".to_string(),
+            }
+        })?;
+        self.assert_attempt_active(attempt)?;
+        let grants: Vec<PermissionGrantEntry> = validated
+            .into_iter()
+            .map(|validated| PermissionGrantEntry {
+                grant: validated.grant,
+                message: validated.message,
+            })
+            .collect();
+        source
+            .import_grants(RemoteGrantImportRequest {
+                connected_did: connected_did.to_string(),
+                delegate_did: delegate_did.to_string(),
+                grants,
+            })
+            .await
+            .map_err(AuthManagerError::RemoteGrants)?;
+        self.assert_attempt_active(attempt)?;
+
+        let previous = read_persisted_session(self.storage.as_ref()).await?;
+        let previous_delegate = previous.as_ref().and_then(|session| session.delegate_did.clone());
+        let outcome = persist_session_binding(
+            self.storage.as_ref(),
+            connected_did,
+            Some(delegate_did),
+            Some(revocations),
+        )
+        .await?;
+        if let Err(error) = self.assert_attempt_active(attempt) {
+            match previous.as_ref() {
+                Some(previous) => {
+                    if let Ok(json) = serde_json::to_string(previous) {
+                        let _ = self.storage.set(STORAGE_KEY_SESSION, &json).await;
+                    }
+                }
+                None => {
+                    let _ = self.storage.remove(STORAGE_KEY_SESSION).await;
+                }
+            }
+            return Err(error);
+        }
+        self.push_pending_sync_actions(outcome.pending_sync_actions);
+        if previous_delegate
+            .as_deref()
+            .is_some_and(|previous| previous != delegate_did)
+        {
+            if let Some(previous) = previous_delegate.as_deref() {
+                self.delegate_key_cleaner
+                    .clear_delegate_decryption_keys(previous);
+            }
+        }
+
+        let session_identity = AgentSessionIdentity {
+            did_uri: connected_did.to_string(),
+            name: identity.name.clone(),
+            connected_did: identity.connected_did.clone(),
+        };
+        let session = self
+            .commit_session_identity(
+                session_identity.clone(),
+                ResolvedIdentityDids {
+                    connected_did: connected_did.to_string(),
+                    delegate_did: Some(delegate_did.to_string()),
+                },
+            )
+            .await?;
+        if created_identity {
+            self.emit(AuthEvent::IdentityAdded {
+                identity: session_identity,
+            });
+        }
         Ok(session)
     }
 
@@ -6457,5 +6727,402 @@ mod tests {
             read_persisted_session(storage.as_ref()).await.unwrap(),
             persisted_before
         );
+    }
+
+    struct RecordingGrantSource {
+        fail_import: bool,
+        imports: Mutex<Vec<RemoteGrantImportRequest>>,
+    }
+
+    impl RecordingGrantSource {
+        fn new(fail_import: bool) -> Arc<Self> {
+            Arc::new(Self {
+                fail_import,
+                imports: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl RemoteGrantSource for RecordingGrantSource {
+        fn fetch_remote_grants<'a>(
+            &'a self,
+            _request: RemoteGrantFetchRequest,
+        ) -> RemoteGrantsFuture<'a, Vec<PermissionGrantEntry>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn fetch_local_grants<'a>(
+            &'a self,
+            _request: RemoteGrantFetchRequest,
+        ) -> RemoteGrantsFuture<'a, Vec<PermissionGrantEntry>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn import_grants<'a>(
+            &'a self,
+            request: RemoteGrantImportRequest,
+        ) -> RemoteGrantsFuture<'a, Vec<PermissionGrantEntry>> {
+            let fail = self.fail_import;
+            let imports = &self.imports;
+            Box::pin(async move {
+                if fail {
+                    return Err(AgentIdentityError::new(
+                        "TestImportFailed",
+                        "grant import failed",
+                    ));
+                }
+                lock_unpoisoned(imports).push(request.clone());
+                Ok(request.grants)
+            })
+        }
+    }
+
+    fn connect_definition() -> dwn_rs_core::interfaces::messages::modules::Definition {
+        serde_json::from_value(json!({
+            "module": "https://example.com/notes",
+            "published": false,
+            "types": {},
+            "structure": {}
+        }))
+        .unwrap()
+    }
+
+    fn connect_grant_value(
+        id: &str,
+        owner: &str,
+        delegate: &str,
+        expires: chrono::DateTime<Utc>,
+    ) -> serde_json::Value {
+        use dwn_rs_core::descriptors::records::WriteDescriptor;
+        use dwn_rs_core::permissions::{
+            PermissionGrantData, PermissionScope, RecordsMethod, RecordsScope,
+            PERMISSIONS_GRANT_PATH, PERMISSIONS_MODULE_URI,
+        };
+        let data = PermissionGrantData {
+            date_expires: expires,
+            scope: PermissionScope::Records(RecordsScope {
+                method: RecordsMethod::Read,
+                module: "https://example.com/notes".to_string(),
+                selector: None,
+            }),
+            description: None,
+            request_id: None,
+            delegated: Some(true),
+            conditions: None,
+            connect_session: None,
+        };
+        let encoded = base64url.encode(serde_json::to_vec(&data).unwrap());
+        let data_bytes = base64url.decode(encoded.as_bytes()).unwrap();
+        let descriptor = WriteDescriptor {
+            module: PERMISSIONS_MODULE_URI.to_string(),
+            module_path: PERMISSIONS_GRANT_PATH.to_string(),
+            recipient: Some(delegate.to_string()),
+            schema: None,
+            tags: Some(dwn_rs_core::MapValue::from([(
+                "module".to_string(),
+                dwn_rs_core::Value::String("https://example.com/notes".to_string()),
+            )])),
+            parent_id: None,
+            data_cid: dwn_rs_core::cid::generate_dag_pb_cid_from_bytes(&data_bytes).to_string(),
+            data_size: data_bytes.len() as u64,
+            date_created: Utc::now() - chrono::Duration::hours(1),
+            message_timestamp: Utc::now() - chrono::Duration::hours(1),
+            published: None,
+            date_published: None,
+            data_format: "application/json".to_string(),
+            permission_grant_id: None,
+            squash: None,
+        };
+        let protected = base64url.encode(
+            json!({ "kid": format!("{owner}#key1"), "alg": "EdDSA" }).to_string(),
+        );
+        json!({
+            "recordId": id,
+            "contextId": id,
+            "descriptor": serde_json::to_value(&descriptor).unwrap(),
+            "authorization": {
+                "signature": {
+                    "payload": base64url.encode("{}"),
+                    "signatures": [{ "protected": protected, "signature": "AA" }]
+                }
+            },
+            "encodedData": encoded,
+        })
+    }
+
+    fn connect_delegate_portable(seed: u8) -> (String, crate::connect::types::SealedDelegateDid) {
+        use crate::connect::types::SealedDelegateDid;
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let public = base64url.encode(signing.verifying_key().as_bytes());
+        let private = base64url.encode(signing.as_bytes());
+        let public_jwk = json!({
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "x": public,
+            "alg": "EdDSA"
+        });
+        let encoded = base64url.encode(serde_json::to_vec(&public_jwk).unwrap());
+        let did = format!("did:jwk:{encoded}");
+        let document = json!({
+            "@context": ["https://www.w3.org/ns/did/v1"],
+            "id": did,
+            "verificationMethod": [{
+                "id": format!("{did}#0"),
+                "type": "JsonWebKey",
+                "controller": did,
+                "publicKeyJwk": public_jwk
+            }],
+            "authentication": [format!("{did}#0")],
+            "assertionMethod": [format!("{did}#0")],
+            "keyAgreement": [format!("{did}#0")],
+            "capabilityInvocation": [format!("{did}#0")],
+            "capabilityDelegation": [format!("{did}#0")]
+        });
+        let private_jwk = json!({
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "x": public,
+            "d": private
+        });
+        let sealed = SealedDelegateDid::new(
+            did.clone(),
+            document,
+            json!({}),
+            Some(vec![private_jwk]),
+        )
+        .unwrap();
+        (did, sealed)
+    }
+
+    fn connect_exchange(
+        delegate_did: &str,
+        portable: Option<crate::connect::types::SealedDelegateDid>,
+        owner: &str,
+        grant_id: &str,
+    ) -> (
+        crate::connect::types::ConnectRequest,
+        crate::connect::types::ConnectResponse,
+    ) {
+        use crate::connect::types::{
+            ConnectPermissionRequest, ConnectRequest, ConnectResponse, ReplyDescriptor,
+            X25519PublicJwk,
+        };
+        let scope = serde_json::from_value(json!({
+            "interface": "Records",
+            "method": "Read",
+            "module": "https://example.com/notes"
+        }))
+        .unwrap();
+        let request = ConnectRequest {
+            client_did: "did:example:app".to_string(),
+            app_name: "Test App".to_string(),
+            app_icon: None,
+            application_id: None,
+            client_metadata: None,
+            authentication: None,
+            permission_requests: vec![ConnectPermissionRequest {
+                module_definition: connect_definition(),
+                permission_scopes: vec![scope],
+            }],
+            requested_session_ttl_seconds: None,
+            delegate_did: None,
+            request_type: None,
+            expected_provider_did: None,
+            supported_did_methods: vec!["did:jwk".to_string()],
+            nonce: "nonce".to_string(),
+            state: "state".to_string(),
+            response_key: X25519PublicJwk::from_bytes([1u8; 32]),
+            reply: ReplyDescriptor::PostMessage,
+        };
+        let response = ConnectResponse {
+            provider_did: owner.to_string(),
+            delegate_did: delegate_did.to_string(),
+            aud: "did:example:app".to_string(),
+            iat: 10,
+            exp: 1000,
+            nonce: "nonce".to_string(),
+            state: "state".to_string(),
+            delegate_grants: vec![connect_grant_value(
+                grant_id,
+                owner,
+                delegate_did,
+                Utc::now() + chrono::Duration::hours(1),
+            )],
+            delegate_portable_did: portable,
+            session_revocations: Vec::new(),
+            authentication_proof: None,
+            response_type: None,
+        };
+        (request, response)
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-008
+    async fn complete_connect_installs_delegated_session_and_persists_binding() {
+        let fixture = fixture_with_vault(true).await;
+        fixture.vault.lock().await.unwrap();
+        let source = RecordingGrantSource::new(false);
+        let mut options = manager_options(&fixture);
+        options.remote_grant_source = Some(source.clone());
+        options.delegate_key_cleaner = Some(fixture.cleaner.clone());
+        let manager = AuthManager::create(options).await.unwrap();
+        let (delegate_did, portable) = connect_delegate_portable(21);
+        let (request, response) = connect_exchange(&delegate_did, Some(portable), "did:example:owner", "grant-1");
+
+        let pending = manager.begin_connect().unwrap();
+        let session = manager
+            .complete_connect(
+                pending,
+                &request,
+                response,
+                CompleteConnectOptions::with_password(PASSWORD),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(session.did(), "did:example:owner");
+        assert_eq!(session.delegate_did(), Some(delegate_did.as_str()));
+        assert_eq!(manager.state(), AuthState::Connected);
+        let persisted = read_persisted_session(fixture.storage.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.connected_did, "did:example:owner");
+        assert_eq!(persisted.delegate_did.as_deref(), Some(delegate_did.as_str()));
+        assert_eq!(lock_unpoisoned(&source.imports).len(), 1);
+        assert!(fixture
+            .manager
+            .identity_discovery
+            .get(&fixture.tenant, &delegate_did)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-008
+    async fn complete_connect_invalidated_by_lock_changes_nothing() {
+        let fixture = fixture_with_vault(true).await;
+        let source = RecordingGrantSource::new(false);
+        let mut options = manager_options(&fixture);
+        options.remote_grant_source = Some(source.clone());
+        let manager = AuthManager::create(options).await.unwrap();
+        let (delegate_did, portable) = connect_delegate_portable(22);
+        let (request, response) = connect_exchange(&delegate_did, Some(portable), "did:example:owner", "grant-1");
+
+        let pending = manager.begin_connect().unwrap();
+        manager.lock().await.unwrap();
+        let error = manager
+            .complete_connect(
+                pending,
+                &request,
+                response,
+                CompleteConnectOptions::with_password(PASSWORD),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "AuthManagerConnectionInvalidated");
+        assert!(manager.session().is_none());
+        assert!(fixture
+            .storage
+            .get(STORAGE_KEY_SESSION)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(fixture
+            .identities
+            .list(Some(&fixture.tenant))
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    // Covers: DWN-AUTH-006
+    async fn complete_connect_import_failure_removes_first_connect_identity_and_keys() {
+        let fixture = fixture_with_vault(true).await;
+        let source = RecordingGrantSource::new(true);
+        let mut options = manager_options(&fixture);
+        options.remote_grant_source = Some(source);
+        let manager = AuthManager::create(options).await.unwrap();
+        let (delegate_did, portable) = connect_delegate_portable(23);
+        let (request, response) = connect_exchange(&delegate_did, Some(portable), "did:example:owner", "grant-1");
+
+        let pending = manager.begin_connect().unwrap();
+        let error = manager
+            .complete_connect(pending, &request, response, CompleteConnectOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "TestImportFailed");
+        assert!(manager.session().is_none());
+        assert!(fixture
+            .identities
+            .list(Some(&fixture.tenant))
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(fixture
+            .keys
+            .list(Some(&fixture.tenant))
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(fixture
+            .storage
+            .get(STORAGE_KEY_SESSION)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-011
+    async fn complete_connect_replacing_delegate_journals_revocations_and_clears_keys() {
+        let fixture = fixture_with_vault(true).await;
+        fixture
+            .add_identity(
+                "did:example:old-delegate",
+                "Old Delegate",
+                Some("did:example:owner"),
+                24,
+            )
+            .await;
+        persist_session_binding(
+            fixture.storage.as_ref(),
+            "did:example:owner",
+            Some("did:example:old-delegate"),
+            Some(vec![RevocationEntry {
+                grant_id: "old-grant".to_string(),
+                revocation_grant_id: "old-revocation".to_string(),
+            }]),
+        )
+        .await
+        .unwrap();
+        let source = RecordingGrantSource::new(false);
+        let mut options = manager_options(&fixture);
+        options.remote_grant_source = Some(source);
+        options.delegate_key_cleaner = Some(fixture.cleaner.clone());
+        let manager = AuthManager::create(options).await.unwrap();
+        let (delegate_did, portable) = connect_delegate_portable(25);
+        let (request, response) = connect_exchange(&delegate_did, Some(portable), "did:example:owner", "grant-1");
+
+        let pending = manager.begin_connect().unwrap();
+        manager
+            .complete_connect(pending, &request, response, CompleteConnectOptions::default())
+            .await
+            .unwrap();
+
+        assert!(fixture.cleaner.cleared().contains(&"did:example:old-delegate".to_string()));
+        let entries = read_revocation_retry_entries(fixture.storage.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].delegate_did, "did:example:old-delegate");
+        assert_eq!(entries[0].revocations[0].grant_id, "old-grant");
+        let persisted = read_persisted_session(fixture.storage.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.delegate_did.as_deref(), Some(delegate_did.as_str()));
     }
 }

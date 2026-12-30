@@ -1745,7 +1745,6 @@ mod tests {
     use dwn_rs_core::auth::{Jws, PrivateJwkSigner};
     use dwn_rs_core::cid::{generate_cid_from_json, generate_cid_from_serialized};
     use dwn_rs_core::descriptors::records::{entry_id, WriteDescriptor};
-    use dwn_rs_core::encryption::resolution::{KeyMaterial, PayloadScope};
     use dwn_rs_core::encryption::{EncryptionInput, KeyAgreementAlgorithm, KeyEncryptionInput};
     use dwn_rs_core::permissions::{
         ModulePath, PermissionGrantData, PermissionScope, RecordsMethod, RecordsScope,
