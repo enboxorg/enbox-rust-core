@@ -58,6 +58,22 @@ pub struct ConnectionStatusOptions {
     pub now: DateTime<Utc>,
 }
 
+/// Options for [`crate::auth::AuthManager::check_connection`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ConnectionCheckOptions {
+    pub expiring_soon_threshold_seconds: Option<i64>,
+    pub check_remote_revoked: bool,
+}
+
+/// Outcome of one connection check.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConnectionCheckResult {
+    pub status: ConnectionStatus,
+    pub parked: bool,
+    pub parking_pending: bool,
+    pub reported: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum ConnectionStatusError {
     #[error("connection status expiry threshold must be a non-negative finite number")]
