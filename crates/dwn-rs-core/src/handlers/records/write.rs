@@ -4,8 +4,8 @@ use std::sync::Arc;
 use base64::Engine as _;
 
 use crate::auth::resolver::DidResolver;
-use crate::descriptors::MessageDescriptor;
 use crate::descriptors::records::is_initial_write;
+use crate::descriptors::MessageDescriptor;
 use crate::descriptors::{
     messages::record_id, records::records_write_descriptor, Descriptor, Records,
     RecordsWriteDescriptor,
