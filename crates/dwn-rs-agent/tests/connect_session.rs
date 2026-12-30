@@ -512,6 +512,7 @@ async fn native_remote_grant_source_imports_into_delegate_then_owner_partitions(
         .fetch_local_grants(RemoteGrantFetchRequest {
             connected_did: OWNER.to_string(),
             delegate_did: DELEGATE.to_string(),
+            check_revoked: true,
         })
         .await
         .unwrap();
@@ -588,6 +589,7 @@ async fn native_remote_grant_source_leaves_admitted_grants_when_owner_partition_
         .fetch_local_grants(RemoteGrantFetchRequest {
             connected_did: OWNER.to_string(),
             delegate_did: DELEGATE.to_string(),
+            check_revoked: true,
         })
         .await
         .unwrap();
@@ -655,10 +657,22 @@ async fn native_remote_grant_source_local_grants_exclude_revoked() {
         .fetch_local_grants(RemoteGrantFetchRequest {
             connected_did: OWNER.to_string(),
             delegate_did: DELEGATE.to_string(),
+            check_revoked: true,
         })
         .await
         .unwrap();
     assert!(local.is_empty());
+
+    let unfiltered = source
+        .fetch_local_grants(RemoteGrantFetchRequest {
+            connected_did: OWNER.to_string(),
+            delegate_did: DELEGATE.to_string(),
+            check_revoked: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(unfiltered.len(), 1);
+    assert_eq!(unfiltered[0].grant.id, entry.grant.id);
 }
 
 #[tokio::test]
@@ -693,6 +707,7 @@ async fn native_remote_grant_source_refuses_forged_grant_without_admission() {
         .fetch_local_grants(RemoteGrantFetchRequest {
             connected_did: OWNER.to_string(),
             delegate_did: DELEGATE.to_string(),
+            check_revoked: true,
         })
         .await
         .unwrap();

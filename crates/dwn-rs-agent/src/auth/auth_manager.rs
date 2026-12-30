@@ -1361,8 +1361,7 @@ impl AuthManager {
 
     async fn cleanup_failed_first_connect(&self, tenant: &str, delegate_did: &str) {
         if self.current_session().is_some_and(|session| {
-            !session.lifecycle().is_ended()
-                && session.delegate_did() == Some(delegate_did)
+            !session.lifecycle().is_ended() && session.delegate_did() == Some(delegate_did)
         }) {
             return;
         }
@@ -1417,7 +1416,8 @@ impl AuthManager {
             )
             .await;
         if result.is_err() && created_identity {
-            self.cleanup_failed_first_connect(tenant, delegate_did).await;
+            self.cleanup_failed_first_connect(tenant, delegate_did)
+                .await;
         }
         result
     }
@@ -1680,6 +1680,7 @@ impl AuthManager {
             .fetch_local_grants(RemoteGrantFetchRequest {
                 connected_did: connected_did.clone(),
                 delegate_did: delegate_did.clone(),
+                check_revoked: false,
             })
             .await
             .map_err(AuthManagerError::RemoteGrants)?;
@@ -2842,6 +2843,7 @@ impl AuthManager {
         let fetch_request = RemoteGrantFetchRequest {
             connected_did: connected.to_string(),
             delegate_did: delegate.to_string(),
+            check_revoked: false,
         };
         let remote_entries = source
             .fetch_remote_grants(fetch_request.clone())
@@ -2928,7 +2930,10 @@ impl AuthManager {
             return Ok(SyncRemoteGrantsResult::default());
         }
         let active_entries = source
-            .fetch_local_grants(fetch_request)
+            .fetch_local_grants(RemoteGrantFetchRequest {
+                check_revoked: true,
+                ..fetch_request
+            })
             .await
             .map_err(AuthManagerError::RemoteGrants)?;
         if !self.is_session_current(session) {
@@ -5795,6 +5800,7 @@ mod tests {
     struct MockGrantSourceState {
         remote: Vec<PermissionGrantEntry>,
         local: Vec<PermissionGrantEntry>,
+        revoked_local: BTreeSet<String>,
         fetch_remote_calls: usize,
         fetch_local_calls: usize,
         import_calls: usize,
@@ -5856,6 +5862,14 @@ mod tests {
             self.state.lock().unwrap().remote = remote;
         }
 
+        fn mark_revoked(&self, grant_id: &str) {
+            self.state
+                .lock()
+                .unwrap()
+                .revoked_local
+                .insert(grant_id.to_string());
+        }
+
         fn fetch_remote_calls(&self) -> usize {
             self.state.lock().unwrap().fetch_remote_calls
         }
@@ -5896,12 +5910,21 @@ mod tests {
 
         fn fetch_local_grants<'a>(
             &'a self,
-            _request: RemoteGrantFetchRequest,
+            request: RemoteGrantFetchRequest,
         ) -> RemoteGrantsFuture<'a, Vec<PermissionGrantEntry>> {
             Box::pin(async move {
                 let mut state = lock_unpoisoned(&self.state);
                 state.fetch_local_calls += 1;
-                Ok(state.local.clone())
+                if !request.check_revoked {
+                    return Ok(state.local.clone());
+                }
+                let revoked = &state.revoked_local;
+                Ok(state
+                    .local
+                    .iter()
+                    .filter(|entry| !revoked.contains(&entry.grant.id))
+                    .cloned()
+                    .collect())
             })
         }
 
@@ -7402,6 +7425,7 @@ mod tests {
         fail_import: bool,
         imports: Mutex<Vec<RemoteGrantImportRequest>>,
         local_grants: Mutex<Vec<PermissionGrantEntry>>,
+        revoked_local: Mutex<BTreeSet<String>>,
     }
 
     impl RecordingGrantSource {
@@ -7410,11 +7434,16 @@ mod tests {
                 fail_import,
                 imports: Mutex::new(Vec::new()),
                 local_grants: Mutex::new(Vec::new()),
+                revoked_local: Mutex::new(BTreeSet::new()),
             })
         }
 
         fn set_local_grants(&self, grants: Vec<PermissionGrantEntry>) {
             *lock_unpoisoned(&self.local_grants) = grants;
+        }
+
+        fn mark_revoked(&self, grant_id: &str) {
+            lock_unpoisoned(&self.revoked_local).insert(grant_id.to_string());
         }
     }
 
@@ -7428,10 +7457,21 @@ mod tests {
 
         fn fetch_local_grants<'a>(
             &'a self,
-            _request: RemoteGrantFetchRequest,
+            request: RemoteGrantFetchRequest,
         ) -> RemoteGrantsFuture<'a, Vec<PermissionGrantEntry>> {
             let local = &self.local_grants;
-            Box::pin(async move { Ok(lock_unpoisoned(local).clone()) })
+            let revoked = &self.revoked_local;
+            Box::pin(async move {
+                let grants = lock_unpoisoned(local).clone();
+                if !request.check_revoked {
+                    return Ok(grants);
+                }
+                let revoked = lock_unpoisoned(revoked);
+                Ok(grants
+                    .into_iter()
+                    .filter(|entry| !revoked.contains(&entry.grant.id))
+                    .collect())
+            })
         }
 
         fn import_grants<'a>(
@@ -9459,6 +9499,150 @@ mod tests {
             vec![RevocationEntry {
                 grant_id: "old-grant".to_string(),
                 revocation_grant_id: "old-rev".to_string(),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-008
+    async fn sync_remote_grants_does_not_reimport_locally_revoked_grant() {
+        let fixture = fixture_with_vault(true).await;
+        add_delegate_identity(&fixture).await;
+        let (clock, _time) = fixed_clock(1_700_000_000_000);
+        let future = at_millis(1_700_000_060_000);
+        let revoked_grant = test_grant(
+            "local-revoked",
+            "did:example:owner",
+            "did:example:delegate",
+            test_scope(Some("https://module.example/revoked")),
+            future,
+            Some("e30"),
+        );
+        let active_local = test_grant(
+            "local-active",
+            "did:example:owner",
+            "did:example:delegate",
+            test_scope(Some("https://module.example/active")),
+            future,
+            Some("e30"),
+        );
+        let new_remote = test_grant(
+            "new-grant",
+            "did:example:owner",
+            "did:example:delegate",
+            test_scope(Some("https://module.example/new")),
+            future,
+            Some("e30"),
+        );
+        let source = Arc::new(MockGrantSource::new(
+            vec![revoked_grant.clone(), new_remote],
+            vec![revoked_grant, active_local],
+        ));
+        source.mark_revoked("local-revoked");
+        let scope = Arc::new(RecordingSyncScope::new(true));
+        let manager =
+            delegated_manager(&fixture, Some(source.clone()), Some(scope.clone()), clock).await;
+        persist_session_binding(
+            fixture.storage.as_ref(),
+            "did:example:owner",
+            Some("did:example:delegate"),
+            Some(Vec::new()),
+        )
+        .await
+        .unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let _subscription = manager.on(move |event| captured.lock().unwrap().push(event.clone()));
+
+        let result = manager
+            .sync_remote_grants(SyncRemoteGrantsOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(result.imported_count, 1);
+        assert_eq!(result.added_modules, vec!["https://module.example/new"]);
+        assert_eq!(source.import_calls(), 1);
+        let calls = scope.take_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].modules,
+            SyncScopeModules::Modules(vec![
+                "https://module.example/active".to_string(),
+                "https://module.example/new".to_string(),
+            ])
+        );
+        assert!(events.lock().unwrap().contains(&AuthEvent::GrantsUpdated {
+            connected_did: "did:example:owner".to_string(),
+            delegate_did: "did:example:delegate".to_string(),
+            imported_count: 1,
+            added_modules: vec!["https://module.example/new".to_string()],
+        }));
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-010
+    async fn refresh_prunes_expired_mapping_for_locally_revoked_grant() {
+        let fixture = fixture_with_vault(true).await;
+        fixture.manager.lock().await.unwrap();
+        fixture
+            .add_identity(
+                "did:example:delegate",
+                "Delegate",
+                Some("did:example:owner"),
+                2,
+            )
+            .await;
+        persist_session_binding(
+            fixture.storage.as_ref(),
+            "did:example:owner",
+            Some("did:example:delegate"),
+            Some(vec![RevocationEntry {
+                grant_id: "old-grant-revoked-expired".to_string(),
+                revocation_grant_id: "old-rev".to_string(),
+            }]),
+        )
+        .await
+        .unwrap();
+        let source = RecordingGrantSource::new(false);
+        let now = Utc::now();
+        source.set_local_grants(vec![connect_grant_entry(
+            "old-grant-revoked-expired",
+            "did:example:owner",
+            "did:example:delegate",
+            now - chrono::Duration::hours(1),
+        )]);
+        source.mark_revoked("old-grant-revoked-expired");
+        let mut options = manager_options(&fixture);
+        options.remote_grant_source = Some(source);
+        options.delegate_key_cleaner = Some(fixture.cleaner.clone());
+        options.clock = Some(Arc::new(Utc::now));
+        let manager = AuthManager::create(options).await.unwrap();
+        manager
+            .connect_headless(HeadlessConnectOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        let request = refresh_request("did:example:delegate", "did:example:owner");
+        let response = refresh_response(
+            "did:example:delegate",
+            "did:example:owner",
+            "new-grant",
+            "new-rev",
+        );
+
+        let pending = manager.begin_refresh().await.unwrap();
+        manager
+            .complete_refresh(pending, &request, response)
+            .await
+            .unwrap();
+
+        let persisted = read_persisted_session(fixture.storage.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            persisted.revocations,
+            vec![RevocationEntry {
+                grant_id: "new-grant".to_string(),
+                revocation_grant_id: "new-rev".to_string(),
             }]
         );
     }
