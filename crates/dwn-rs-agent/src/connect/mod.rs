@@ -14,6 +14,7 @@ pub mod provider;
 pub mod sas;
 pub mod types;
 pub mod uri;
+pub mod validate_grants;
 
 pub use approval::{
     ConnectApprovalApi, ConnectApprovalError, ConnectApprovalErrorKind, ConnectApprovalOutput,
