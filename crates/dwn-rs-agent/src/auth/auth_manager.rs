@@ -91,6 +91,9 @@ pub enum AuthEvent {
     SessionEnd {
         did: String,
     },
+    SessionCleanupFailed {
+        error: SessionError,
+    },
     IdentityAdded {
         identity: AgentSessionIdentity,
     },
@@ -1339,7 +1342,14 @@ impl AuthManager {
             )
             .await;
         if result.is_err() && created_identity {
-            let _ = self.identity_discovery.delete(&tenant, &delegate_did).await;
+            let binding_names_delegate = match read_persisted_session(self.storage.as_ref()).await {
+                Ok(Some(session)) => session.delegate_did.as_deref() == Some(delegate_did.as_str()),
+                Ok(None) => false,
+                Err(_) => true,
+            };
+            if !binding_names_delegate {
+                let _ = self.identity_discovery.delete(&tenant, &delegate_did).await;
+            }
         }
         result
     }
@@ -3093,11 +3103,7 @@ impl AuthManager {
             }
         }
         if let Some(error) = start.cleanup_error {
-            let _ = self.sessions.end(SessionEndReason::Failure).await;
-            lock_unpoisoned(&self.inner).session = None;
-            let next = self.vault_state().await;
-            self.set_state(next);
-            return Err(error.into());
+            self.emit(AuthEvent::SessionCleanupFailed { error });
         }
         lock_unpoisoned(&self.inner).session = Some(start.session.clone());
         self.set_state(AuthState::Connected);
@@ -8431,24 +8437,17 @@ mod tests {
         assert!(!local.reported);
     }
 
+    type TestSyncFuture<'a> =
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SessionError>> + Send + 'a>>;
+
     struct ParkFailsSync;
 
     impl crate::session::SessionSyncControl for ParkFailsSync {
-        fn stop<'a>(
-            &'a self,
-            _binding: crate::session::SessionSyncBinding,
-        ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<(), SessionError>> + Send + 'a>,
-        > {
+        fn stop<'a>(&'a self, _binding: crate::session::SessionSyncBinding) -> TestSyncFuture<'a> {
             Box::pin(async { Ok(()) })
         }
 
-        fn park<'a>(
-            &'a self,
-            _binding: crate::session::SessionSyncBinding,
-        ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<(), SessionError>> + Send + 'a>,
-        > {
+        fn park<'a>(&'a self, _binding: crate::session::SessionSyncBinding) -> TestSyncFuture<'a> {
             Box::pin(async {
                 Err(SessionError::Sync {
                     operation: "park",
@@ -8460,18 +8459,45 @@ mod tests {
         fn resume<'a>(
             &'a self,
             _binding: crate::session::SessionSyncBinding,
-        ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<(), SessionError>> + Send + 'a>,
-        > {
+        ) -> TestSyncFuture<'a> {
             Box::pin(async { Ok(()) })
         }
 
         fn refresh_registration<'a>(
             &'a self,
             _binding: crate::session::SessionSyncBinding,
-        ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = Result<(), SessionError>> + Send + 'a>,
-        > {
+        ) -> TestSyncFuture<'a> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct FailingStopSync;
+
+    impl crate::session::SessionSyncControl for FailingStopSync {
+        fn stop<'a>(&'a self, _binding: crate::session::SessionSyncBinding) -> TestSyncFuture<'a> {
+            Box::pin(async {
+                Err(SessionError::Sync {
+                    operation: "stop sync",
+                    detail: "stop failed".to_string(),
+                })
+            })
+        }
+
+        fn park<'a>(&'a self, _binding: crate::session::SessionSyncBinding) -> TestSyncFuture<'a> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn resume<'a>(
+            &'a self,
+            _binding: crate::session::SessionSyncBinding,
+        ) -> TestSyncFuture<'a> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn refresh_registration<'a>(
+            &'a self,
+            _binding: crate::session::SessionSyncBinding,
+        ) -> TestSyncFuture<'a> {
             Box::pin(async { Ok(()) })
         }
     }
@@ -8596,5 +8622,140 @@ mod tests {
         let binding = new_session.sync_binding();
         let _ = fixture.sync.register(binding.clone());
         assert!(!fixture.sync.is_parked(&binding).unwrap());
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-010
+    async fn refresh_keeps_new_session_active_when_old_sync_stop_fails() {
+        let fixture = fixture_with_vault(true).await;
+        fixture.manager.lock().await.unwrap();
+        fixture
+            .add_identity(
+                "did:example:delegate",
+                "Delegate",
+                Some("did:example:owner"),
+                2,
+            )
+            .await;
+        persist_session_binding(
+            fixture.storage.as_ref(),
+            "did:example:owner",
+            Some("did:example:delegate"),
+            Some(vec![RevocationEntry {
+                grant_id: "old-grant".to_string(),
+                revocation_grant_id: "old-rev".to_string(),
+            }]),
+        )
+        .await
+        .unwrap();
+        let source = RecordingGrantSource::new(false);
+        let mut options = manager_options(&fixture);
+        options.remote_grant_source = Some(source);
+        options.clock = Some(Arc::new(Utc::now));
+        options.session_runtime.sync = Some(Arc::new(FailingStopSync));
+        let manager = AuthManager::create(options).await.unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let _subscription = manager.on(move |event| captured.lock().unwrap().push(event.clone()));
+        let old_session = manager
+            .connect_headless(HeadlessConnectOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        let request = refresh_request("did:example:delegate", "did:example:owner");
+        let response = refresh_response(
+            "did:example:delegate",
+            "did:example:owner",
+            "new-grant",
+            "new-rev",
+        );
+
+        let pending = manager.begin_refresh().await.unwrap();
+        let new_session = manager
+            .complete_refresh(pending, &request, response)
+            .await
+            .unwrap();
+
+        assert_eq!(manager.state(), AuthState::Connected);
+        assert!(new_session.ensure_active().await.is_ok());
+        assert!(old_session.ensure_active().await.is_err());
+        assert!(events.lock().unwrap().iter().any(|event| matches!(
+            event,
+            AuthEvent::SessionCleanupFailed { error }
+                if error.code() == "AgentSessionSyncFailed"
+        )));
+        let persisted = read_persisted_session(fixture.storage.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            persisted.delegate_did.as_deref(),
+            Some("did:example:delegate")
+        );
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-008
+    async fn complete_connect_keeps_identity_and_session_when_old_sync_stop_fails() {
+        let fixture = fixture_with_vault(true).await;
+        fixture
+            .add_identity("did:example:owner", "Owner", None, 1)
+            .await;
+        fixture.manager.lock().await.unwrap();
+        let source = RecordingGrantSource::new(false);
+        let mut options = manager_options(&fixture);
+        options.remote_grant_source = Some(source);
+        options.session_runtime.sync = Some(Arc::new(FailingStopSync));
+        let manager = AuthManager::create(options).await.unwrap();
+        let old_session = manager
+            .connect_headless(HeadlessConnectOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        let (delegate_did, portable) = connect_delegate_portable(33);
+        let (request, response) = connect_exchange(
+            &delegate_did,
+            Some(portable),
+            "did:example:owner",
+            "grant-1",
+        );
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let _subscription = manager.on(move |event| captured.lock().unwrap().push(event.clone()));
+
+        let pending = manager.begin_connect().unwrap();
+        let session = manager
+            .complete_connect(
+                pending,
+                &request,
+                response,
+                CompleteConnectOptions::with_password(PASSWORD),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(session.did(), "did:example:owner");
+        assert_eq!(session.delegate_did(), Some(delegate_did.as_str()));
+        assert_eq!(manager.state(), AuthState::Connected);
+        assert!(session.ensure_active().await.is_ok());
+        assert!(old_session.ensure_active().await.is_err());
+        assert!(events.lock().unwrap().iter().any(|event| matches!(
+            event,
+            AuthEvent::SessionCleanupFailed { error }
+                if error.code() == "AgentSessionSyncFailed"
+        )));
+        assert!(fixture
+            .manager
+            .identity_discovery
+            .get(&fixture.tenant, &delegate_did)
+            .await
+            .unwrap()
+            .is_some());
+        let persisted = read_persisted_session(fixture.storage.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            persisted.delegate_did.as_deref(),
+            Some(delegate_did.as_str())
+        );
     }
 }
