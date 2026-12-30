@@ -1191,7 +1191,10 @@ impl SessionSyncControl for HangingSyncStop {
         Box::pin(async { Ok(()) })
     }
 
-    fn resume<'a>(&'a self, _binding: SessionSyncBinding) -> super::sync::SessionSyncFuture<'a, ()> {
+    fn resume<'a>(
+        &'a self,
+        _binding: SessionSyncBinding,
+    ) -> super::sync::SessionSyncFuture<'a, ()> {
         Box::pin(async { Ok(()) })
     }
 

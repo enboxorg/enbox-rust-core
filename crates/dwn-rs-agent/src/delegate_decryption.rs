@@ -357,7 +357,8 @@ impl fmt::Debug for DelegateDecryption {
 
 impl crate::auth::DelegateKeyCleaner for DelegateDecryptionKeyCache {
     fn clear_delegate_decryption_keys(&self, delegate_did: &str) {
-        let _ = DelegateDecryptionKeyCache::clear_delegate_decryption_keys(self, Some(delegate_did));
+        let _ =
+            DelegateDecryptionKeyCache::clear_delegate_decryption_keys(self, Some(delegate_did));
     }
 
     fn clear_all_delegate_decryption_keys(&self) {

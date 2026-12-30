@@ -80,7 +80,9 @@ pub(crate) fn ed25519_private_to_x25519_jwk(jwk: &JWK) -> AgentIdentityResult<JW
         Params::OKP(params) if params.curve == "Ed25519" => params.private_key.as_ref(),
         _ => None,
     }
-    .ok_or_else(|| AgentIdentityError::invalid_key_material("key must be an Ed25519 private JWK"))?;
+    .ok_or_else(|| {
+        AgentIdentityError::invalid_key_material("key must be an Ed25519 private JWK")
+    })?;
     let seed = fixed_32(&private_key.0)?;
     let mut digest = Sha512::digest(seed);
     digest[0] &= 248;
