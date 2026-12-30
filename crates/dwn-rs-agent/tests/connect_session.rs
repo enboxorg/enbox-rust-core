@@ -16,6 +16,7 @@ use dwn_rs_agent::auth::{
 };
 use dwn_rs_agent::connect::status::{ConnectionCheckOptions, ConnectionState};
 use dwn_rs_agent::connect::types::{ConnectRequest, ConnectResponse};
+use dwn_rs_agent::delegate_decryption::DelegateDecryptionKeyCache;
 use dwn_rs_agent::permissions::{
     DataEncodedRecord, FetchGrantsParams, NativePermissionBackend, PermissionFuture,
     PermissionGrantEntry, PermissionRecordSigner, PermissionsApi, PermissionsError,
@@ -767,6 +768,10 @@ async fn completes_a_typescript_connect_response_in_rust() {
         IdentityDiscovery::new(identities, dids, keys),
     );
     options.remote_grant_source = Some(source);
+    options.delegate_key_cleaner =
+        Some(Arc::new(DelegateDecryptionKeyCache::new(Arc::new(|| {
+            at("2025-01-01T00:30:00Z")
+        }))));
     options.clock = Some(Arc::new(|| at("2025-01-01T00:30:00Z")));
     options.session_runtime.permissions = Some(permissions.clone());
     let manager = AuthManager::create(options).await.unwrap();
