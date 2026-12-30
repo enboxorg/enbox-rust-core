@@ -5,7 +5,12 @@ use std::sync::Arc;
 
 use base64::prelude::{Engine as _, BASE64_URL_SAFE_NO_PAD as base64url};
 use chrono::{DateTime, Utc};
-use dwn_rs_agent::permissions::{PermissionFuture, PermissionRecordSigner, PermissionsError};
+use dwn_rs_agent::auth::native_remote_grants::NativeRemoteGrantSource;
+use dwn_rs_agent::auth::{RemoteGrantFetchRequest, RemoteGrantImportRequest, RemoteGrantSource};
+use dwn_rs_agent::permissions::{
+    DataEncodedRecord, FetchGrantsParams, NativePermissionBackend, PermissionFuture,
+    PermissionGrantEntry, PermissionRecordSigner, PermissionsApi, PermissionsError,
+};
 use dwn_rs_agent::stores::{StoreDwnProcessor, StoreError, StoreFuture};
 use dwn_rs_core::auth::jws::Algorithm;
 use dwn_rs_core::auth::{ed25519_jwk, Authorization, Jws, PrivateJwkSigner, StaticPublicKeyResolver};
@@ -14,8 +19,9 @@ use dwn_rs_core::descriptors::MessageDescriptor;
 use dwn_rs_core::fields::WriteFields;
 use dwn_rs_core::interfaces::messages::modules::Definition;
 use dwn_rs_core::permissions::{
-    ConnectSessionMetadata, ConnectSessionTransport, PermissionGrantData, PermissionScope,
-    RecordsMethod, RecordsScope, PERMISSIONS_GRANT_PATH, PERMISSIONS_MODULE_URI,
+    parse_permission_grant_record, ConnectSessionMetadata, ConnectSessionTransport,
+    PermissionGrantData, PermissionScope, RecordsMethod, RecordsScope, PERMISSIONS_GRANT_PATH,
+    PERMISSIONS_MODULE_URI,
 };
 use dwn_rs_core::{Descriptor, Fields, Message, Reply};
 use dwn_rs_stores::SqliteNativeDwn;
@@ -386,4 +392,221 @@ async fn owner_countersignature_bypass_requires_verified_tenant_countersignature
         delegate_response.status.code,
         delegate_response.status.detail
     );
+}
+
+struct SourceFixture {
+    processor: Arc<dyn StoreDwnProcessor>,
+    signer: Arc<MapSigner>,
+    permissions: Arc<PermissionsApi>,
+    source: Arc<NativeRemoteGrantSource>,
+}
+
+async fn source_fixture() -> SourceFixture {
+    let processor_node = Arc::new(
+        SqliteNativeDwn::open_in_memory(StaticPublicKeyResolver::new({
+            let mut public = BTreeMap::new();
+            for (seed, did) in [(1_u8, OWNER), (2, DELEGATE)] {
+                let key_id = format!("{did}#key1");
+                let (_, verification) = ed25519_pair(seed, &key_id);
+                public.insert(key_id, verification);
+            }
+            public
+        }))
+        .await
+        .expect("DWN opens"),
+    );
+    let mut signers = BTreeMap::new();
+    for (seed, did) in [(1_u8, OWNER), (2, DELEGATE)] {
+        let key_id = format!("{did}#key1");
+        let (private, _) = ed25519_pair(seed, &key_id);
+        signers.insert(
+            did.to_string(),
+            PrivateJwkSigner::new(key_id, Algorithm::EdDSA, private),
+        );
+    }
+    let signer = Arc::new(MapSigner { signers });
+    let processor: Arc<dyn StoreDwnProcessor> = Arc::new(NodeProcessor(processor_node));
+    for tenant in [OWNER, DELEGATE] {
+        install_module(
+            &processor,
+            &signer,
+            tenant,
+            dwn_rs_core::permissions::permissions_module_definition(),
+        )
+        .await;
+    }
+    build_source(processor, signer)
+}
+
+fn build_source(
+    processor: Arc<dyn StoreDwnProcessor>,
+    signer: Arc<MapSigner>,
+) -> SourceFixture {
+    let backend = Arc::new(NativePermissionBackend::new(
+        processor.clone(),
+        signer.clone(),
+    ));
+    let permissions = Arc::new(PermissionsApi::with_clock(
+        backend,
+        Arc::new(|| at("2025-01-01T00:10:00Z")),
+    ));
+    let source = Arc::new(NativeRemoteGrantSource::new(
+        permissions.clone(),
+        processor.clone(),
+        signer.clone(),
+    ));
+    SourceFixture {
+        processor,
+        signer,
+        permissions,
+        source,
+    }
+}
+
+async fn grant_entry(signer: &MapSigner) -> PermissionGrantEntry {
+    let (mut message, data) = owner_signed_grant(signer).await;
+    message["encodedData"] = json!(base64url.encode(&data));
+    let parsed: Message<Descriptor> = serde_json::from_value(message.clone()).unwrap();
+    let grant = parse_permission_grant_record(&parsed, OWNER).unwrap();
+    let record_id = message["recordId"].as_str().unwrap().to_string();
+    PermissionGrantEntry {
+        grant,
+        message: DataEncodedRecord { record_id, message },
+    }
+}
+
+#[tokio::test]
+// Covers: DWN-AUTH-006, ENBOX-CONNECT-008
+async fn native_remote_grant_source_imports_into_delegate_then_owner_partitions() {
+    let fixture = source_fixture().await;
+    let entry = grant_entry(&fixture.signer).await;
+    let request = RemoteGrantImportRequest {
+        connected_did: OWNER.to_string(),
+        delegate_did: DELEGATE.to_string(),
+        grants: vec![entry.clone()],
+    };
+    let imported = fixture.source.import_grants(request.clone()).await.unwrap();
+    assert_eq!(imported.len(), 1);
+
+    let local = fixture
+        .source
+        .fetch_local_grants(RemoteGrantFetchRequest {
+            connected_did: OWNER.to_string(),
+            delegate_did: DELEGATE.to_string(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(local.len(), 1);
+    assert_eq!(local[0].grant.id, entry.grant.id);
+
+    let owner_grants = fixture
+        .permissions
+        .fetch_grants(FetchGrantsParams {
+            author: OWNER.to_string(),
+            target: OWNER.to_string(),
+            grantor: Some(OWNER.to_string()),
+            grantee: Some(DELEGATE.to_string()),
+            module: None,
+            remote: false,
+            check_revoked: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(owner_grants.len(), 1);
+    assert_eq!(owner_grants[0].grant.id, entry.grant.id);
+
+    // Re-import is idempotent: both 409s count as success.
+    let reimported = fixture.source.import_grants(request).await.unwrap();
+    assert_eq!(reimported.len(), 1);
+}
+
+struct FailingOwnerProcessor {
+    inner: Arc<dyn StoreDwnProcessor>,
+}
+
+impl StoreDwnProcessor for FailingOwnerProcessor {
+    fn process<'a>(
+        &'a self,
+        tenant: &'a str,
+        message: Value,
+        data: Option<Vec<u8>>,
+    ) -> StoreFuture<'a, Result<dwn_rs_core::Response<Reply>, StoreError>> {
+        if tenant == OWNER {
+            return Box::pin(async {
+                Err(StoreError::Client("injected owner failure".to_string()))
+            });
+        }
+        self.inner.process(tenant, message, data)
+    }
+}
+
+#[tokio::test]
+// Covers: DWN-AUTH-006
+async fn native_remote_grant_source_leaves_admitted_grants_when_owner_partition_fails() {
+    let base = source_fixture().await;
+    let failing: Arc<dyn StoreDwnProcessor> = Arc::new(FailingOwnerProcessor {
+        inner: base.processor.clone(),
+    });
+    let fixture = build_source(failing, base.signer.clone());
+    let entry = grant_entry(&base.signer).await;
+    let error = fixture
+        .source
+        .import_grants(RemoteGrantImportRequest {
+            connected_did: OWNER.to_string(),
+            delegate_did: DELEGATE.to_string(),
+            grants: vec![entry],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "ConnectGrantImportFailed");
+    assert!(error.to_string().contains("owner partition admission failed"));
+
+    // The delegate-partition grant was admitted and is left in place.
+    let local = base
+        .source
+        .fetch_local_grants(RemoteGrantFetchRequest {
+            connected_did: OWNER.to_string(),
+            delegate_did: DELEGATE.to_string(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(local.len(), 1);
+}
+
+#[tokio::test]
+// Covers: DWN-AUTH-006
+async fn native_remote_grant_source_refuses_forged_grant_without_admission() {
+    let fixture = source_fixture().await;
+    let entry = grant_entry(&fixture.signer).await;
+    let mut forged = entry.message.message.clone();
+    forged["authorization"]["signature"]["signatures"][0]["signature"] =
+        json!(base64url.encode([9u8; 64]));
+    let parsed: Message<Descriptor> = serde_json::from_value(forged.clone()).unwrap();
+    let grant = parse_permission_grant_record(&parsed, OWNER).unwrap();
+    let forged_entry = PermissionGrantEntry {
+        grant,
+        message: DataEncodedRecord {
+            record_id: entry.message.record_id.clone(),
+            message: forged,
+        },
+    };
+    let error = fixture
+        .source
+        .import_grants(RemoteGrantImportRequest {
+            connected_did: OWNER.to_string(),
+            delegate_did: DELEGATE.to_string(),
+            grants: vec![forged_entry],
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "ConnectGrantImportFailed");
+    let local = fixture
+        .source
+        .fetch_local_grants(RemoteGrantFetchRequest {
+            connected_did: OWNER.to_string(),
+            delegate_did: DELEGATE.to_string(),
+        })
+        .await
+        .unwrap();
+    assert!(local.is_empty());
 }
