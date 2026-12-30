@@ -4,6 +4,7 @@ use std::sync::Arc;
 use base64::Engine as _;
 
 use crate::auth::resolver::DidResolver;
+use crate::descriptors::MessageDescriptor;
 use crate::descriptors::records::is_initial_write;
 use crate::descriptors::MessageDescriptor;
 use crate::descriptors::{
@@ -501,6 +502,12 @@ where
             .await
             .map_err(|error| error.to_string())?;
         if auth.author == tenant {
+            return Ok(());
+        }
+        if self
+            .owner_countersignature_authorizes_tenant(tenant, message, auth)
+            .await
+        {
             return Ok(());
         }
         if self
