@@ -509,12 +509,6 @@ where
         {
             return Ok(());
         }
-        if self
-            .owner_countersignature_authorizes_tenant(tenant, message, auth)
-            .await
-        {
-            return Ok(());
-        }
         if permissions::authorize_records_write_with_grant_id(
             tenant,
             message,
