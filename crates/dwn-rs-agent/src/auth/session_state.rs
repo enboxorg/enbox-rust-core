@@ -415,6 +415,30 @@ pub fn parse_revocation_retry_entries(json: &str) -> Result<Vec<RetryEntry>, Ses
     Ok(entries)
 }
 
+/// Replaces the durable retry journal, removing the key when empty.
+pub async fn write_revocation_retry_entries<S>(
+    storage: &S,
+    entries: &[RetryEntry],
+) -> Result<(), SessionStateError>
+where
+    S: StorageAdapter + ?Sized,
+{
+    if entries.is_empty() {
+        storage.remove(STORAGE_KEY_REVOCATION_RETRY_CONTEXT).await?;
+        return Ok(());
+    }
+    validate_revocation_retry_entries(entries)?;
+    let json = serde_json::to_string(entries).map_err(|error| {
+        SessionStateError::Storage(StorageError::failed(format!(
+            "could not serialize revocation retry context: {error}"
+        )))
+    })?;
+    storage
+        .set(STORAGE_KEY_REVOCATION_RETRY_CONTEXT, &json)
+        .await?;
+    Ok(())
+}
+
 /// Durably merges a delegated session's complete revocation set before an attempt.
 pub async fn stage_revocation_retry_entry<S>(
     storage: &S,
@@ -632,6 +656,31 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(added, 0);
+    }
+
+    #[tokio::test]
+    async fn write_replaces_journal_and_removes_it_when_empty() {
+        let storage = MemoryStorage::new();
+        let entry = RetryEntry {
+            delegate_did: "did:example:delegate".to_string(),
+            connected_did: "did:example:owner".to_string(),
+            revocations: vec![revocation("g1", "r1")],
+        };
+        write_revocation_retry_entries(&storage, std::slice::from_ref(&entry))
+            .await
+            .unwrap();
+        assert_eq!(
+            read_revocation_retry_entries(&storage).await.unwrap(),
+            vec![entry]
+        );
+        write_revocation_retry_entries(&storage, &[]).await.unwrap();
+        assert_eq!(
+            storage
+                .get(STORAGE_KEY_REVOCATION_RETRY_CONTEXT)
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]

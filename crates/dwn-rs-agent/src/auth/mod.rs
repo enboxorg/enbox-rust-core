@@ -9,6 +9,7 @@ pub mod native_remote_grants;
 pub mod password_provider;
 pub mod recovery;
 pub mod registration;
+pub(crate) mod revocation;
 pub mod remote_grants;
 pub mod session_state;
 pub mod setup;
