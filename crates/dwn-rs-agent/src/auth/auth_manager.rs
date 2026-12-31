@@ -21,6 +21,7 @@ use crate::connect::status::{
     ConnectionStatusOptions,
 };
 use crate::connect::types::{ConnectRequest, ConnectRequestType, ConnectResponse};
+use crate::dwn::RemoteDwnTransport;
 use crate::connect::validate_grants::{
     validate_connect_grants, ValidateGrantsError, ValidatedGrant,
 };
@@ -47,6 +48,7 @@ use super::recovery::{
     RestoreFromPhraseOptions, RestoreFromPhraseOutcome, RestoreSessionOptions,
     RestoreSessionOutcome, RestoreStatus,
 };
+use super::revocation;
 use super::registration::{
     load_validated_registration_tokens, normalize_registration_dids,
     normalize_registration_endpoints, persist_registration_tokens,
@@ -359,6 +361,7 @@ pub struct AuthManagerOptions {
     pub remote_identity_pull: Option<Arc<dyn RemoteIdentityPull>>,
     pub registration_client: Option<Arc<dyn TenantRegistrationClient>>,
     pub remote_grant_source: Option<Arc<dyn RemoteGrantSource>>,
+    pub remote_dwn_transport: Option<Arc<dyn RemoteDwnTransport>>,
     pub sync_scope_controller: Option<Arc<dyn SyncScopeController>>,
     pub clock: Option<AgentClock>,
     pub local_dwn_transport: Option<Arc<dyn LocalDwnTransport>>,
@@ -383,6 +386,7 @@ impl AuthManagerOptions {
             remote_identity_pull: None,
             registration_client: None,
             remote_grant_source: None,
+            remote_dwn_transport: None,
             sync_scope_controller: None,
             clock: None,
             local_dwn_transport: None,
@@ -417,6 +421,10 @@ impl fmt::Debug for AuthManagerOptions {
             .field(
                 "has_remote_grant_source",
                 &self.remote_grant_source.is_some(),
+            )
+            .field(
+                "has_remote_dwn_transport",
+                &self.remote_dwn_transport.is_some(),
             )
             .field(
                 "has_sync_scope_controller",
@@ -677,6 +685,7 @@ pub struct AuthManager {
     remote_identity_pull: Option<Arc<dyn RemoteIdentityPull>>,
     registration_client: Option<Arc<dyn TenantRegistrationClient>>,
     remote_grant_source: Option<Arc<dyn RemoteGrantSource>>,
+    remote_dwn_transport: Option<Arc<dyn RemoteDwnTransport>>,
     sync_scope_controller: Option<Arc<dyn SyncScopeController>>,
     clock: AgentClock,
     local_dwn_transport: Option<Arc<dyn LocalDwnTransport>>,
@@ -858,6 +867,7 @@ impl AuthManager {
             remote_identity_pull: options.remote_identity_pull,
             registration_client: options.registration_client,
             remote_grant_source: options.remote_grant_source,
+            remote_dwn_transport: options.remote_dwn_transport,
             sync_scope_controller: options.sync_scope_controller,
             clock: options.clock.unwrap_or_else(system_clock),
             local_dwn_transport: options.local_dwn_transport,
@@ -1798,15 +1808,18 @@ impl AuthManager {
         let mut interrupted = false;
         if has_retry_context {
             let entries = read_revocation_retry_entries(self.storage.as_ref()).await?;
-            revocation_retry_pending = !entries.is_empty();
             let current = read_persisted_session(self.storage.as_ref()).await?;
             if let Some(entry) = find_interrupted_disconnect(current.as_ref(), &entries)? {
                 self.storage.remove(STORAGE_KEY_SESSION).await?;
                 self.delegate_key_cleaner
                     .clear_delegate_decryption_keys(&entry.delegate_did);
                 interrupted = true;
-                revocation_retry_pending = true;
             }
+            self.run_revocation_pass().await;
+            revocation_retry_pending = read_revocation_retry_entries(self.storage.as_ref())
+                .await
+                .map(|entries| !entries.is_empty())
+                .unwrap_or(true);
         }
         if interrupted {
             self.update_state_after_unlock_failure().await;
@@ -3210,39 +3223,18 @@ impl AuthManager {
         let mut stored_error: Option<AuthManagerError> = None;
         let mut pending = Vec::new();
 
-        if options.clear_storage {
-            let _ = self
-                .persist_disconnect_teardown(connected.as_deref(), delegate.as_deref())
-                .await;
-            if let Err(error) = self.storage.clear().await {
-                stored_error = Some(error.into());
-            }
-            if let Some(store) = self.session_runtime.credentials.as_deref() {
-                let _ = store.delete(REGISTRATION_TOKENS_KEY).await;
-            }
-            if let Some(delegate) = &delegate {
-                self.retire_delegate_best_effort(delegate, &mut pending)
-                    .await;
-            }
-        } else {
-            match self
-                .persist_disconnect_teardown(connected.as_deref(), delegate.as_deref())
-                .await
-            {
-                Ok(has_pending) => {
-                    if let Some(delegate) = &delegate {
-                        if !has_pending {
-                            self.retire_delegate_best_effort(delegate, &mut pending)
-                                .await;
-                        }
-                    }
+        let journal_ready = match self
+            .persist_disconnect_teardown(connected.as_deref(), delegate.as_deref())
+            .await
+        {
+            Ok(_) => true,
+            Err(error) => {
+                if !options.clear_storage {
+                    stored_error = Some(error);
                 }
-                Err(error) => stored_error = Some(error),
+                false
             }
-        }
-        if !pending.is_empty() {
-            self.push_pending_sync_actions(pending);
-        }
+        };
         if let Some(delegate) = &delegate {
             self.delegate_key_cleaner
                 .clear_delegate_decryption_keys(delegate);
@@ -3254,6 +3246,31 @@ impl AuthManager {
         if let Some(did) = did {
             self.emit(AuthEvent::SessionEnd { did });
         }
+
+        if journal_ready {
+            self.run_revocation_pass().await;
+        }
+        if options.clear_storage {
+            if let Err(error) = self.storage.clear().await {
+                stored_error = Some(error.into());
+            }
+            if let Some(store) = self.session_runtime.credentials.as_deref() {
+                let _ = store.delete(REGISTRATION_TOKENS_KEY).await;
+            }
+        }
+        if let Some(delegate) = &delegate {
+            let has_pending = match read_revocation_retry_entries(self.storage.as_ref()).await {
+                Ok(entries) => entries.iter().any(|entry| entry.delegate_did == *delegate),
+                Err(_) => true,
+            };
+            if options.clear_storage || !has_pending {
+                self.retire_delegate_best_effort(delegate, &mut pending)
+                    .await;
+            }
+        }
+        if !pending.is_empty() {
+            self.push_pending_sync_actions(pending);
+        }
         if let Some(error) = first_error.take() {
             return Err(error);
         }
@@ -3261,6 +3278,35 @@ impl AuthManager {
             return Err(error);
         }
         Ok(())
+    }
+
+    async fn run_revocation_pass(&self) {
+        if self.vault.is_locked().await {
+            return;
+        }
+        let Some(permissions) = self.session_runtime.permissions.clone() else {
+            return;
+        };
+        let now = (self.clock)();
+        if let Ok(outcome) = revocation::retry_pending_revocations(
+            self.storage.as_ref(),
+            Some(permissions.as_ref()),
+            self.remote_dwn_transport.as_deref(),
+            now,
+        )
+        .await
+        {
+            self.retire_settled_delegates(outcome.settled_delegates).await;
+        }
+    }
+
+    async fn retire_settled_delegates(&self, delegates: Vec<String>) {
+        let mut pending = Vec::new();
+        for delegate in delegates {
+            self.retire_delegate_best_effort(&delegate, &mut pending)
+                .await;
+        }
+        self.push_pending_sync_actions(pending);
     }
 
     async fn persist_disconnect_teardown(
@@ -3379,11 +3425,19 @@ mod tests {
         RemoteGrantsFuture, StorageAdapter, StorageFuture, SyncScopeFuture, SyncScopeModules,
     };
     use crate::delegate_decryption::DelegateDecryptionKeyCache;
-    use crate::permissions::{DataEncodedRecord, PermissionGrantEntry};
-    use crate::stores::{
-        AgentDataStore, InMemoryDidStore, InMemoryIdentityStore, InMemoryKeyStore, SetOptions,
-        KEY_URI_PREFIX_JWK,
+    use crate::dwn::{
+        DwnEndpointError, DwnFuture, DwnRequest, DwnResponse, DwnTransportError,
+        RemoteDwnTransport,
     };
+    use crate::permissions::{
+        DataEncodedRecord, PermissionFuture, PermissionGrantEntry, PermissionQuery,
+        PermissionRecordBackend, PermissionRecordRead, PermissionWrite, PermissionWriteOutcome,
+    };
+    use crate::stores::{
+        AgentDataStore, DwnStatus, InMemoryDidStore, InMemoryIdentityStore, InMemoryKeyStore,
+        SetOptions, KEY_URI_PREFIX_JWK,
+    };
+    use dwn_rs_core::replies::Status;
     use base64::prelude::{Engine, BASE64_URL_SAFE_NO_PAD as base64url};
     use chrono::{DateTime, Utc};
     use dwn_rs_core::permissions::{
@@ -9645,5 +9699,560 @@ mod tests {
                 revocation_grant_id: "new-rev".to_string(),
             }]
         );
+    }
+
+    #[derive(Clone, Copy)]
+    enum TestTransportBehavior {
+        Accept,
+        Reject,
+        Hang,
+    }
+
+    struct TestRevocationTransport {
+        endpoints: Vec<String>,
+        log: Arc<Mutex<Vec<String>>>,
+        behavior: TestTransportBehavior,
+        entered: Arc<Notify>,
+        identities: Arc<InMemoryIdentityStore>,
+        tenant: String,
+        delegate: String,
+        identity_present_at_send: Mutex<Option<bool>>,
+    }
+
+    impl std::fmt::Debug for TestRevocationTransport {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter
+                .debug_struct("TestRevocationTransport")
+                .finish_non_exhaustive()
+        }
+    }
+
+    impl RemoteDwnTransport for TestRevocationTransport {
+        fn resolve_endpoints<'a>(
+            &'a self,
+            _target_did: &'a str,
+        ) -> DwnFuture<'a, Result<Vec<String>, DwnEndpointError>> {
+            let endpoints = self.endpoints.clone();
+            Box::pin(async move { Ok(endpoints) })
+        }
+
+        fn send<'a>(
+            &'a self,
+            endpoint: &'a str,
+            request: &'a DwnRequest,
+        ) -> DwnFuture<'a, Result<DwnResponse, DwnTransportError>> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("send:{endpoint}"));
+            Box::pin(async move {
+                let present = self
+                    .identities
+                    .get(Some(&self.tenant), &self.delegate, false)
+                    .await
+                    .unwrap()
+                    .is_some();
+                *self.identity_present_at_send.lock().unwrap() = Some(present);
+                self.entered.notify_one();
+                let behavior = self.behavior;
+                let has_data = request.data.is_some();
+                if !has_data {
+                    return Err(DwnTransportError::Transport("missing data".to_string()));
+                }
+                match behavior {
+                    TestTransportBehavior::Accept => {
+                        Ok(DwnResponse::new(Status::new(202, "Accepted"), json!({})))
+                    }
+                    TestTransportBehavior::Reject => {
+                        Ok(DwnResponse::new(Status::new(500, "Rejected"), json!({})))
+                    }
+                    TestTransportBehavior::Hang => {
+                        std::future::pending::<Result<DwnResponse, DwnTransportError>>().await
+                    }
+                }
+            })
+        }
+    }
+
+    struct TestRevocationStorage {
+        inner: Arc<MemoryStorage>,
+        log: Arc<Mutex<Vec<String>>>,
+        fail_retry_writes: bool,
+    }
+
+    impl StorageAdapter for TestRevocationStorage {
+        fn get<'a>(&'a self, key: &'a str) -> StorageFuture<'a, Option<String>> {
+            self.inner.get(key)
+        }
+
+        fn set<'a>(&'a self, key: &'a str, value: &'a str) -> StorageFuture<'a, ()> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("storage-set:{key}"));
+            let fail = self.fail_retry_writes && key == STORAGE_KEY_REVOCATION_RETRY_CONTEXT;
+            if fail {
+                return Box::pin(async {
+                    Err(crate::auth::storage::StorageError::failed(
+                        "injected journal failure",
+                    ))
+                });
+            }
+            self.inner.set(key, value)
+        }
+
+        fn remove<'a>(&'a self, key: &'a str) -> StorageFuture<'a, ()> {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("storage-remove:{key}"));
+            self.inner.remove(key)
+        }
+
+        fn clear(&self) -> StorageFuture<'_, ()> {
+            self.log.lock().unwrap().push("storage-clear".to_string());
+            self.inner.clear()
+        }
+
+        fn close(&self) -> StorageFuture<'_, ()> {
+            self.inner.close()
+        }
+    }
+
+    struct LoggingCleaner {
+        log: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl DelegateKeyCleaner for LoggingCleaner {
+        fn clear_delegate_decryption_keys(&self, delegate_did: &str) {
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("clear-keys:{delegate_did}"));
+        }
+
+        fn clear_all_delegate_decryption_keys(&self) {
+            self.log
+                .lock()
+                .unwrap()
+                .push("clear-all-keys".to_string());
+        }
+    }
+
+    struct RevocationBackend {
+        records: Mutex<Vec<DataEncodedRecord>>,
+        writes: AtomicUsize,
+    }
+
+    impl PermissionRecordBackend for RevocationBackend {
+        fn query<'a>(
+            &'a self,
+            _request: PermissionQuery,
+        ) -> PermissionFuture<'a, Vec<DataEncodedRecord>> {
+            let records = self.records.lock().unwrap().clone();
+            Box::pin(async move { Ok(records) })
+        }
+
+        fn read<'a>(
+            &'a self,
+            _request: PermissionRecordRead,
+        ) -> PermissionFuture<'a, Option<DataEncodedRecord>> {
+            Box::pin(async { Ok(None) })
+        }
+
+        fn write<'a>(
+            &'a self,
+            request: PermissionWrite,
+        ) -> PermissionFuture<'a, PermissionWriteOutcome> {
+            let index = self.writes.fetch_add(1, Ordering::SeqCst) + 1;
+            Box::pin(async move {
+                Ok(PermissionWriteOutcome {
+                    record: DataEncodedRecord {
+                        record_id: format!("revocation-{index}"),
+                        message: json!({
+                            "recordId": format!("revocation-{index}"),
+                            "encodedData": base64url.encode(&request.data),
+                        }),
+                    },
+                    status: DwnStatus {
+                        code: 202,
+                        detail: "Accepted".to_string(),
+                    },
+                })
+            })
+        }
+    }
+
+    struct RevocationEnv {
+        manager: Arc<AuthManager>,
+        storage: Arc<MemoryStorage>,
+        identities: Arc<InMemoryIdentityStore>,
+        transport: Arc<TestRevocationTransport>,
+        log: Arc<Mutex<Vec<String>>>,
+        tenant: String,
+        _subscription: AuthSubscription,
+    }
+
+    async fn store_identity_for_test(
+        identities: &Arc<InMemoryIdentityStore>,
+        dids: &Arc<InMemoryDidStore>,
+        keys: &Arc<InMemoryKeyStore>,
+        tenant: &str,
+        uri: &str,
+        connected_did: Option<&str>,
+        seed: u8,
+    ) {
+        let metadata = IdentityMetadata {
+            name: "Delegate".to_string(),
+            tenant: tenant.to_string(),
+            uri: uri.to_string(),
+            connected_did: connected_did.map(str::to_string),
+        };
+        let (portable, key) = portable_did(uri, seed);
+        let key_id = format!("{KEY_URI_PREFIX_JWK}{}", key.thumbprint().unwrap());
+        keys.set(Some(tenant), &key_id, key, SetOptions::default())
+            .await
+            .unwrap();
+        dids.set(Some(tenant), uri, portable, SetOptions::default())
+            .await
+            .unwrap();
+        identities
+            .set(Some(tenant), uri, metadata, SetOptions::default())
+            .await
+            .unwrap();
+    }
+
+    async fn revocation_env(
+        behavior: TestTransportBehavior,
+        fail_retry_writes: bool,
+    ) -> RevocationEnv {
+        let now = Utc::now();
+        let vault = offline_vault(
+            Arc::new(MemorySecretStore::default()),
+            Arc::new(DeterministicDidJwkProvider::default()),
+            1,
+        );
+        let init = vault.initialize(PASSWORD, None, Vec::new()).await.unwrap();
+        let tenant = init.portable_did.uri;
+        let vault = Arc::new(vault);
+        let storage = Arc::new(MemoryStorage::new());
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let storage_port: Arc<dyn StorageAdapter> = Arc::new(TestRevocationStorage {
+            inner: storage.clone(),
+            log: log.clone(),
+            fail_retry_writes,
+        });
+        let identities = Arc::new(InMemoryIdentityStore::default());
+        let dids = Arc::new(InMemoryDidStore::default());
+        let keys = Arc::new(InMemoryKeyStore::default());
+        store_identity_for_test(
+            &identities,
+            &dids,
+            &keys,
+            &tenant,
+            "did:example:delegate",
+            Some("did:example:owner"),
+            2,
+        )
+        .await;
+        persist_session_binding(
+            storage_port.as_ref(),
+            "did:example:owner",
+            Some("did:example:delegate"),
+            Some(vec![RevocationEntry {
+                grant_id: "grant-1".to_string(),
+                revocation_grant_id: "revocation-1".to_string(),
+            }]),
+        )
+        .await
+        .unwrap();
+
+        let owner_scope = PermissionScope::Records(RecordsScope {
+            method: RecordsMethod::Read,
+            module: "https://example.com/notes".to_string(),
+            selector: None,
+        });
+        let revocation_scope = PermissionScope::Records(RecordsScope {
+            method: RecordsMethod::Write,
+            module: PERMISSIONS_MODULE_URI.to_string(),
+            selector: Some(RecordsSelector::ContextId(ContextId("grant-1".to_string()))),
+        });
+        let expires = now + chrono::Duration::hours(1);
+        let records = vec![
+            DataEncodedRecord {
+                record_id: "grant-1".to_string(),
+                message: connect_grant_value_with_scope(
+                    "grant-1",
+                    "did:example:owner",
+                    "did:example:delegate",
+                    expires,
+                    owner_scope,
+                ),
+            },
+            DataEncodedRecord {
+                record_id: "revocation-1".to_string(),
+                message: connect_grant_value_with_scope(
+                    "revocation-1",
+                    "did:example:owner",
+                    "did:example:delegate",
+                    expires,
+                    revocation_scope,
+                ),
+            },
+        ];
+        let backend = Arc::new(RevocationBackend {
+            records: Mutex::new(records),
+            writes: AtomicUsize::new(0),
+        });
+        let permissions = Arc::new(crate::permissions::PermissionsApi::with_clock(
+            backend,
+            Arc::new(move || now),
+        ));
+        let transport = Arc::new(TestRevocationTransport {
+            endpoints: vec![
+                "https://a.example".to_string(),
+                "https://b.example".to_string(),
+            ],
+            log: log.clone(),
+            behavior,
+            entered: Arc::new(Notify::new()),
+            identities: identities.clone(),
+            tenant: tenant.clone(),
+            delegate: "did:example:delegate".to_string(),
+            identity_present_at_send: Mutex::new(None),
+        });
+        let cleaner = Arc::new(LoggingCleaner { log: log.clone() });
+        let mut options = AuthManagerOptions::new(
+            vault,
+            storage_port,
+            IdentityDiscovery::new(identities.clone(), dids.clone(), keys.clone()),
+        );
+        options.delegate_key_cleaner = Some(cleaner);
+        options.clock = Some(Arc::new(move || now));
+        options.session_runtime.permissions = Some(permissions);
+        options.remote_dwn_transport = Some(transport.clone());
+        let manager = Arc::new(AuthManager::create(options).await.unwrap());
+        let event_log = log.clone();
+        let subscription = manager.on(move |event| match event {
+            AuthEvent::StateChange { current, .. } => {
+                event_log
+                    .lock()
+                    .unwrap()
+                    .push(format!("state:{current:?}"));
+            }
+            AuthEvent::SessionEnd { .. } => {
+                event_log
+                    .lock()
+                    .unwrap()
+                    .push("event:session-end".to_string());
+            }
+            _ => {}
+        });
+        manager
+            .connect_headless(HeadlessConnectOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        log.lock().unwrap().clear();
+        RevocationEnv {
+            manager,
+            storage,
+            identities,
+            transport,
+            log,
+            tenant,
+            _subscription: subscription,
+        }
+    }
+
+    fn position(log: &[String], predicate: impl Fn(&str) -> bool) -> usize {
+        log.iter()
+            .position(|entry| predicate(entry))
+            .unwrap_or_else(|| panic!("missing log entry in {log:?}"))
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-011
+    async fn disconnect_revokes_after_leaving_connected_state_and_before_retiring() {
+        let env = revocation_env(TestTransportBehavior::Accept, false).await;
+        env.manager
+            .disconnect(DisconnectOptions::default())
+            .await
+            .unwrap();
+
+        let log = env.log.lock().unwrap().clone();
+        let journal = position(&log, |entry| {
+            entry == format!("storage-set:{STORAGE_KEY_REVOCATION_RETRY_CONTEXT}")
+        });
+        let remove_session = position(&log, |entry| {
+            entry == format!("storage-remove:{STORAGE_KEY_SESSION}")
+        });
+        let clear_keys = position(&log, |entry| entry.starts_with("clear-keys:"));
+        let leave_connected = position(&log, |entry| entry == "state:Unlocked");
+        let session_end = position(&log, |entry| entry == "event:session-end");
+        let revoke = position(&log, |entry| entry.starts_with("send:"));
+        assert!(journal < remove_session);
+        assert!(remove_session < clear_keys);
+        assert!(clear_keys < leave_connected);
+        assert!(leave_connected < session_end);
+        assert!(session_end < revoke);
+
+        assert_eq!(*env.transport.identity_present_at_send.lock().unwrap(), Some(true));
+        assert!(env
+            .manager
+            .pending_sync_actions()
+            .contains(&PendingSyncAction::RemoveIdentity {
+                connected_did: "did:example:owner".to_string(),
+                delegate_did: "did:example:delegate".to_string(),
+            }));
+        assert!(env
+            .identities
+            .get(Some(&env.tenant), "did:example:delegate", false)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(read_revocation_retry_entries(env.storage.as_ref())
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(env.manager.state(), AuthState::Unlocked);
+        assert!(env.manager.session().is_none());
+        assert_eq!(
+            env.storage.get(STORAGE_KEY_SESSION).await.unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-011
+    async fn disconnect_keeps_delegate_when_revocation_is_unconfirmed() {
+        let env = revocation_env(TestTransportBehavior::Reject, false).await;
+        env.manager
+            .disconnect(DisconnectOptions::default())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            read_revocation_retry_entries(env.storage.as_ref())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(env
+            .identities
+            .get(Some(&env.tenant), "did:example:delegate", false)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(env.manager.pending_sync_actions().is_empty());
+        assert!(!env.transport.log.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-011
+    async fn cancelling_disconnect_mid_revocation_leaves_journal_and_disconnected_state() {
+        let env = revocation_env(TestTransportBehavior::Hang, false).await;
+        let manager = env.manager.clone();
+        let transport = env.transport.clone();
+        let task = tokio::spawn(async move {
+            manager.disconnect(DisconnectOptions::default()).await
+        });
+        transport.entered.notified().await;
+        task.abort();
+        let _ = task.await;
+
+        assert_eq!(env.manager.state(), AuthState::Unlocked);
+        assert!(env.manager.session().is_none());
+        assert_eq!(
+            env.storage.get(STORAGE_KEY_SESSION).await.unwrap(),
+            None
+        );
+        let entries = read_revocation_retry_entries(env.storage.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].delegate_did, "did:example:delegate");
+        assert!(env
+            .identities
+            .get(Some(&env.tenant), "did:example:delegate", false)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-011
+    async fn disconnect_skips_revocation_when_vault_is_locked() {
+        let env = revocation_env(TestTransportBehavior::Accept, false).await;
+        stage_revocation_retry_entry(
+            env.storage.as_ref(),
+            Vec::new(),
+            RetryEntry {
+                delegate_did: "did:example:delegate".to_string(),
+                connected_did: "did:example:owner".to_string(),
+                revocations: vec![RevocationEntry {
+                    grant_id: "grant-1".to_string(),
+                    revocation_grant_id: "revocation-1".to_string(),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        env.manager.lock().await.unwrap();
+        env.log.lock().unwrap().clear();
+        env.manager
+            .disconnect(DisconnectOptions::default())
+            .await
+            .unwrap();
+
+        assert!(!env
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.starts_with("send:")));
+        assert_eq!(
+            read_revocation_retry_entries(env.storage.as_ref())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(env
+            .identities
+            .get(Some(&env.tenant), "did:example:delegate", false)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-011
+    async fn disconnect_journal_failure_keeps_persisted_session_and_sends_nothing() {
+        let env = revocation_env(TestTransportBehavior::Accept, true).await;
+        let error = env
+            .manager
+            .disconnect(DisconnectOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "AuthStorageFailed");
+        assert!(!env
+            .log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.starts_with("send:")));
+        assert!(env
+            .storage
+            .get(STORAGE_KEY_SESSION)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(env
+            .identities
+            .get(Some(&env.tenant), "did:example:delegate", false)
+            .await
+            .unwrap()
+            .is_some());
     }
 }
