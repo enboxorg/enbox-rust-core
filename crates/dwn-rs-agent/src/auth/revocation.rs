@@ -1,7 +1,5 @@
 //! Revocation delivery to owner DWN endpoints and retry journal settlement.
-#![allow(dead_code)]
 
-use std::collections::BTreeSet;
 use std::time::Duration;
 
 use base64::prelude::{Engine as _, BASE64_URL_SAFE_NO_PAD as base64url};
@@ -33,8 +31,6 @@ pub(crate) const REVOCATION_TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
 pub(crate) struct RevocationPassOutcome {
     /// Delegates whose journal entries left no remaining mappings.
     pub settled_delegates: Vec<String>,
-    /// Delegates that still have pending mappings after the pass.
-    pub remaining_delegates: BTreeSet<String>,
 }
 
 /// Attempts every journal mapping once and keeps unconfirmed mappings durable.
@@ -94,14 +90,7 @@ pub(crate) async fn retry_pending_revocations(
     }
 
     write_revocation_retry_entries(storage, &remaining_entries).await?;
-    let remaining_delegates = remaining_entries
-        .iter()
-        .map(|entry| entry.delegate_did.clone())
-        .collect();
-    Ok(RevocationPassOutcome {
-        settled_delegates,
-        remaining_delegates,
-    })
+    Ok(RevocationPassOutcome { settled_delegates })
 }
 
 async fn fetch_local_grants(
@@ -276,6 +265,7 @@ async fn deliver_to_endpoints(
 mod tests {
     use super::*;
     use crate::auth::storage::MemoryStorage;
+    use std::collections::BTreeSet;
     use crate::dwn::{DwnEndpointError, DwnFuture, DwnResponse, DwnTransportError};
     use crate::permissions::{
         PermissionFuture, PermissionQuery, PermissionRecordBackend, PermissionRecordRead,
@@ -541,7 +531,6 @@ mod tests {
         .unwrap();
 
         assert_eq!(outcome.settled_delegates, vec![DELEGATE.to_string()]);
-        assert!(outcome.remaining_delegates.is_empty());
         assert!(read_revocation_retry_entries(&storage)
             .await
             .unwrap()
@@ -597,10 +586,6 @@ mod tests {
         .await
         .unwrap();
         assert!(outcome.settled_delegates.is_empty());
-        assert_eq!(
-            outcome.remaining_delegates,
-            BTreeSet::from([DELEGATE.to_string()])
-        );
         assert_eq!(
             read_revocation_retry_entries(&storage)
                 .await
@@ -692,8 +677,11 @@ mod tests {
         let outcome = outcome.await.unwrap().unwrap();
         assert!(outcome.settled_delegates.is_empty());
         assert_eq!(
-            outcome.remaining_delegates,
-            BTreeSet::from([DELEGATE.to_string()])
+            read_revocation_retry_entries(&storage)
+                .await
+                .unwrap()
+                .len(),
+            1
         );
         assert_eq!(transport.calls().len(), 4);
         assert_eq!(
