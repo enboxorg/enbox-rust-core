@@ -1179,3 +1179,50 @@ async fn unlock_serializes_with_start() {
     started.session.ensure_active().await.unwrap();
     assert!(owner.current().await.is_some());
 }
+
+struct HangingSyncStop;
+
+impl SessionSyncControl for HangingSyncStop {
+    fn stop<'a>(&'a self, _binding: SessionSyncBinding) -> super::sync::SessionSyncFuture<'a, ()> {
+        Box::pin(async { std::future::pending().await })
+    }
+
+    fn park<'a>(&'a self, _binding: SessionSyncBinding) -> super::sync::SessionSyncFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn resume<'a>(
+        &'a self,
+        _binding: SessionSyncBinding,
+    ) -> super::sync::SessionSyncFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn refresh_registration<'a>(
+        &'a self,
+        _binding: SessionSyncBinding,
+    ) -> super::sync::SessionSyncFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn session_end_bounds_a_hanging_sync_stop_at_two_seconds() {
+    let vault = unlocked_vault().await;
+    let sync: Arc<dyn SessionSyncControl> = Arc::new(HangingSyncStop);
+    let runtime = SessionRuntime {
+        vault: Some(vault),
+        sync: Some(sync),
+        ..Default::default()
+    };
+    let session = AgentSession::new(params("did:example:agent", None, runtime, &[]));
+    let started = tokio::time::Instant::now();
+
+    let error = session
+        .retire(SessionEndReason::Shutdown, &BTreeSet::new())
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code(), "AgentSessionSyncFailed");
+    assert_eq!(started.elapsed(), std::time::Duration::from_secs(2));
+}

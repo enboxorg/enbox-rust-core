@@ -256,8 +256,56 @@ impl DelegateDecryptionKeyCache {
     }
 
     #[cfg(test)]
-    fn entry_count(&self) -> usize {
+    pub(crate) fn entry_count(&self) -> usize {
         self.slots().values().map(|slot| slot.entries.len()).sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_entry_for_test(&self, delegate_did: &str) {
+        let secret = x25519_dalek::StaticSecret::from([7u8; 32]);
+        let public = x25519_dalek::PublicKey::from(&secret);
+        let private_key_jwk = JWK::from(Params::OKP(OctetParams {
+            curve: "X25519".to_string(),
+            public_key: Base64urlUInt(public.as_bytes().to_vec()),
+            private_key: Some(Base64urlUInt(secret.to_bytes().to_vec())),
+        }));
+        let public_key_jwk = private_key_jwk.to_public();
+        let key_id = public_key_jwk.thumbprint().expect("thumbprint");
+        let module = "https://example.com/notes".to_string();
+        let payload = GrantKeyPayload {
+            grant_id: "grant-test".to_string(),
+            scope: dwn_rs_core::encryption::resolution::PayloadScope {
+                scheme: "modulePath".to_string(),
+                module: module.clone(),
+                module_path: None,
+            },
+            key_material: dwn_rs_core::encryption::resolution::KeyMaterial {
+                algorithm: KEY_AGREEMENT_ALGORITHM.to_string(),
+                derivation_scheme: "modulePath".to_string(),
+                key_id: key_id.clone(),
+                derivation_path: vec!["modulePath".to_string(), module.clone()],
+                public_key_jwk,
+                private_key_jwk,
+            },
+        };
+        let entry = CachedDelegateKey {
+            identity: DelegateKeyIdentity {
+                grantor_did: "did:example:owner".to_string(),
+                module: module.clone(),
+                scope: DelegateKeyScope::Module,
+            },
+            tags: DeliveryTags {
+                grant_id: payload.grant_id.clone(),
+                module,
+                module_path: None,
+                key_id,
+            },
+            payload,
+            delivery_path: ENCRYPTION_MODULE_GRANT_KEY_PATH.to_string(),
+            has_envelope: true,
+            grant_id: "grant-test".to_string(),
+        };
+        self.merge_verified(delegate_did, vec![entry]);
     }
 }
 
@@ -304,6 +352,17 @@ impl fmt::Debug for DelegateDecryption {
             .debug_struct("DelegateDecryption")
             .field("cache", &self.cache)
             .finish_non_exhaustive()
+    }
+}
+
+impl crate::auth::DelegateKeyCleaner for DelegateDecryptionKeyCache {
+    fn clear_delegate_decryption_keys(&self, delegate_did: &str) {
+        let _ =
+            DelegateDecryptionKeyCache::clear_delegate_decryption_keys(self, Some(delegate_did));
+    }
+
+    fn clear_all_delegate_decryption_keys(&self) {
+        let _ = DelegateDecryptionKeyCache::clear_delegate_decryption_keys(self, None);
     }
 }
 
@@ -1686,7 +1745,6 @@ mod tests {
     use dwn_rs_core::auth::{Jws, PrivateJwkSigner};
     use dwn_rs_core::cid::{generate_cid_from_json, generate_cid_from_serialized};
     use dwn_rs_core::descriptors::records::{entry_id, WriteDescriptor};
-    use dwn_rs_core::encryption::resolution::{KeyMaterial, PayloadScope};
     use dwn_rs_core::encryption::{EncryptionInput, KeyAgreementAlgorithm, KeyEncryptionInput};
     use dwn_rs_core::permissions::{
         ModulePath, PermissionGrantData, PermissionScope, RecordsMethod, RecordsScope,
@@ -2069,12 +2127,12 @@ mod tests {
             }
             GrantKeyPayload {
                 grant_id: self.grant_id(),
-                scope: PayloadScope {
+                scope: dwn_rs_core::encryption::resolution::PayloadScope {
                     scheme: "modulePath".to_string(),
                     module: MODULE.to_string(),
                     module_path: module_path.map(str::to_string),
                 },
-                key_material: KeyMaterial {
+                key_material: dwn_rs_core::encryption::resolution::KeyMaterial {
                     algorithm: KEY_AGREEMENT_ALGORITHM.to_string(),
                     derivation_scheme: "modulePath".to_string(),
                     key_id,
@@ -2422,12 +2480,12 @@ mod tests {
         }
         let payload = GrantKeyPayload {
             grant_id: "grant-1".to_string(),
-            scope: PayloadScope {
+            scope: dwn_rs_core::encryption::resolution::PayloadScope {
                 scheme: "modulePath".to_string(),
                 module: MODULE.to_string(),
                 module_path: module_path.map(str::to_string),
             },
-            key_material: KeyMaterial {
+            key_material: dwn_rs_core::encryption::resolution::KeyMaterial {
                 algorithm: KEY_AGREEMENT_ALGORITHM.to_string(),
                 derivation_scheme: "modulePath".to_string(),
                 key_id,

@@ -33,6 +33,8 @@ pub struct SyncRemoteGrantsResult {
 pub struct RemoteGrantFetchRequest {
     pub connected_did: String,
     pub delegate_did: String,
+    /// Whether local grant reads exclude grants with a local revocation record.
+    pub check_revoked: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]

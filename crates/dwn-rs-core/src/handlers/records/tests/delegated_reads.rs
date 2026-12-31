@@ -19,7 +19,8 @@ use crate::permissions;
 use crate::stores::{DataStore, MessageStore};
 use crate::testing::{
     bob_signer, put_module_definition, put_notes_module_without_actions, signature_for_descriptor,
-    signed_write_message, signer_for, test_public_jwk, test_resolver, WriteSpec,
+    signed_write_message, signer_for, test_public_jwk, test_resolver, with_author_delegated_grant,
+    WriteSpec,
 };
 use crate::{Descriptor, MapValue, Message, Value};
 
@@ -1652,4 +1653,54 @@ async fn module_role_evaluates_semantic_author_over_delegate_signer() {
             sub_reply.status.detail
         );
     }
+}
+
+#[tokio::test]
+// Covers: DWN-AUTH-006
+async fn self_delegated_author_cannot_write_into_another_tenant_without_allowance() {
+    let fixture = fixture_with_private_note().await;
+    let (_, embedded) = embedded_grant(
+        BOB,
+        bob_signer(),
+        CAROL,
+        "Write",
+        MODULE,
+        NOTE_PATH,
+        "2030-01-01T00:00:00.000000Z",
+        true,
+        TS_GRANT,
+    )
+    .await;
+    let data = Bytes::from_static(b"delegated foreign write");
+    let write = signed_write_message(WriteSpec {
+        author: BOB.to_string(),
+        signer: carol_signer(),
+        module: MODULE.to_string(),
+        module_path: NOTE_PATH.to_string(),
+        data_cid: generate_dag_pb_cid_from_bytes(&data).to_string(),
+        data_size: data.len() as u64,
+        ..WriteSpec::new(TS_NOTE)
+    })
+    .await;
+    let write = with_author_delegated_grant(write, &embedded, carol_signer()).await;
+    let handler = RecordsWriteHandler::<_, _>::new(
+        fixture.message_store.clone(),
+        fixture.data_store.clone(),
+        Some(delegated_resolver()),
+    );
+
+    let foreign = handler.run(TENANT, &write, Some(data.clone())).await;
+    assert_eq!(
+        foreign.status.code, 401,
+        "a self-delegated author needs a tenant allowance: {}",
+        foreign.status.detail
+    );
+
+    put_notes_module_without_actions(BOB, &fixture.message_store).await;
+    let own = handler.run(BOB, &write, Some(data)).await;
+    assert_eq!(
+        own.status.code, 202,
+        "a delegate writing into the author's own tenant is admitted: {}",
+        own.status.detail
+    );
 }

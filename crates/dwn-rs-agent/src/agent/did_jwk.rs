@@ -5,7 +5,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
 use ed25519_dalek::SigningKey as Ed25519SigningKey;
 use serde_json::Value as JsonValue;
-use sha2::{Digest, Sha256};
+use sha2::{Digest, Sha256, Sha512};
 use ssi_dids_core::document::verification_method::ValueOrReference;
 use ssi_dids_core::document::{DIDVerificationMethod, Service};
 use ssi_dids_core::{DIDBuf, Document};
@@ -72,6 +72,25 @@ pub(crate) fn x25519_private_jwk(private_key: [u8; 32]) -> JWK {
         public_key: Base64urlUInt(public_key.to_vec()),
         private_key: Some(Base64urlUInt(private_key.to_vec())),
     }))
+}
+
+/// Converts an Ed25519 private JWK to the X25519 private JWK derived from its seed.
+pub(crate) fn ed25519_private_to_x25519_jwk(jwk: &JWK) -> AgentIdentityResult<JWK> {
+    let private_key = match &jwk.params {
+        Params::OKP(params) if params.curve == "Ed25519" => params.private_key.as_ref(),
+        _ => None,
+    }
+    .ok_or_else(|| {
+        AgentIdentityError::invalid_key_material("key must be an Ed25519 private JWK")
+    })?;
+    let seed = fixed_32(&private_key.0)?;
+    let mut digest = Sha512::digest(seed);
+    digest[0] &= 248;
+    digest[31] &= 127;
+    digest[31] |= 64;
+    let mut x25519_seed = [0u8; 32];
+    x25519_seed.copy_from_slice(&digest[..32]);
+    Ok(x25519_private_jwk(x25519_seed))
 }
 
 pub(crate) fn did_jwk_uri(public_jwk: &JWK) -> AgentIdentityResult<String> {

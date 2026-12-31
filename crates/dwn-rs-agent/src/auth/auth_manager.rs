@@ -15,12 +15,22 @@ use crate::agent::{
     normalize_dwn_endpoints, system_clock, AgentClock, AgentIdentityError, AgentIdentityResult,
     CredentialStore, IdentityMetadata, IdentityVault,
 };
+use crate::connect::status::{
+    compute_connection_status, reconcile_connection_status_grants, ConnectionCheckOptions,
+    ConnectionCheckResult, ConnectionState, ConnectionStatus, ConnectionStatusGrant,
+    ConnectionStatusOptions,
+};
+use crate::connect::types::{ConnectRequest, ConnectRequestType, ConnectResponse};
+use crate::connect::validate_grants::{
+    validate_connect_grants, ValidateGrantsError, ValidatedGrant,
+};
+use crate::permissions::PermissionGrantEntry;
 use crate::session::{
     AgentSession, AgentSessionIdentity, AgentSessionOwner, AgentSessionParams, SessionEndReason,
     SessionError, SessionRuntime,
 };
 
-use super::delegate_keys::{DelegateKeyCleaner, NoopDelegateKeyCleaner};
+use super::delegate_keys::DelegateKeyCleaner;
 use super::discovery::{
     clear_local_dwn_endpoint, discover_local_dwn_pairing, LocalDwnEndpointSink, LocalDwnError,
     LocalDwnTransport,
@@ -52,7 +62,7 @@ use super::remote_grants::{
 use super::session_state::{
     has_session_binding, merge_persisted_session_revocations, parse_revocation_retry_entries,
     persist_session_binding, read_persisted_session, read_revocation_retry_entries,
-    stage_revocation_retry_entry, PendingSyncAction, PersistedSession, RetryEntry,
+    stage_revocation_retry_entry, PendingSyncAction, PersistedSession, RetryEntry, RevocationEntry,
     SessionStateError,
 };
 use super::setup::{RegistrationTokenData, TenantRegistrationClient, REGISTRATION_TOKENS_KEY};
@@ -81,6 +91,9 @@ pub enum AuthEvent {
     SessionEnd {
         did: String,
     },
+    SessionCleanupFailed {
+        error: SessionError,
+    },
     IdentityAdded {
         identity: AgentSessionIdentity,
     },
@@ -99,6 +112,12 @@ pub enum AuthEvent {
         delegate_did: String,
         imported_count: usize,
         added_modules: Vec<String>,
+    },
+    ConnectionStatus {
+        connect_session_id: Option<String>,
+        connected_did: Option<String>,
+        delegate_did: Option<String>,
+        state: ConnectionState,
     },
 }
 
@@ -139,6 +158,10 @@ pub enum AuthManagerError {
     #[error("AuthManagerRegistrationUnavailable: {detail}")]
     RegistrationUnavailable { detail: String },
     #[error(transparent)]
+    ConnectGrants(#[from] ValidateGrantsError),
+    #[error("AuthManagerConnectInvalid: {detail}")]
+    ConnectInvalid { detail: String },
+    #[error(transparent)]
     RemoteGrants(AgentIdentityError),
     #[error("AuthManagerRemoteGrantsUnavailable: {detail}")]
     RemoteGrantsUnavailable { detail: String },
@@ -178,6 +201,8 @@ impl AuthManagerError {
             Self::RegistrationPersistence { .. } => "RegistrationTokenStorageError",
             Self::TenantRegistration { .. } => "DwnTenantRegistrationError",
             Self::RegistrationUnavailable { .. } => "AuthManagerRegistrationUnavailable",
+            Self::ConnectGrants(error) => error.code(),
+            Self::ConnectInvalid { .. } => "AuthManagerConnectInvalid",
             Self::RemoteGrants(error) => error.code(),
             Self::RemoteGrantsUnavailable { .. } => "AuthManagerRemoteGrantsUnavailable",
             Self::RemoteGrantsCancelled { .. } => "AuthManagerRemoteGrantsCancelled",
@@ -256,6 +281,62 @@ impl fmt::Debug for HeadlessConnectOptions {
         formatter
             .debug_struct("HeadlessConnectOptions")
             .field("has_password", &self.password.is_some())
+            .finish()
+    }
+}
+
+/// Options for [`AuthManager::complete_connect`].
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct CompleteConnectOptions {
+    pub password: Option<String>,
+}
+
+impl CompleteConnectOptions {
+    pub fn with_password(password: impl Into<String>) -> Self {
+        Self {
+            password: Some(password.into()),
+        }
+    }
+}
+
+impl fmt::Debug for CompleteConnectOptions {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CompleteConnectOptions")
+            .field("has_password", &self.password.is_some())
+            .finish()
+    }
+}
+
+/// An owned pending Connect attempt holding the lifecycle generation it began at.
+pub struct PendingConnect<'a> {
+    attempt: ConnectionAttempt<'a>,
+}
+
+impl fmt::Debug for PendingConnect<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PendingConnect")
+            .field("generation", &self.attempt.generation)
+            .finish()
+    }
+}
+
+/// An owned pending refresh attempt bound to the current delegated session.
+pub struct PendingRefresh<'a> {
+    attempt: ConnectionAttempt<'a>,
+    session: AgentSession,
+    connected_did: String,
+    delegate_did: String,
+}
+
+impl fmt::Debug for PendingRefresh<'_> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PendingRefresh")
+            .field("connected_did", &self.connected_did)
+            .field("delegate_did", &self.delegate_did)
+            .field("generation", &self.attempt.generation)
             .finish()
     }
 }
@@ -365,6 +446,7 @@ struct ManagerState {
     is_connecting: bool,
     shutting_down: bool,
     shut_down: bool,
+    last_connection_status_key: Option<String>,
 }
 
 type RemoteGrantSyncOutcome = Result<SyncRemoteGrantsResult, AuthManagerError>;
@@ -606,6 +688,7 @@ pub struct AuthManager {
     registration_token_test_gate: Mutex<Option<Arc<RegistrationTokenStepGate>>>,
     registration_flights: RegistrationFlightMap,
     remote_grant_sync: Arc<Mutex<RemoteGrantSyncState>>,
+    confirmed_remote_revocations: Mutex<Option<(u64, BTreeSet<String>)>>,
     inner: Mutex<ManagerState>,
     generation: AtomicU64,
     operations: tokio::sync::Mutex<()>,
@@ -641,6 +724,68 @@ impl Drop for ConnectionAttempt<'_> {
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn merge_refresh_revocations(
+    new_revocations: &[RevocationEntry],
+    old_revocations: &[RevocationEntry],
+    expiry: &BTreeMap<String, chrono::DateTime<chrono::Utc>>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<RevocationEntry> {
+    let mut merged = new_revocations.to_vec();
+    let mut grant_ids: BTreeSet<String> =
+        merged.iter().map(|entry| entry.grant_id.clone()).collect();
+    let mut revocation_ids: BTreeSet<String> = merged
+        .iter()
+        .map(|entry| entry.revocation_grant_id.clone())
+        .collect();
+    for old in old_revocations {
+        if grant_ids.contains(&old.grant_id) || revocation_ids.contains(&old.revocation_grant_id) {
+            continue;
+        }
+        if expiry
+            .get(&old.grant_id)
+            .is_some_and(|expires_at| *expires_at <= now)
+        {
+            continue;
+        }
+        grant_ids.insert(old.grant_id.clone());
+        revocation_ids.insert(old.revocation_grant_id.clone());
+        merged.push(old.clone());
+    }
+    merged
+}
+
+async fn restore_persisted_session(
+    storage: &dyn StorageAdapter,
+    previous: Option<&PersistedSession>,
+    retry_context_before: Option<&str>,
+) {
+    match previous {
+        Some(previous) => {
+            let Ok(json) = serde_json::to_string(previous) else {
+                return;
+            };
+            if storage.set(STORAGE_KEY_SESSION, &json).await.is_err() {
+                return;
+            }
+        }
+        None => {
+            if storage.remove(STORAGE_KEY_SESSION).await.is_err() {
+                return;
+            }
+        }
+    }
+    match retry_context_before {
+        Some(value) => {
+            let _ = storage
+                .set(STORAGE_KEY_REVOCATION_RETRY_CONTEXT, value)
+                .await;
+        }
+        None => {
+            let _ = storage.remove(STORAGE_KEY_REVOCATION_RETRY_CONTEXT).await;
+        }
+    }
 }
 
 fn find_interrupted_disconnect(
@@ -691,9 +836,12 @@ impl AuthManager {
             AuthState::Unlocked
         };
         let sessions = AgentSessionOwner::new(options.vault.clone());
-        let delegate_key_cleaner = options
-            .delegate_key_cleaner
-            .unwrap_or_else(|| Arc::new(NoopDelegateKeyCleaner));
+        let delegate_key_cleaner =
+            options
+                .delegate_key_cleaner
+                .ok_or_else(|| AuthManagerError::InvalidOptions {
+                    detail: "delegate_key_cleaner is required".to_string(),
+                })?;
         let default_password = options
             .default_password
             .filter(|password| !password.is_empty())
@@ -721,6 +869,7 @@ impl AuthManager {
             registration_token_test_gate: Mutex::new(None),
             registration_flights: Arc::new(Mutex::new(BTreeMap::new())),
             remote_grant_sync: Arc::new(Mutex::new(RemoteGrantSyncState::default())),
+            confirmed_remote_revocations: Mutex::new(None),
             inner: Mutex::new(ManagerState {
                 auth_state,
                 session: None,
@@ -728,6 +877,7 @@ impl AuthManager {
                 is_connecting: false,
                 shutting_down: false,
                 shut_down: false,
+                last_connection_status_key: None,
             }),
             generation: AtomicU64::new(0),
             operations: tokio::sync::Mutex::new(()),
@@ -860,6 +1010,724 @@ impl AuthManager {
             }
         };
         Ok(session)
+    }
+
+    /// Derives the current delegated Connect session status and optionally
+    /// checks remote revocations. An expired or revoked status parks sync,
+    /// clears caches, and reports the new state once for the still-current session.
+    pub async fn check_connection(
+        &self,
+        options: ConnectionCheckOptions,
+    ) -> Result<ConnectionCheckResult, AuthManagerError> {
+        self.guard_shutdown()?;
+        let none = || ConnectionCheckResult {
+            status: ConnectionStatus {
+                state: ConnectionState::None,
+                connect_session_id: None,
+                connected_did: None,
+                delegate_did: None,
+                expires_at: None,
+                seconds_until_expiry: None,
+            },
+            parked: false,
+            parking_pending: false,
+            reported: false,
+        };
+        let Some(session) = self.current_session() else {
+            return Ok(none());
+        };
+        if session.lifecycle().is_ended() {
+            return Ok(none());
+        }
+        let Some(delegate) = session.delegate_did().map(str::to_string) else {
+            return Ok(none());
+        };
+        let connected = session.did().to_string();
+        let permissions = self.session_runtime.permissions.clone().ok_or_else(|| {
+            AuthManagerError::RemoteGrantsUnavailable {
+                detail: "permissions API is not configured".to_string(),
+            }
+        })?;
+        let map_permissions_error = |error: crate::permissions::PermissionsError| {
+            AuthManagerError::RemoteGrants(AgentIdentityError::new(error.code(), error.to_string()))
+        };
+        let owner_entries = permissions
+            .fetch_grants(crate::permissions::FetchGrantsParams {
+                author: delegate.clone(),
+                target: connected.clone(),
+                grantor: Some(connected.clone()),
+                grantee: Some(delegate.clone()),
+                module: None,
+                remote: false,
+                check_revoked: false,
+            })
+            .await
+            .map_err(map_permissions_error)?;
+        let delegate_entries = permissions
+            .fetch_grants(crate::permissions::FetchGrantsParams {
+                author: delegate.clone(),
+                target: delegate.clone(),
+                grantor: Some(connected.clone()),
+                grantee: Some(delegate.clone()),
+                module: None,
+                remote: false,
+                check_revoked: false,
+            })
+            .await
+            .map_err(map_permissions_error)?;
+        let local_active_owner_entries = permissions
+            .fetch_grants(crate::permissions::FetchGrantsParams {
+                author: delegate.clone(),
+                target: connected.clone(),
+                grantor: Some(connected.clone()),
+                grantee: Some(delegate.clone()),
+                module: None,
+                remote: false,
+                check_revoked: true,
+            })
+            .await
+            .map_err(map_permissions_error)?;
+        let local_active_owner_ids: BTreeSet<String> = local_active_owner_entries
+            .iter()
+            .map(|entry| entry.grant.id.clone())
+            .collect();
+        let mut revoked_ids: BTreeSet<String> = owner_entries
+            .iter()
+            .filter(|entry| !local_active_owner_ids.contains(&entry.grant.id))
+            .map(|entry| entry.grant.id.clone())
+            .collect();
+        {
+            let remembered = lock_unpoisoned(&self.confirmed_remote_revocations);
+            if let Some((generation, ids)) = remembered.as_ref() {
+                if *generation == session.generation() {
+                    revoked_ids.extend(ids.iter().cloned());
+                }
+            }
+        }
+        if options.check_remote_revoked {
+            let mut confirmed = Vec::new();
+            for entry in &owner_entries {
+                let revoked = permissions
+                    .is_grant_revoked(crate::permissions::IsGrantRevokedParams {
+                        author: delegate.clone(),
+                        target: connected.clone(),
+                        grant_record_id: entry.grant.id.clone(),
+                        remote: true,
+                    })
+                    .await
+                    .map_err(map_permissions_error)?;
+                if revoked {
+                    confirmed.push(entry.grant.id.clone());
+                }
+            }
+            if !confirmed.is_empty() && self.is_session_current(&session) {
+                let mut remembered = lock_unpoisoned(&self.confirmed_remote_revocations);
+                match remembered.as_mut() {
+                    Some((generation, ids)) if *generation == session.generation() => {
+                        ids.extend(confirmed.iter().cloned());
+                    }
+                    _ => {
+                        *remembered =
+                            Some((session.generation(), confirmed.iter().cloned().collect()));
+                    }
+                }
+            }
+            revoked_ids.extend(confirmed);
+        }
+        let active_owner_ids: BTreeSet<String> = owner_entries
+            .iter()
+            .filter(|entry| !revoked_ids.contains(&entry.grant.id))
+            .map(|entry| entry.grant.id.clone())
+            .collect();
+        let to_status_grants = |entries: &[PermissionGrantEntry]| -> Vec<ConnectionStatusGrant> {
+            entries
+                .iter()
+                .map(|entry| ConnectionStatusGrant {
+                    id: entry.grant.id.clone(),
+                    grantor: entry.grant.grantor.clone(),
+                    grantee: entry.grant.grantee.clone(),
+                    date_expires: entry.grant.date_expires,
+                    connect_session: entry.grant.connect_session.clone(),
+                    revoked: false,
+                })
+                .collect()
+        };
+        let owner_status = to_status_grants(&owner_entries);
+        let delegate_status = to_status_grants(&delegate_entries);
+        let reconciled = reconcile_connection_status_grants(
+            owner_status,
+            &delegate_status,
+            Some(&active_owner_ids),
+        );
+        let now = (self.clock)();
+        let status = compute_connection_status(
+            &reconciled,
+            &ConnectionStatusOptions {
+                expiring_soon_threshold_seconds: options.expiring_soon_threshold_seconds,
+                now,
+            },
+        )
+        .map_err(|error| AuthManagerError::ConnectInvalid {
+            detail: error.to_string(),
+        })?;
+        let mut parked = false;
+        let mut parking_pending = false;
+        let mut reported = false;
+        if matches!(
+            status.state,
+            ConnectionState::Expired | ConnectionState::Revoked
+        ) && self.is_session_current(&session)
+        {
+            let mut park_error: Option<SessionError> = None;
+            match session.sync() {
+                Ok(sync) => match sync.park().await {
+                    Ok(()) => parked = true,
+                    Err(error) => park_error = Some(error),
+                },
+                Err(SessionError::Unavailable { capability: "sync" }) => {
+                    parking_pending = true;
+                }
+                Err(error) => park_error = Some(error),
+            }
+            if self.is_session_current(&session) {
+                if let Some(permissions) = &self.session_runtime.permissions {
+                    permissions.clear();
+                }
+                self.delegate_key_cleaner
+                    .clear_delegate_decryption_keys(&delegate);
+                let key = format!(
+                    "{}:{}:{}:{}",
+                    session.generation(),
+                    status.connect_session_id.as_deref().unwrap_or(""),
+                    status.state.as_str(),
+                    connected
+                );
+                let should_report = {
+                    let mut inner = lock_unpoisoned(&self.inner);
+                    if inner.last_connection_status_key.as_deref() == Some(key.as_str()) {
+                        false
+                    } else {
+                        inner.last_connection_status_key = Some(key);
+                        true
+                    }
+                };
+                if should_report {
+                    self.emit(AuthEvent::ConnectionStatus {
+                        connect_session_id: status.connect_session_id.clone(),
+                        connected_did: status.connected_did.clone(),
+                        delegate_did: status.delegate_did.clone(),
+                        state: status.state,
+                    });
+                    reported = true;
+                }
+            }
+            if let Some(error) = park_error {
+                return Err(error.into());
+            }
+        }
+        Ok(ConnectionCheckResult {
+            status,
+            parked,
+            parking_pending,
+            reported,
+        })
+    }
+
+    /// Begins a Connect approval attempt that will be completed with a wallet response.
+    pub fn begin_connect(&self) -> Result<PendingConnect<'_>, AuthManagerError> {
+        Ok(PendingConnect {
+            attempt: self.begin_attempt()?,
+        })
+    }
+
+    /// Completes a begun Connect attempt with the wallet's opened response.
+    pub async fn complete_connect(
+        &self,
+        pending: PendingConnect<'_>,
+        request: &ConnectRequest,
+        response: ConnectResponse,
+        options: CompleteConnectOptions,
+    ) -> Result<AgentSession, AuthManagerError> {
+        let PendingConnect { attempt } = pending;
+        if !std::ptr::eq(attempt.manager, self) {
+            return Err(AuthManagerError::ConnectInvalid {
+                detail: "pending Connect belongs to another manager".to_string(),
+            });
+        }
+        self.assert_attempt_active(&attempt)?;
+        if request
+            .request_type
+            .is_some_and(|request_type| request_type != ConnectRequestType::Connect)
+        {
+            return Err(AuthManagerError::ConnectInvalid {
+                detail: "Connect completion requires a connect request".to_string(),
+            });
+        }
+        if request
+            .expected_provider_did
+            .as_deref()
+            .is_some_and(|expected| expected != response.provider_did)
+        {
+            return Err(AuthManagerError::ConnectInvalid {
+                detail: "response providerDID does not match the expected provider".to_string(),
+            });
+        }
+        if request
+            .delegate_did
+            .as_deref()
+            .is_some_and(|delegate| delegate != response.delegate_did)
+        {
+            return Err(AuthManagerError::ConnectInvalid {
+                detail: "response delegateDID does not match the requested delegate".to_string(),
+            });
+        }
+        let now = (self.clock)();
+        let validated = validate_connect_grants(&response, &request.permission_requests, now)?;
+        let provider_did = response.provider_did.clone();
+        let delegate_did = response.delegate_did.clone();
+        let revocations: Vec<RevocationEntry> = response
+            .session_revocations
+            .iter()
+            .map(|mapping| RevocationEntry {
+                grant_id: mapping.grant_id.clone(),
+                revocation_grant_id: mapping.revocation_grant_id.clone(),
+            })
+            .collect();
+        let portable = response.delegate_portable_did.clone();
+
+        let _operations = self.operations.lock().await;
+        self.assert_attempt_active(&attempt)?;
+        let status = self.vault.status().await?;
+        self.assert_attempt_active(&attempt)?;
+        let is_first_launch = !status.initialized;
+        let needs_unlock = is_first_launch || self.vault.is_locked().await;
+        if needs_unlock {
+            let password = self
+                .resolve_password(options.password.as_deref(), is_first_launch)
+                .await?;
+            self.assert_attempt_active(&attempt)?;
+            let unlock_result = if is_first_launch {
+                self.vault
+                    .initialize(password.as_str(), None, Vec::new())
+                    .await
+                    .map(|_| ())
+            } else {
+                self.vault.unlock(password.as_str()).await
+            };
+            if let Err(error) = unlock_result {
+                self.on_auth_failure().await;
+                return Err(error.into());
+            }
+            self.assert_attempt_active(&attempt)?;
+        }
+        let tenant = self.vault.get_did().await?.uri;
+        let existing = self.identity_discovery.get(&tenant, &delegate_did).await?;
+        let mut created_identity = false;
+        let identity = match existing {
+            Some(identity) => {
+                if identity.connected_did.as_deref() != Some(provider_did.as_str()) {
+                    return Err(AuthManagerError::ConnectInvalid {
+                        detail: "stored delegate identity is bound to another owner".to_string(),
+                    });
+                }
+                identity
+            }
+            None => {
+                let Some(portable) = portable.as_ref() else {
+                    return Err(AuthManagerError::ConnectInvalid {
+                        detail: "first connect requires the delegate portable DID".to_string(),
+                    });
+                };
+                let metadata = self
+                    .identity_discovery
+                    .import(&tenant, &provider_did, &delegate_did, "Default", portable)
+                    .await?;
+                created_identity = true;
+                metadata
+            }
+        };
+        self.finish_connect_import(
+            &attempt,
+            &tenant,
+            &identity,
+            &provider_did,
+            &delegate_did,
+            validated,
+            revocations,
+            created_identity,
+        )
+        .await
+    }
+
+    async fn cleanup_failed_first_connect(&self, tenant: &str, delegate_did: &str) {
+        if self.current_session().is_some_and(|session| {
+            !session.lifecycle().is_ended() && session.delegate_did() == Some(delegate_did)
+        }) {
+            return;
+        }
+        let binding_names_delegate = match read_persisted_session(self.storage.as_ref()).await {
+            Ok(Some(session)) => session.delegate_did.as_deref() == Some(delegate_did),
+            Ok(None) => false,
+            Err(_) => true,
+        };
+        if binding_names_delegate {
+            self.emit(AuthEvent::SessionCleanupFailed {
+                error: SessionError::Cleanup {
+                    operation: "restore persisted session binding",
+                    target: delegate_did.to_string(),
+                    detail: "binding still names the failed delegate; keeping its identity"
+                        .to_string(),
+                },
+            });
+            return;
+        }
+        if let Err(error) = self.identity_discovery.delete(tenant, delegate_did).await {
+            self.emit(AuthEvent::SessionCleanupFailed {
+                error: SessionError::Cleanup {
+                    operation: "remove failed delegate identity",
+                    target: delegate_did.to_string(),
+                    detail: error.to_string(),
+                },
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_connect_import(
+        &self,
+        attempt: &ConnectionAttempt<'_>,
+        tenant: &str,
+        identity: &IdentityMetadata,
+        connected_did: &str,
+        delegate_did: &str,
+        validated: Vec<ValidatedGrant>,
+        revocations: Vec<RevocationEntry>,
+        created_identity: bool,
+    ) -> Result<AgentSession, AuthManagerError> {
+        let result = self
+            .drive_connect_import(
+                attempt,
+                identity,
+                connected_did,
+                delegate_did,
+                validated,
+                revocations,
+                created_identity,
+            )
+            .await;
+        if result.is_err() && created_identity {
+            self.cleanup_failed_first_connect(tenant, delegate_did)
+                .await;
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn drive_connect_import(
+        &self,
+        attempt: &ConnectionAttempt<'_>,
+        identity: &IdentityMetadata,
+        connected_did: &str,
+        delegate_did: &str,
+        validated: Vec<ValidatedGrant>,
+        revocations: Vec<RevocationEntry>,
+        created_identity: bool,
+    ) -> Result<AgentSession, AuthManagerError> {
+        let source = self.remote_grant_source.clone().ok_or_else(|| {
+            AuthManagerError::RemoteGrantsUnavailable {
+                detail: "remote grant source is not configured".to_string(),
+            }
+        })?;
+        self.assert_attempt_active(attempt)?;
+        let grants: Vec<PermissionGrantEntry> = validated
+            .into_iter()
+            .map(|validated| PermissionGrantEntry {
+                grant: validated.grant,
+                message: validated.message,
+            })
+            .collect();
+        source
+            .import_grants(RemoteGrantImportRequest {
+                connected_did: connected_did.to_string(),
+                delegate_did: delegate_did.to_string(),
+                grants,
+            })
+            .await
+            .map_err(AuthManagerError::RemoteGrants)?;
+        self.assert_attempt_active(attempt)?;
+
+        let previous = read_persisted_session(self.storage.as_ref()).await?;
+        let retry_context_before = self
+            .storage
+            .get(STORAGE_KEY_REVOCATION_RETRY_CONTEXT)
+            .await?;
+        let previous_delegate = previous
+            .as_ref()
+            .and_then(|session| session.delegate_did.clone());
+        let outcome = persist_session_binding(
+            self.storage.as_ref(),
+            connected_did,
+            Some(delegate_did),
+            Some(revocations),
+        )
+        .await?;
+        if let Err(error) = self.assert_attempt_active(attempt) {
+            restore_persisted_session(
+                self.storage.as_ref(),
+                previous.as_ref(),
+                retry_context_before.as_deref(),
+            )
+            .await;
+            return Err(error);
+        }
+        self.push_pending_sync_actions(outcome.pending_sync_actions);
+        if previous_delegate
+            .as_deref()
+            .is_some_and(|previous| previous != delegate_did)
+        {
+            if let Some(previous) = previous_delegate.as_deref() {
+                self.delegate_key_cleaner
+                    .clear_delegate_decryption_keys(previous);
+            }
+        }
+
+        let session_identity = AgentSessionIdentity {
+            did_uri: connected_did.to_string(),
+            name: identity.name.clone(),
+            connected_did: identity.connected_did.clone(),
+        };
+        let session = self
+            .commit_session_identity(
+                session_identity.clone(),
+                ResolvedIdentityDids {
+                    connected_did: connected_did.to_string(),
+                    delegate_did: Some(delegate_did.to_string()),
+                },
+            )
+            .await?;
+        if created_identity {
+            self.emit(AuthEvent::IdentityAdded {
+                identity: session_identity,
+            });
+        }
+        Ok(session)
+    }
+
+    /// Begins a refresh of the active delegated Connect session.
+    pub async fn begin_refresh(&self) -> Result<PendingRefresh<'_>, AuthManagerError> {
+        let attempt = self.begin_attempt()?;
+        let Some(session) = self.current_session() else {
+            return Err(AuthManagerError::ConnectInvalid {
+                detail: "refresh requires an active delegated session".to_string(),
+            });
+        };
+        if session.lifecycle().is_ended() {
+            return Err(AuthManagerError::ConnectInvalid {
+                detail: "refresh requires an active session lifetime".to_string(),
+            });
+        }
+        let Some(delegate_did) = session.delegate_did().map(str::to_string) else {
+            return Err(AuthManagerError::ConnectInvalid {
+                detail: "refresh requires an active delegated session".to_string(),
+            });
+        };
+        let connected_did = session.did().to_string();
+        let tenant = self.vault.get_did().await?.uri;
+        let identity = self
+            .identity_discovery
+            .get(&tenant, &delegate_did)
+            .await?
+            .ok_or_else(|| AuthManagerError::ConnectInvalid {
+                detail: "active delegate identity is not stored".to_string(),
+            })?;
+        if identity.connected_did.as_deref() != Some(connected_did.as_str()) {
+            return Err(AuthManagerError::ConnectInvalid {
+                detail: "active delegate identity is bound to another owner".to_string(),
+            });
+        }
+        Ok(PendingRefresh {
+            attempt,
+            session,
+            connected_did,
+            delegate_did,
+        })
+    }
+
+    /// Completes a refresh with the wallet's opened response, replacing the session.
+    pub async fn complete_refresh(
+        &self,
+        pending: PendingRefresh<'_>,
+        request: &ConnectRequest,
+        response: ConnectResponse,
+    ) -> Result<AgentSession, AuthManagerError> {
+        let PendingRefresh {
+            attempt,
+            session,
+            connected_did,
+            delegate_did,
+        } = pending;
+        if !std::ptr::eq(attempt.manager, self) {
+            return Err(AuthManagerError::ConnectInvalid {
+                detail: "pending refresh belongs to another manager".to_string(),
+            });
+        }
+        self.assert_attempt_active(&attempt)?;
+        if !self.is_session_current(&session) {
+            return Err(AuthManagerError::ConnectionInvalidated {
+                detail: "Refresh was invalidated by a session lifecycle change.".to_string(),
+            });
+        }
+        if request.request_type != Some(ConnectRequestType::Refresh) {
+            return Err(AuthManagerError::ConnectInvalid {
+                detail: "refresh requires a refresh request".to_string(),
+            });
+        }
+        if request.delegate_did.as_deref() != Some(delegate_did.as_str()) {
+            return Err(AuthManagerError::ConnectInvalid {
+                detail: "refresh request delegate does not match the active delegate".to_string(),
+            });
+        }
+        if request.expected_provider_did.as_deref() != Some(connected_did.as_str()) {
+            return Err(AuthManagerError::ConnectInvalid {
+                detail: "refresh request provider does not match the active owner".to_string(),
+            });
+        }
+        if response.provider_did != connected_did {
+            return Err(AuthManagerError::ConnectInvalid {
+                detail: "refresh response provider does not match the active owner".to_string(),
+            });
+        }
+        if response.delegate_did != delegate_did {
+            return Err(AuthManagerError::ConnectInvalid {
+                detail: "refresh response delegate does not match the active delegate".to_string(),
+            });
+        }
+        if response
+            .delegate_portable_did
+            .as_ref()
+            .is_some_and(|portable| portable.uri() != delegate_did)
+        {
+            return Err(AuthManagerError::ConnectInvalid {
+                detail: "refresh response delegate DID does not match the active delegate"
+                    .to_string(),
+            });
+        }
+        let now = (self.clock)();
+        let validated = validate_connect_grants(&response, &request.permission_requests, now)?;
+        let revocations: Vec<RevocationEntry> = response
+            .session_revocations
+            .iter()
+            .map(|mapping| RevocationEntry {
+                grant_id: mapping.grant_id.clone(),
+                revocation_grant_id: mapping.revocation_grant_id.clone(),
+            })
+            .collect();
+
+        let _operations = self.operations.lock().await;
+        self.assert_attempt_active(&attempt)?;
+        if !self.is_session_current(&session) {
+            return Err(AuthManagerError::ConnectionInvalidated {
+                detail: "Refresh was invalidated by a session lifecycle change.".to_string(),
+            });
+        }
+        let source = self.remote_grant_source.clone().ok_or_else(|| {
+            AuthManagerError::RemoteGrantsUnavailable {
+                detail: "remote grant source is not configured".to_string(),
+            }
+        })?;
+        let entries: Vec<PermissionGrantEntry> = validated
+            .into_iter()
+            .map(|validated| PermissionGrantEntry {
+                grant: validated.grant,
+                message: validated.message,
+            })
+            .collect();
+        let imported = source
+            .import_grants(RemoteGrantImportRequest {
+                connected_did: connected_did.clone(),
+                delegate_did: delegate_did.clone(),
+                grants: entries,
+            })
+            .await
+            .map_err(AuthManagerError::RemoteGrants)?;
+        self.assert_attempt_active(&attempt)?;
+        if !self.is_session_current(&session) {
+            return Err(AuthManagerError::ConnectionInvalidated {
+                detail: "Refresh was invalidated by a session lifecycle change.".to_string(),
+            });
+        }
+        if let Some(permissions) = &self.session_runtime.permissions {
+            permissions.clear();
+        }
+
+        let previous = read_persisted_session(self.storage.as_ref()).await?;
+        let retry_context_before = self
+            .storage
+            .get(STORAGE_KEY_REVOCATION_RETRY_CONTEXT)
+            .await?;
+        let old_revocations = previous
+            .as_ref()
+            .filter(|persisted| {
+                has_session_binding(
+                    Some(persisted),
+                    Some(connected_did.as_str()),
+                    Some(delegate_did.as_str()),
+                )
+            })
+            .map(|persisted| persisted.revocations.clone())
+            .unwrap_or_default();
+        let local = source
+            .fetch_local_grants(RemoteGrantFetchRequest {
+                connected_did: connected_did.clone(),
+                delegate_did: delegate_did.clone(),
+                check_revoked: false,
+            })
+            .await
+            .map_err(AuthManagerError::RemoteGrants)?;
+        let mut expiry = BTreeMap::new();
+        for entry in local.iter().chain(imported.iter()) {
+            expiry.insert(entry.grant.id.clone(), entry.grant.date_expires);
+        }
+        let merged = merge_refresh_revocations(&revocations, &old_revocations, &expiry, now);
+        let outcome = persist_session_binding(
+            self.storage.as_ref(),
+            &connected_did,
+            Some(&delegate_did),
+            Some(merged),
+        )
+        .await?;
+        if let Err(error) = self.assert_attempt_active(&attempt) {
+            restore_persisted_session(
+                self.storage.as_ref(),
+                previous.as_ref(),
+                retry_context_before.as_deref(),
+            )
+            .await;
+            return Err(error);
+        }
+        if !self.is_session_current(&session) {
+            restore_persisted_session(
+                self.storage.as_ref(),
+                previous.as_ref(),
+                retry_context_before.as_deref(),
+            )
+            .await;
+            return Err(AuthManagerError::ConnectionInvalidated {
+                detail: "Refresh was invalidated by a session lifecycle change.".to_string(),
+            });
+        }
+        self.push_pending_sync_actions(outcome.pending_sync_actions);
+        let session_identity = session.identity().clone();
+        let new_session = self
+            .commit_session_identity(
+                session_identity,
+                ResolvedIdentityDids {
+                    connected_did,
+                    delegate_did: Some(delegate_did),
+                },
+            )
+            .await?;
+        Ok(new_session)
     }
 
     /// Restores a previously persisted session.
@@ -1205,6 +2073,8 @@ impl AuthManager {
         let session = self.current_session();
         let did = session.as_ref().map(|session| session.did().to_string());
         let lock_result = self.sessions.lock().await;
+        self.delegate_key_cleaner
+            .clear_all_delegate_decryption_keys();
         lock_unpoisoned(&self.inner).session = None;
         match lock_result {
             Ok(()) => {
@@ -1973,6 +2843,7 @@ impl AuthManager {
         let fetch_request = RemoteGrantFetchRequest {
             connected_did: connected.to_string(),
             delegate_did: delegate.to_string(),
+            check_revoked: false,
         };
         let remote_entries = source
             .fetch_remote_grants(fetch_request.clone())
@@ -2059,7 +2930,10 @@ impl AuthManager {
             return Ok(SyncRemoteGrantsResult::default());
         }
         let active_entries = source
-            .fetch_local_grants(fetch_request)
+            .fetch_local_grants(RemoteGrantFetchRequest {
+                check_revoked: true,
+                ..fetch_request
+            })
             .await
             .map_err(AuthManagerError::RemoteGrants)?;
         if !self.is_session_current(session) {
@@ -2316,11 +3190,7 @@ impl AuthManager {
             }
         }
         if let Some(error) = start.cleanup_error {
-            let _ = self.sessions.end(SessionEndReason::Failure).await;
-            lock_unpoisoned(&self.inner).session = None;
-            let next = self.vault_state().await;
-            self.set_state(next);
-            return Err(error.into());
+            self.emit(AuthEvent::SessionCleanupFailed { error });
         }
         lock_unpoisoned(&self.inner).session = Some(start.session.clone());
         self.set_state(AuthState::Connected);
@@ -2508,6 +3378,7 @@ mod tests {
         MemoryStorage, ProviderAuthCallback, ProviderAuthResult, RegistrationTokensCallback,
         RemoteGrantsFuture, StorageAdapter, StorageFuture, SyncScopeFuture, SyncScopeModules,
     };
+    use crate::delegate_decryption::DelegateDecryptionKeyCache;
     use crate::permissions::{DataEncodedRecord, PermissionGrantEntry};
     use crate::stores::{
         AgentDataStore, InMemoryDidStore, InMemoryIdentityStore, InMemoryKeyStore, SetOptions,
@@ -2533,23 +3404,33 @@ mod tests {
 
     struct RecordingCleaner {
         cleared: Mutex<Vec<String>>,
+        cleared_all: AtomicUsize,
     }
 
     impl RecordingCleaner {
         fn new() -> Arc<Self> {
             Arc::new(Self {
                 cleared: Mutex::new(Vec::new()),
+                cleared_all: AtomicUsize::new(0),
             })
         }
 
         fn cleared(&self) -> Vec<String> {
             lock_unpoisoned(&self.cleared).clone()
         }
+
+        fn cleared_all(&self) -> usize {
+            self.cleared_all.load(Ordering::SeqCst)
+        }
     }
 
     impl DelegateKeyCleaner for RecordingCleaner {
         fn clear_delegate_decryption_keys(&self, delegate_did: &str) {
             lock_unpoisoned(&self.cleared).push(delegate_did.to_string());
+        }
+
+        fn clear_all_delegate_decryption_keys(&self) {
+            self.cleared_all.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -2730,6 +3611,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn create_requires_a_delegate_key_cleaner() {
+        let fixture = fixture_with_vault(false).await;
+        let mut options = manager_options(&fixture);
+        options.delegate_key_cleaner = None;
+        let error = AuthManager::create(options).await.unwrap_err();
+        assert_eq!(error.code(), "AuthManagerInvalidOptions");
+    }
+
+    #[tokio::test]
     async fn create_reports_vault_state() {
         let fixture = fixture_with_vault(false).await;
         assert_eq!(fixture.manager.state(), AuthState::Uninitialized);
@@ -2745,13 +3635,13 @@ mod tests {
         let identities = Arc::new(InMemoryIdentityStore::default());
         let dids = Arc::new(InMemoryDidStore::default());
         let keys = Arc::new(InMemoryKeyStore::default());
-        let manager = AuthManager::create(AuthManagerOptions::new(
+        let mut options = AuthManagerOptions::new(
             fixture.vault.clone(),
             storage,
             IdentityDiscovery::new(identities, dids, keys),
-        ))
-        .await
-        .unwrap();
+        );
+        options.delegate_key_cleaner = Some(fixture.cleaner.clone());
+        let manager = AuthManager::create(options).await.unwrap();
         assert_eq!(manager.state(), AuthState::Locked);
 
         fixture.vault.unlock(PASSWORD).await.unwrap();
@@ -2759,13 +3649,13 @@ mod tests {
         let dids = Arc::new(InMemoryDidStore::default());
         let keys = Arc::new(InMemoryKeyStore::default());
         let storage: Arc<dyn StorageAdapter> = Arc::new(MemoryStorage::new());
-        let manager = AuthManager::create(AuthManagerOptions::new(
+        let mut options = AuthManagerOptions::new(
             fixture.vault.clone(),
             storage,
             IdentityDiscovery::new(identities, dids, keys),
-        ))
-        .await
-        .unwrap();
+        );
+        options.delegate_key_cleaner = Some(fixture.cleaner.clone());
+        let manager = AuthManager::create(options).await.unwrap();
         assert_eq!(manager.state(), AuthState::Unlocked);
     }
 
@@ -2864,6 +3754,7 @@ mod tests {
                 fixture.keys.clone(),
             ),
         );
+        options.delegate_key_cleaner = Some(fixture.cleaner.clone());
         options.password_provider = Some(unavailable);
         let manager = AuthManager::create(options).await.unwrap();
         let error = manager
@@ -2902,6 +3793,31 @@ mod tests {
             old.ensure_active().await.unwrap_err().code(),
             "AgentSessionEnded"
         );
+    }
+
+    #[tokio::test]
+    async fn lock_clears_all_delegate_decryption_keys() {
+        let fixture = fixture_with_vault(true).await;
+        fixture.manager.lock().await.unwrap();
+        assert_eq!(fixture.cleaner.cleared_all(), 1);
+        fixture.vault.unlock(PASSWORD).await.unwrap();
+        let cache = Arc::new(DelegateDecryptionKeyCache::new(system_clock()));
+        cache.seed_entry_for_test("did:example:first-delegate");
+        cache.seed_entry_for_test("did:example:second-delegate");
+        assert_eq!(cache.entry_count(), 2);
+        let mut options = AuthManagerOptions::new(
+            fixture.vault.clone(),
+            fixture.storage.clone(),
+            IdentityDiscovery::new(
+                fixture.identities.clone(),
+                fixture.dids.clone(),
+                fixture.keys.clone(),
+            ),
+        );
+        options.delegate_key_cleaner = Some(cache.clone());
+        let manager = AuthManager::create(options).await.unwrap();
+        manager.lock().await.unwrap();
+        assert_eq!(cache.entry_count(), 0);
     }
 
     #[tokio::test]
@@ -2950,6 +3866,51 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(restored.did(), "did:example:local");
+    }
+
+    #[tokio::test]
+    async fn disconnect_clears_cached_delegate_decryption_keys() {
+        let fixture = fixture_with_vault(true).await;
+        fixture.manager.lock().await.unwrap();
+        fixture
+            .add_identity(
+                "did:example:delegate",
+                "Delegate",
+                Some("did:example:owner"),
+                2,
+            )
+            .await;
+        persist_session_binding(
+            fixture.storage.as_ref(),
+            "did:example:owner",
+            Some("did:example:delegate"),
+            Some(vec![]),
+        )
+        .await
+        .unwrap();
+        let cache = Arc::new(DelegateDecryptionKeyCache::new(system_clock()));
+        cache.seed_entry_for_test("did:example:delegate");
+        assert_eq!(cache.entry_count(), 1);
+        let mut options = AuthManagerOptions::new(
+            fixture.vault.clone(),
+            fixture.storage.clone(),
+            IdentityDiscovery::new(
+                fixture.identities.clone(),
+                fixture.dids.clone(),
+                fixture.keys.clone(),
+            ),
+        );
+        options.delegate_key_cleaner = Some(cache.clone());
+        let manager = AuthManager::create(options).await.unwrap();
+        manager
+            .connect_headless(HeadlessConnectOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        manager
+            .disconnect(DisconnectOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(cache.entry_count(), 0);
     }
 
     #[tokio::test]
@@ -3422,6 +4383,7 @@ mod tests {
                 fixture.keys.clone(),
             ),
         );
+        options.delegate_key_cleaner = Some(fixture.cleaner.clone());
         options.password_provider = Some(provider);
         let manager = Arc::new(AuthManager::create(options).await.unwrap());
 
@@ -3981,6 +4943,7 @@ mod tests {
                 fixture.keys.clone(),
             ),
         );
+        options.delegate_key_cleaner = Some(fixture.cleaner.clone());
         options.remote_identity_pull = Some(hook);
         let manager = AuthManager::create(options).await.unwrap();
         let outcome = manager
@@ -4018,6 +4981,7 @@ mod tests {
                 fixture.keys.clone(),
             ),
         );
+        options.delegate_key_cleaner = Some(fixture.cleaner.clone());
         options.remote_identity_pull = Some(hook);
         let manager = AuthManager::create(options).await.unwrap();
         let error = manager
@@ -4069,7 +5033,7 @@ mod tests {
     }
 
     fn options_for(fixture: &Fixture) -> AuthManagerOptions {
-        AuthManagerOptions::new(
+        let mut options = AuthManagerOptions::new(
             fixture.vault.clone(),
             fixture.storage.clone(),
             IdentityDiscovery::new(
@@ -4077,7 +5041,9 @@ mod tests {
                 fixture.dids.clone(),
                 fixture.keys.clone(),
             ),
-        )
+        );
+        options.delegate_key_cleaner = Some(fixture.cleaner.clone());
+        options
     }
 
     fn at_millis(millis: i64) -> DateTime<Utc> {
@@ -4834,6 +5800,7 @@ mod tests {
     struct MockGrantSourceState {
         remote: Vec<PermissionGrantEntry>,
         local: Vec<PermissionGrantEntry>,
+        revoked_local: BTreeSet<String>,
         fetch_remote_calls: usize,
         fetch_local_calls: usize,
         import_calls: usize,
@@ -4895,6 +5862,14 @@ mod tests {
             self.state.lock().unwrap().remote = remote;
         }
 
+        fn mark_revoked(&self, grant_id: &str) {
+            self.state
+                .lock()
+                .unwrap()
+                .revoked_local
+                .insert(grant_id.to_string());
+        }
+
         fn fetch_remote_calls(&self) -> usize {
             self.state.lock().unwrap().fetch_remote_calls
         }
@@ -4935,12 +5910,21 @@ mod tests {
 
         fn fetch_local_grants<'a>(
             &'a self,
-            _request: RemoteGrantFetchRequest,
+            request: RemoteGrantFetchRequest,
         ) -> RemoteGrantsFuture<'a, Vec<PermissionGrantEntry>> {
             Box::pin(async move {
                 let mut state = lock_unpoisoned(&self.state);
                 state.fetch_local_calls += 1;
-                Ok(state.local.clone())
+                if !request.check_revoked {
+                    return Ok(state.local.clone());
+                }
+                let revoked = &state.revoked_local;
+                Ok(state
+                    .local
+                    .iter()
+                    .filter(|entry| !revoked.contains(&entry.grant.id))
+                    .cloned()
+                    .collect())
             })
         }
 
@@ -6011,6 +6995,85 @@ mod tests {
         }
     }
 
+    struct FailingSessionStorage {
+        inner: Arc<MemoryStorage>,
+        fail_session_sets: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl StorageAdapter for FailingSessionStorage {
+        fn get<'a>(&'a self, key: &'a str) -> StorageFuture<'a, Option<String>> {
+            self.inner.get(key)
+        }
+
+        fn set<'a>(&'a self, key: &'a str, value: &'a str) -> StorageFuture<'a, ()> {
+            if key == STORAGE_KEY_SESSION
+                && self
+                    .fail_session_sets
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Box::pin(async { Err(StorageError::failed("injected session failure")) });
+            }
+            self.inner.set(key, value)
+        }
+
+        fn remove<'a>(&'a self, key: &'a str) -> StorageFuture<'a, ()> {
+            self.inner.remove(key)
+        }
+
+        fn clear(&self) -> StorageFuture<'_, ()> {
+            self.inner.clear()
+        }
+
+        fn close(&self) -> StorageFuture<'_, ()> {
+            self.inner.close()
+        }
+    }
+
+    struct GatedStorage {
+        inner: Arc<MemoryStorage>,
+        gate_armed: std::sync::atomic::AtomicBool,
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl StorageAdapter for GatedStorage {
+        fn get<'a>(&'a self, key: &'a str) -> StorageFuture<'a, Option<String>> {
+            self.inner.get(key)
+        }
+
+        fn set<'a>(&'a self, key: &'a str, value: &'a str) -> StorageFuture<'a, ()> {
+            if key == STORAGE_KEY_SESSION
+                && self
+                    .gate_armed
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let started = self.started.clone();
+                let release = self.release.clone();
+                let inner = self.inner.clone();
+                let key = key.to_string();
+                let value = value.to_string();
+                return Box::pin(async move {
+                    started.notify_one();
+                    release.notified().await;
+                    inner.set(&key, &value).await
+                });
+            }
+            self.inner.set(key, value)
+        }
+
+        fn remove<'a>(&'a self, key: &'a str) -> StorageFuture<'a, ()> {
+            self.inner.remove(key)
+        }
+
+        fn clear(&self) -> StorageFuture<'_, ()> {
+            self.inner.clear()
+        }
+
+        fn close(&self) -> StorageFuture<'_, ()> {
+            self.inner.close()
+        }
+    }
+
     struct HookedStorage {
         inner: Arc<MemoryStorage>,
         session_reads: AtomicUsize,
@@ -6090,7 +7153,7 @@ mod tests {
     }
 
     fn manager_options(fixture: &Fixture) -> AuthManagerOptions {
-        AuthManagerOptions::new(
+        let mut options = AuthManagerOptions::new(
             fixture.vault.clone(),
             fixture.storage.clone(),
             IdentityDiscovery::new(
@@ -6098,7 +7161,9 @@ mod tests {
                 fixture.dids.clone(),
                 fixture.keys.clone(),
             ),
-        )
+        );
+        options.delegate_key_cleaner = Some(fixture.cleaner.clone());
+        options
     }
 
     #[tokio::test]
@@ -6353,6 +7418,2232 @@ mod tests {
         assert_eq!(
             read_persisted_session(storage.as_ref()).await.unwrap(),
             persisted_before
+        );
+    }
+
+    struct RecordingGrantSource {
+        fail_import: bool,
+        imports: Mutex<Vec<RemoteGrantImportRequest>>,
+        local_grants: Mutex<Vec<PermissionGrantEntry>>,
+        revoked_local: Mutex<BTreeSet<String>>,
+    }
+
+    impl RecordingGrantSource {
+        fn new(fail_import: bool) -> Arc<Self> {
+            Arc::new(Self {
+                fail_import,
+                imports: Mutex::new(Vec::new()),
+                local_grants: Mutex::new(Vec::new()),
+                revoked_local: Mutex::new(BTreeSet::new()),
+            })
+        }
+
+        fn set_local_grants(&self, grants: Vec<PermissionGrantEntry>) {
+            *lock_unpoisoned(&self.local_grants) = grants;
+        }
+
+        fn mark_revoked(&self, grant_id: &str) {
+            lock_unpoisoned(&self.revoked_local).insert(grant_id.to_string());
+        }
+    }
+
+    impl RemoteGrantSource for RecordingGrantSource {
+        fn fetch_remote_grants<'a>(
+            &'a self,
+            _request: RemoteGrantFetchRequest,
+        ) -> RemoteGrantsFuture<'a, Vec<PermissionGrantEntry>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn fetch_local_grants<'a>(
+            &'a self,
+            request: RemoteGrantFetchRequest,
+        ) -> RemoteGrantsFuture<'a, Vec<PermissionGrantEntry>> {
+            let local = &self.local_grants;
+            let revoked = &self.revoked_local;
+            Box::pin(async move {
+                let grants = lock_unpoisoned(local).clone();
+                if !request.check_revoked {
+                    return Ok(grants);
+                }
+                let revoked = lock_unpoisoned(revoked);
+                Ok(grants
+                    .into_iter()
+                    .filter(|entry| !revoked.contains(&entry.grant.id))
+                    .collect())
+            })
+        }
+
+        fn import_grants<'a>(
+            &'a self,
+            request: RemoteGrantImportRequest,
+        ) -> RemoteGrantsFuture<'a, Vec<PermissionGrantEntry>> {
+            let fail = self.fail_import;
+            let imports = &self.imports;
+            Box::pin(async move {
+                if fail {
+                    return Err(AgentIdentityError::new(
+                        "TestImportFailed",
+                        "grant import failed",
+                    ));
+                }
+                lock_unpoisoned(imports).push(request.clone());
+                Ok(request.grants)
+            })
+        }
+    }
+
+    fn connect_definition() -> dwn_rs_core::interfaces::messages::modules::Definition {
+        serde_json::from_value(json!({
+            "module": "https://example.com/notes",
+            "published": false,
+            "types": {},
+            "structure": {}
+        }))
+        .unwrap()
+    }
+
+    fn connect_grant_value(
+        id: &str,
+        owner: &str,
+        delegate: &str,
+        expires: chrono::DateTime<Utc>,
+    ) -> serde_json::Value {
+        use dwn_rs_core::permissions::{PermissionScope, RecordsMethod, RecordsScope};
+        connect_grant_value_with_scope(
+            id,
+            owner,
+            delegate,
+            expires,
+            PermissionScope::Records(RecordsScope {
+                method: RecordsMethod::Read,
+                module: "https://example.com/notes".to_string(),
+                selector: None,
+            }),
+        )
+    }
+
+    fn connect_grant_value_with_scope(
+        id: &str,
+        owner: &str,
+        delegate: &str,
+        expires: chrono::DateTime<Utc>,
+        scope: dwn_rs_core::permissions::PermissionScope,
+    ) -> serde_json::Value {
+        connect_grant_value_full(id, owner, delegate, expires, scope, None)
+    }
+
+    fn connect_grant_value_full(
+        id: &str,
+        owner: &str,
+        delegate: &str,
+        expires: chrono::DateTime<Utc>,
+        scope: dwn_rs_core::permissions::PermissionScope,
+        connect_session: Option<dwn_rs_core::permissions::ConnectSessionMetadata>,
+    ) -> serde_json::Value {
+        use dwn_rs_core::descriptors::records::WriteDescriptor;
+        use dwn_rs_core::permissions::{
+            PermissionGrantData, PERMISSIONS_GRANT_PATH, PERMISSIONS_MODULE_URI,
+        };
+        let data = PermissionGrantData {
+            date_expires: expires,
+            scope,
+            description: None,
+            request_id: None,
+            delegated: Some(true),
+            conditions: None,
+            connect_session,
+        };
+        let encoded = base64url.encode(serde_json::to_vec(&data).unwrap());
+        let data_bytes = base64url.decode(encoded.as_bytes()).unwrap();
+        let descriptor = WriteDescriptor {
+            module: PERMISSIONS_MODULE_URI.to_string(),
+            module_path: PERMISSIONS_GRANT_PATH.to_string(),
+            recipient: Some(delegate.to_string()),
+            schema: None,
+            tags: Some(dwn_rs_core::MapValue::from([(
+                "module".to_string(),
+                dwn_rs_core::Value::String("https://example.com/notes".to_string()),
+            )])),
+            parent_id: None,
+            data_cid: dwn_rs_core::cid::generate_dag_pb_cid_from_bytes(&data_bytes).to_string(),
+            data_size: data_bytes.len() as u64,
+            date_created: Utc::now() - chrono::Duration::hours(1),
+            message_timestamp: Utc::now() - chrono::Duration::hours(1),
+            published: None,
+            date_published: None,
+            data_format: "application/json".to_string(),
+            permission_grant_id: None,
+            squash: None,
+        };
+        let protected =
+            base64url.encode(json!({ "kid": format!("{owner}#key1"), "alg": "EdDSA" }).to_string());
+        json!({
+            "recordId": id,
+            "contextId": id,
+            "descriptor": serde_json::to_value(&descriptor).unwrap(),
+            "authorization": {
+                "signature": {
+                    "payload": base64url.encode("{}"),
+                    "signatures": [{ "protected": protected, "signature": "AA" }]
+                }
+            },
+            "encodedData": encoded,
+        })
+    }
+
+    fn connect_grant_entry(
+        id: &str,
+        owner: &str,
+        delegate: &str,
+        expires: chrono::DateTime<Utc>,
+    ) -> PermissionGrantEntry {
+        let value = connect_grant_value(id, owner, delegate, expires);
+        let parsed: dwn_rs_core::Message<dwn_rs_core::Descriptor> =
+            serde_json::from_value(value.clone()).unwrap();
+        let grant =
+            dwn_rs_core::permissions::parse_permission_grant_record(&parsed, owner).unwrap();
+        PermissionGrantEntry {
+            grant,
+            message: crate::permissions::DataEncodedRecord {
+                record_id: id.to_string(),
+                message: value,
+            },
+        }
+    }
+
+    fn refresh_response(
+        delegate_did: &str,
+        owner_did: &str,
+        grant_id: &str,
+        revocation_grant_id: &str,
+    ) -> crate::connect::types::ConnectResponse {
+        use crate::connect::types::{ConnectResponse, SessionRevocation};
+        let now = Utc::now();
+        let new_grant = connect_grant_value(
+            grant_id,
+            owner_did,
+            delegate_did,
+            now + chrono::Duration::hours(1),
+        );
+        let revocation_scope = dwn_rs_core::permissions::PermissionScope::Records(
+            dwn_rs_core::permissions::RecordsScope {
+                method: dwn_rs_core::permissions::RecordsMethod::Write,
+                module: dwn_rs_core::permissions::PERMISSIONS_MODULE_URI.to_string(),
+                selector: Some(dwn_rs_core::permissions::RecordsSelector::ContextId(
+                    dwn_rs_core::permissions::ContextId(grant_id.to_string()),
+                )),
+            },
+        );
+        let revocation_grant = connect_grant_value_with_scope(
+            revocation_grant_id,
+            owner_did,
+            delegate_did,
+            now + chrono::Duration::hours(1),
+            revocation_scope,
+        );
+        ConnectResponse {
+            provider_did: owner_did.to_string(),
+            delegate_did: delegate_did.to_string(),
+            aud: "did:example:app".to_string(),
+            iat: 10,
+            exp: 1000,
+            nonce: "nonce".to_string(),
+            state: "state".to_string(),
+            delegate_grants: vec![new_grant, revocation_grant],
+            delegate_portable_did: None,
+            session_revocations: vec![SessionRevocation {
+                grant_id: grant_id.to_string(),
+                revocation_grant_id: revocation_grant_id.to_string(),
+            }],
+            authentication_proof: None,
+            response_type: None,
+        }
+    }
+
+    fn refresh_request(
+        delegate_did: &str,
+        owner_did: &str,
+    ) -> crate::connect::types::ConnectRequest {
+        use crate::connect::types::ConnectRequestType;
+        let (mut request, _) = connect_exchange(delegate_did, None, owner_did, "unused");
+        request.request_type = Some(ConnectRequestType::Refresh);
+        request.delegate_did = Some(delegate_did.to_string());
+        request.expected_provider_did = Some(owner_did.to_string());
+        request
+    }
+
+    async fn refresh_manager(
+        fixture: &Fixture,
+        source: Arc<RecordingGrantSource>,
+    ) -> (AuthManager, AgentSession) {
+        fixture.manager.lock().await.unwrap();
+        fixture
+            .add_identity(
+                "did:example:delegate",
+                "Delegate",
+                Some("did:example:owner"),
+                2,
+            )
+            .await;
+        persist_session_binding(
+            fixture.storage.as_ref(),
+            "did:example:owner",
+            Some("did:example:delegate"),
+            Some(vec![
+                RevocationEntry {
+                    grant_id: "old-grant-keep".to_string(),
+                    revocation_grant_id: "old-rev-keep".to_string(),
+                },
+                RevocationEntry {
+                    grant_id: "old-grant-expired".to_string(),
+                    revocation_grant_id: "old-rev-expired".to_string(),
+                },
+            ]),
+        )
+        .await
+        .unwrap();
+        let mut options = manager_options(fixture);
+        options.remote_grant_source = Some(source);
+        options.delegate_key_cleaner = Some(fixture.cleaner.clone());
+        options.clock = Some(Arc::new(Utc::now));
+        let manager = AuthManager::create(options).await.unwrap();
+        let session = manager
+            .connect_headless(HeadlessConnectOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        (manager, session)
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-010
+    async fn refresh_keeps_unexpired_earlier_mappings_and_prunes_expired() {
+        let fixture = fixture_with_vault(true).await;
+        let source = RecordingGrantSource::new(false);
+        let now = Utc::now();
+        source.set_local_grants(vec![
+            connect_grant_entry(
+                "old-grant-keep",
+                "did:example:owner",
+                "did:example:delegate",
+                now + chrono::Duration::hours(1),
+            ),
+            connect_grant_entry(
+                "old-grant-expired",
+                "did:example:owner",
+                "did:example:delegate",
+                now - chrono::Duration::hours(1),
+            ),
+        ]);
+        let (manager, old_session) = refresh_manager(&fixture, source.clone()).await;
+        let request = refresh_request("did:example:delegate", "did:example:owner");
+        let response = refresh_response(
+            "did:example:delegate",
+            "did:example:owner",
+            "new-grant",
+            "new-rev",
+        );
+
+        let pending = manager.begin_refresh().await.unwrap();
+        let new_session = manager
+            .complete_refresh(pending, &request, response)
+            .await
+            .unwrap();
+
+        assert_eq!(new_session.did(), "did:example:owner");
+        assert_eq!(new_session.delegate_did(), Some("did:example:delegate"));
+        assert_ne!(new_session.generation(), old_session.generation());
+        assert!(old_session.ensure_active().await.is_err());
+        let persisted = read_persisted_session(fixture.storage.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            persisted.revocations,
+            vec![
+                RevocationEntry {
+                    grant_id: "new-grant".to_string(),
+                    revocation_grant_id: "new-rev".to_string(),
+                },
+                RevocationEntry {
+                    grant_id: "old-grant-keep".to_string(),
+                    revocation_grant_id: "old-rev-keep".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-010
+    async fn refresh_persist_failure_leaves_the_old_session_unchanged() {
+        let fixture = fixture_with_vault(true).await;
+        fixture.manager.lock().await.unwrap();
+        fixture
+            .add_identity(
+                "did:example:delegate",
+                "Delegate",
+                Some("did:example:owner"),
+                2,
+            )
+            .await;
+        persist_session_binding(
+            fixture.storage.as_ref(),
+            "did:example:owner",
+            Some("did:example:delegate"),
+            Some(vec![RevocationEntry {
+                grant_id: "old-grant".to_string(),
+                revocation_grant_id: "old-rev".to_string(),
+            }]),
+        )
+        .await
+        .unwrap();
+        let fail_session_sets = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let storage = Arc::new(FailingSessionStorage {
+            inner: fixture.storage.clone(),
+            fail_session_sets: fail_session_sets.clone(),
+        });
+        let source = RecordingGrantSource::new(false);
+        let mut options = manager_options(&fixture);
+        options.storage = storage;
+        options.remote_grant_source = Some(source);
+        options.clock = Some(Arc::new(Utc::now));
+        let manager = AuthManager::create(options).await.unwrap();
+        let old_session = manager
+            .connect_headless(HeadlessConnectOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        let persisted_before = read_persisted_session(fixture.storage.as_ref())
+            .await
+            .unwrap();
+        let keys_before = fixture
+            .keys
+            .list(Some(&fixture.tenant))
+            .await
+            .unwrap()
+            .len();
+        let request = refresh_request("did:example:delegate", "did:example:owner");
+        let response = refresh_response(
+            "did:example:delegate",
+            "did:example:owner",
+            "new-grant",
+            "new-rev",
+        );
+        fail_session_sets.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let pending = manager.begin_refresh().await.unwrap();
+        let error = manager
+            .complete_refresh(pending, &request, response)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "AuthStorageFailed");
+        assert!(manager.session().is_some());
+        assert!(old_session.ensure_active().await.is_ok());
+        assert_eq!(
+            read_persisted_session(fixture.storage.as_ref())
+                .await
+                .unwrap(),
+            persisted_before
+        );
+        assert_eq!(
+            fixture
+                .keys
+                .list(Some(&fixture.tenant))
+                .await
+                .unwrap()
+                .len(),
+            keys_before
+        );
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-010
+    async fn refresh_keeps_earlier_mapping_when_grant_is_not_found_locally() {
+        let fixture = fixture_with_vault(true).await;
+        let source = RecordingGrantSource::new(false);
+        let now = Utc::now();
+        source.set_local_grants(vec![connect_grant_entry(
+            "old-grant-expired",
+            "did:example:owner",
+            "did:example:delegate",
+            now - chrono::Duration::hours(1),
+        )]);
+        let (manager, _old_session) = refresh_manager(&fixture, source.clone()).await;
+        let request = refresh_request("did:example:delegate", "did:example:owner");
+        let response = refresh_response(
+            "did:example:delegate",
+            "did:example:owner",
+            "new-grant",
+            "new-rev",
+        );
+
+        let pending = manager.begin_refresh().await.unwrap();
+        manager
+            .complete_refresh(pending, &request, response)
+            .await
+            .unwrap();
+
+        let persisted = read_persisted_session(fixture.storage.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            persisted.revocations,
+            vec![
+                RevocationEntry {
+                    grant_id: "new-grant".to_string(),
+                    revocation_grant_id: "new-rev".to_string(),
+                },
+                RevocationEntry {
+                    grant_id: "old-grant-keep".to_string(),
+                    revocation_grant_id: "old-rev-keep".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-010
+    async fn refresh_failures_leave_the_old_session_and_binding_unchanged() {
+        let cases = [
+            "request_type",
+            "request_delegate",
+            "response_provider",
+            "invalid_grants",
+            "import_failure",
+        ];
+        for case in cases {
+            let fixture = fixture_with_vault(true).await;
+            let source = RecordingGrantSource::new(case == "import_failure");
+            let (manager, old_session) = refresh_manager(&fixture, source).await;
+            let persisted_before = read_persisted_session(fixture.storage.as_ref())
+                .await
+                .unwrap();
+            let mut request = refresh_request("did:example:delegate", "did:example:owner");
+            let mut response = refresh_response(
+                "did:example:delegate",
+                "did:example:owner",
+                "new-grant",
+                "new-rev",
+            );
+            match case {
+                "request_type" => request.request_type = None,
+                "request_delegate" => request.delegate_did = Some("did:example:other".to_string()),
+                "response_provider" => response.provider_did = "did:example:other".to_string(),
+                "invalid_grants" => {
+                    response.delegate_grants = vec![connect_grant_value(
+                        "new-grant",
+                        "did:example:owner",
+                        "did:example:delegate",
+                        Utc::now() + chrono::Duration::hours(1),
+                    )];
+                    response.session_revocations.clear();
+                    // Replace with write scope outside the requested read scope.
+                    response.delegate_grants = vec![connect_grant_value_with_scope(
+                        "new-grant",
+                        "did:example:owner",
+                        "did:example:delegate",
+                        Utc::now() + chrono::Duration::hours(1),
+                        dwn_rs_core::permissions::PermissionScope::Records(
+                            dwn_rs_core::permissions::RecordsScope {
+                                method: dwn_rs_core::permissions::RecordsMethod::Write,
+                                module: "https://example.com/notes".to_string(),
+                                selector: None,
+                            },
+                        ),
+                    )];
+                }
+                _ => {}
+            }
+            let pending = manager.begin_refresh().await.unwrap();
+            let error = manager
+                .complete_refresh(pending, &request, response)
+                .await
+                .unwrap_err();
+            match case {
+                "invalid_grants" => assert_eq!(error.code(), "ConnectGrantScopeNotRequested"),
+                "import_failure" => assert_eq!(error.code(), "TestImportFailed"),
+                _ => assert_eq!(error.code(), "AuthManagerConnectInvalid"),
+            }
+            assert_eq!(
+                read_persisted_session(fixture.storage.as_ref())
+                    .await
+                    .unwrap(),
+                persisted_before,
+                "case {case}"
+            );
+            assert!(manager.session().is_some(), "case {case}");
+            assert!(old_session.ensure_active().await.is_ok(), "case {case}");
+        }
+    }
+
+    fn connect_delegate_portable(seed: u8) -> (String, crate::connect::types::SealedDelegateDid) {
+        use crate::connect::types::SealedDelegateDid;
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let public = base64url.encode(signing.verifying_key().as_bytes());
+        let private = base64url.encode(signing.as_bytes());
+        let public_jwk = json!({
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "x": public,
+            "alg": "EdDSA"
+        });
+        let encoded = base64url.encode(serde_json::to_vec(&public_jwk).unwrap());
+        let did = format!("did:jwk:{encoded}");
+        let document = json!({
+            "@context": ["https://www.w3.org/ns/did/v1"],
+            "id": did,
+            "verificationMethod": [{
+                "id": format!("{did}#0"),
+                "type": "JsonWebKey",
+                "controller": did,
+                "publicKeyJwk": public_jwk
+            }],
+            "authentication": [format!("{did}#0")],
+            "assertionMethod": [format!("{did}#0")],
+            "keyAgreement": [format!("{did}#0")],
+            "capabilityInvocation": [format!("{did}#0")],
+            "capabilityDelegation": [format!("{did}#0")]
+        });
+        let private_jwk = json!({
+            "kty": "OKP",
+            "crv": "Ed25519",
+            "x": public,
+            "d": private
+        });
+        let sealed =
+            SealedDelegateDid::new(did.clone(), document, json!({}), Some(vec![private_jwk]))
+                .unwrap();
+        (did, sealed)
+    }
+
+    fn connect_exchange(
+        delegate_did: &str,
+        portable: Option<crate::connect::types::SealedDelegateDid>,
+        owner: &str,
+        grant_id: &str,
+    ) -> (
+        crate::connect::types::ConnectRequest,
+        crate::connect::types::ConnectResponse,
+    ) {
+        use crate::connect::types::{
+            ConnectPermissionRequest, ConnectRequest, ConnectResponse, ReplyDescriptor,
+            X25519PublicJwk,
+        };
+        let scope = serde_json::from_value(json!({
+            "interface": "Records",
+            "method": "Read",
+            "module": "https://example.com/notes"
+        }))
+        .unwrap();
+        let request = ConnectRequest {
+            client_did: "did:example:app".to_string(),
+            app_name: "Test App".to_string(),
+            app_icon: None,
+            application_id: None,
+            client_metadata: None,
+            authentication: None,
+            permission_requests: vec![ConnectPermissionRequest {
+                module_definition: connect_definition(),
+                permission_scopes: vec![scope],
+            }],
+            requested_session_ttl_seconds: None,
+            delegate_did: None,
+            request_type: None,
+            expected_provider_did: None,
+            supported_did_methods: vec!["did:jwk".to_string()],
+            nonce: "nonce".to_string(),
+            state: "state".to_string(),
+            response_key: X25519PublicJwk::from_bytes([1u8; 32]),
+            reply: ReplyDescriptor::PostMessage,
+        };
+        let response = ConnectResponse {
+            provider_did: owner.to_string(),
+            delegate_did: delegate_did.to_string(),
+            aud: "did:example:app".to_string(),
+            iat: 10,
+            exp: 1000,
+            nonce: "nonce".to_string(),
+            state: "state".to_string(),
+            delegate_grants: vec![connect_grant_value(
+                grant_id,
+                owner,
+                delegate_did,
+                Utc::now() + chrono::Duration::hours(1),
+            )],
+            delegate_portable_did: portable,
+            session_revocations: Vec::new(),
+            authentication_proof: None,
+            response_type: None,
+        };
+        (request, response)
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-008
+    async fn complete_connect_installs_delegated_session_and_persists_binding() {
+        let fixture = fixture_with_vault(true).await;
+        fixture.vault.lock().await.unwrap();
+        let source = RecordingGrantSource::new(false);
+        let mut options = manager_options(&fixture);
+        options.remote_grant_source = Some(source.clone());
+        options.delegate_key_cleaner = Some(fixture.cleaner.clone());
+        let manager = AuthManager::create(options).await.unwrap();
+        let (delegate_did, portable) = connect_delegate_portable(21);
+        let (request, response) = connect_exchange(
+            &delegate_did,
+            Some(portable),
+            "did:example:owner",
+            "grant-1",
+        );
+
+        let pending = manager.begin_connect().unwrap();
+        let session = manager
+            .complete_connect(
+                pending,
+                &request,
+                response,
+                CompleteConnectOptions::with_password(PASSWORD),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(session.did(), "did:example:owner");
+        assert_eq!(session.delegate_did(), Some(delegate_did.as_str()));
+        assert_eq!(manager.state(), AuthState::Connected);
+        let persisted = read_persisted_session(fixture.storage.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.connected_did, "did:example:owner");
+        assert_eq!(
+            persisted.delegate_did.as_deref(),
+            Some(delegate_did.as_str())
+        );
+        assert_eq!(lock_unpoisoned(&source.imports).len(), 1);
+        assert!(fixture
+            .manager
+            .identity_discovery
+            .get(&fixture.tenant, &delegate_did)
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-008
+    async fn complete_connect_invalidated_by_lock_changes_nothing() {
+        let fixture = fixture_with_vault(true).await;
+        let source = RecordingGrantSource::new(false);
+        let mut options = manager_options(&fixture);
+        options.remote_grant_source = Some(source.clone());
+        let manager = AuthManager::create(options).await.unwrap();
+        let (delegate_did, portable) = connect_delegate_portable(22);
+        let (request, response) = connect_exchange(
+            &delegate_did,
+            Some(portable),
+            "did:example:owner",
+            "grant-1",
+        );
+
+        let pending = manager.begin_connect().unwrap();
+        manager.lock().await.unwrap();
+        let error = manager
+            .complete_connect(
+                pending,
+                &request,
+                response,
+                CompleteConnectOptions::with_password(PASSWORD),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "AuthManagerConnectionInvalidated");
+        assert!(manager.session().is_none());
+        assert!(fixture
+            .storage
+            .get(STORAGE_KEY_SESSION)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(fixture
+            .identities
+            .list(Some(&fixture.tenant))
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    // Covers: DWN-AUTH-006
+    async fn complete_connect_import_failure_removes_first_connect_identity_and_keys() {
+        let fixture = fixture_with_vault(true).await;
+        let source = RecordingGrantSource::new(true);
+        let mut options = manager_options(&fixture);
+        options.remote_grant_source = Some(source);
+        let manager = AuthManager::create(options).await.unwrap();
+        let (delegate_did, portable) = connect_delegate_portable(23);
+        let (request, response) = connect_exchange(
+            &delegate_did,
+            Some(portable),
+            "did:example:owner",
+            "grant-1",
+        );
+
+        let pending = manager.begin_connect().unwrap();
+        let error = manager
+            .complete_connect(
+                pending,
+                &request,
+                response,
+                CompleteConnectOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "TestImportFailed");
+        assert!(manager.session().is_none());
+        assert!(fixture
+            .identities
+            .list(Some(&fixture.tenant))
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(fixture
+            .keys
+            .list(Some(&fixture.tenant))
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(fixture
+            .storage
+            .get(STORAGE_KEY_SESSION)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-011
+    async fn complete_connect_replacing_delegate_journals_revocations_and_clears_keys() {
+        let fixture = fixture_with_vault(true).await;
+        fixture
+            .add_identity(
+                "did:example:old-delegate",
+                "Old Delegate",
+                Some("did:example:owner"),
+                24,
+            )
+            .await;
+        persist_session_binding(
+            fixture.storage.as_ref(),
+            "did:example:owner",
+            Some("did:example:old-delegate"),
+            Some(vec![RevocationEntry {
+                grant_id: "old-grant".to_string(),
+                revocation_grant_id: "old-revocation".to_string(),
+            }]),
+        )
+        .await
+        .unwrap();
+        let source = RecordingGrantSource::new(false);
+        let mut options = manager_options(&fixture);
+        options.remote_grant_source = Some(source);
+        options.delegate_key_cleaner = Some(fixture.cleaner.clone());
+        let manager = AuthManager::create(options).await.unwrap();
+        let (delegate_did, portable) = connect_delegate_portable(25);
+        let (request, response) = connect_exchange(
+            &delegate_did,
+            Some(portable),
+            "did:example:owner",
+            "grant-1",
+        );
+
+        let pending = manager.begin_connect().unwrap();
+        manager
+            .complete_connect(
+                pending,
+                &request,
+                response,
+                CompleteConnectOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        assert!(fixture
+            .cleaner
+            .cleared()
+            .contains(&"did:example:old-delegate".to_string()));
+        let entries = read_revocation_retry_entries(fixture.storage.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].delegate_did, "did:example:old-delegate");
+        assert_eq!(entries[0].revocations[0].grant_id, "old-grant");
+        let persisted = read_persisted_session(fixture.storage.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            persisted.delegate_did.as_deref(),
+            Some(delegate_did.as_str())
+        );
+    }
+
+    #[derive(Default)]
+    struct GrantBackend {
+        owner: Mutex<Vec<crate::permissions::DataEncodedRecord>>,
+        delegate: Mutex<Vec<crate::permissions::DataEncodedRecord>>,
+        revoked_local: Mutex<BTreeSet<String>>,
+        revoked_remote: Mutex<BTreeSet<String>>,
+        remote_grants_missing: Mutex<bool>,
+        fail_remote: Mutex<bool>,
+        remote_started: Mutex<Option<Arc<Notify>>>,
+        remote_release: Mutex<Option<Arc<Notify>>>,
+    }
+
+    impl crate::permissions::PermissionRecordBackend for GrantBackend {
+        fn query<'a>(
+            &'a self,
+            request: crate::permissions::PermissionQuery,
+        ) -> crate::permissions::PermissionFuture<'a, Vec<crate::permissions::DataEncodedRecord>>
+        {
+            let target = request.target.clone();
+            let remote = request.remote;
+            let fail_remote = *lock_unpoisoned(&self.fail_remote) && remote;
+            let remote_grants_missing = remote && *lock_unpoisoned(&self.remote_grants_missing);
+            let started = lock_unpoisoned(&self.remote_started).clone();
+            let release = lock_unpoisoned(&self.remote_release).clone();
+            Box::pin(async move {
+                if remote {
+                    if let Some(started) = started {
+                        started.notify_one();
+                    }
+                    if let Some(release) = release {
+                        release.notified().await;
+                    }
+                }
+                if fail_remote {
+                    return Err(crate::permissions::PermissionsError::ReadFailed {
+                        operation: "remote check",
+                        code: 500,
+                        detail: "remote failure".to_string(),
+                    });
+                }
+                if remote_grants_missing {
+                    return Ok(Vec::new());
+                }
+                let source = if target == "did:example:owner" {
+                    &self.owner
+                } else {
+                    &self.delegate
+                };
+                Ok(lock_unpoisoned(source).clone())
+            })
+        }
+
+        fn read<'a>(
+            &'a self,
+            request: crate::permissions::PermissionRecordRead,
+        ) -> crate::permissions::PermissionFuture<'a, Option<crate::permissions::DataEncodedRecord>>
+        {
+            let remote = request.remote;
+            let fail_remote = remote && *lock_unpoisoned(&self.fail_remote);
+            let revoked = if remote {
+                self.revoked_remote.lock().unwrap()
+            } else {
+                self.revoked_local.lock().unwrap()
+            }
+            .clone();
+            let started = lock_unpoisoned(&self.remote_started).clone();
+            let release = lock_unpoisoned(&self.remote_release).clone();
+            let parent = request.filter.parent_id.clone();
+            Box::pin(async move {
+                if remote {
+                    if let Some(started) = started {
+                        started.notify_one();
+                    }
+                    if let Some(release) = release {
+                        release.notified().await;
+                    }
+                }
+                if fail_remote {
+                    return Err(crate::permissions::PermissionsError::ReadFailed {
+                        operation: "remote revocation check",
+                        code: 500,
+                        detail: "remote failure".to_string(),
+                    });
+                }
+                if parent.is_some_and(|id| revoked.contains(&id)) {
+                    Ok(Some(crate::permissions::DataEncodedRecord {
+                        record_id: "revocation".to_string(),
+                        message: json!({}),
+                    }))
+                } else {
+                    Ok(None)
+                }
+            })
+        }
+
+        fn write<'a>(
+            &'a self,
+            _request: crate::permissions::PermissionWrite,
+        ) -> crate::permissions::PermissionFuture<'a, crate::permissions::PermissionWriteOutcome>
+        {
+            Box::pin(async {
+                Err(crate::permissions::PermissionsError::Backend {
+                    operation: "write",
+                    detail: "read-only test backend".to_string(),
+                })
+            })
+        }
+    }
+
+    fn status_grant_value(
+        id: &str,
+        created_at: chrono::DateTime<Utc>,
+        expires: chrono::DateTime<Utc>,
+    ) -> serde_json::Value {
+        use dwn_rs_core::permissions::{
+            ConnectSessionMetadata, ConnectSessionTransport, PermissionScope, RecordsMethod,
+            RecordsScope,
+        };
+        connect_grant_value_full(
+            id,
+            "did:example:owner",
+            "did:example:delegate",
+            expires,
+            PermissionScope::Records(RecordsScope {
+                method: RecordsMethod::Read,
+                module: "https://example.com/notes".to_string(),
+                selector: None,
+            }),
+            Some(ConnectSessionMetadata {
+                id: "session-1".to_string(),
+                application_id: None,
+                app_name: Some("Test App".to_string()),
+                app_icon: None,
+                origin: None,
+                user_agent: None,
+                platform: None,
+                language: None,
+                languages: None,
+                timezone: None,
+                transport: Some(ConnectSessionTransport::PostMessage),
+                created_at,
+                expires_at: expires,
+            }),
+        )
+    }
+
+    fn status_record(value: serde_json::Value, id: &str) -> crate::permissions::DataEncodedRecord {
+        crate::permissions::DataEncodedRecord {
+            record_id: id.to_string(),
+            message: value,
+        }
+    }
+
+    struct ConnectionFixture {
+        fixture: Fixture,
+        manager: AuthManager,
+        session: AgentSession,
+        backend: Arc<GrantBackend>,
+        sync: Arc<crate::session::MemorySessionSyncControl>,
+    }
+
+    async fn connection_fixture(
+        now: chrono::DateTime<Utc>,
+        grant_created: chrono::DateTime<Utc>,
+        grant_expires: chrono::DateTime<Utc>,
+        with_sync: bool,
+    ) -> ConnectionFixture {
+        let fixture = fixture_with_vault(true).await;
+        let backend = Arc::new(GrantBackend::default());
+        let grant_id = "grant-status";
+        let record = status_record(
+            status_grant_value(grant_id, grant_created, grant_expires),
+            grant_id,
+        );
+        lock_unpoisoned(&backend.owner).push(record.clone());
+        lock_unpoisoned(&backend.delegate).push(record);
+        let permissions = Arc::new(crate::permissions::PermissionsApi::new(backend.clone()));
+        let sync = Arc::new(crate::session::MemorySessionSyncControl::new());
+        let sync_control: Option<Arc<dyn crate::session::SessionSyncControl>> =
+            with_sync.then(|| sync.clone() as Arc<dyn crate::session::SessionSyncControl>);
+        let runtime = SessionRuntime {
+            permissions: Some(permissions.clone()),
+            sync: sync_control,
+            ..Default::default()
+        };
+        fixture.manager.lock().await.unwrap();
+        fixture
+            .add_identity(
+                "did:example:delegate",
+                "Delegate",
+                Some("did:example:owner"),
+                2,
+            )
+            .await;
+        persist_session_binding(
+            fixture.storage.as_ref(),
+            "did:example:owner",
+            Some("did:example:delegate"),
+            Some(vec![]),
+        )
+        .await
+        .unwrap();
+        let mut options = manager_options(&fixture);
+        options.delegate_key_cleaner = Some(fixture.cleaner.clone());
+        options.remote_grant_source = Some(RecordingGrantSource::new(false));
+        options.clock = Some(Arc::new(move || now));
+        options.session_runtime = runtime;
+        let manager = AuthManager::create(options).await.unwrap();
+        let session = manager
+            .connect_headless(HeadlessConnectOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        let binding = session.sync_binding();
+        let _ = sync.register(binding.clone());
+        ConnectionFixture {
+            fixture,
+            manager,
+            session,
+            backend,
+            sync,
+        }
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-009
+    async fn check_connection_reports_expired_once_parks_and_clears_caches() {
+        let now = Utc::now();
+        let fixture = connection_fixture(
+            now,
+            now - chrono::Duration::hours(2),
+            now - chrono::Duration::hours(1),
+            true,
+        )
+        .await;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let _subscription = fixture
+            .manager
+            .on(move |event| captured.lock().unwrap().push(event.clone()));
+
+        let first = fixture
+            .manager
+            .check_connection(ConnectionCheckOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(first.status.state, ConnectionState::Expired);
+        assert!(first.parked);
+        assert!(!first.parking_pending);
+        assert!(first.reported);
+        assert!(
+            fixture
+                .sync
+                .state(&fixture.session.sync_binding())
+                .unwrap()
+                .unwrap()
+                .parked
+        );
+        assert!(fixture
+            .fixture
+            .cleaner
+            .cleared()
+            .contains(&"did:example:delegate".to_string()));
+        let second = fixture
+            .manager
+            .check_connection(ConnectionCheckOptions::default())
+            .await
+            .unwrap();
+        assert!(!second.reported);
+        let status_events = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| matches!(event, AuthEvent::ConnectionStatus { .. }))
+            .count();
+        assert_eq!(status_events, 1);
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-009
+    async fn check_connection_without_sync_control_reports_parking_pending() {
+        let now = Utc::now();
+        let fixture = connection_fixture(
+            now,
+            now - chrono::Duration::hours(2),
+            now - chrono::Duration::hours(1),
+            false,
+        )
+        .await;
+        let result = fixture
+            .manager
+            .check_connection(ConnectionCheckOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(result.status.state, ConnectionState::Expired);
+        assert!(!result.parked);
+        assert!(result.parking_pending);
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-009
+    async fn check_connection_reports_remote_revocation_and_failed_remote_changes_nothing() {
+        let now = Utc::now();
+        let fixture = connection_fixture(
+            now,
+            now - chrono::Duration::hours(1),
+            now + chrono::Duration::hours(1),
+            true,
+        )
+        .await;
+        let local = fixture
+            .manager
+            .check_connection(ConnectionCheckOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(local.status.state, ConnectionState::Active);
+
+        lock_unpoisoned(&fixture.backend.revoked_remote).insert("grant-status".to_string());
+        let remote = fixture
+            .manager
+            .check_connection(ConnectionCheckOptions {
+                expiring_soon_threshold_seconds: None,
+                check_remote_revoked: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(remote.status.state, ConnectionState::Revoked);
+        assert!(remote.parked);
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let _subscription = fixture
+            .manager
+            .on(move |event| captured.lock().unwrap().push(event.clone()));
+        *lock_unpoisoned(&fixture.backend.fail_remote) = true;
+        let error = fixture
+            .manager
+            .check_connection(ConnectionCheckOptions {
+                expiring_soon_threshold_seconds: None,
+                check_remote_revoked: true,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "PermissionsReadFailed");
+        assert!(events.lock().unwrap().is_empty());
+
+        let local_after = fixture
+            .manager
+            .check_connection(ConnectionCheckOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(local_after.status.state, ConnectionState::Revoked);
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-009
+    async fn check_connection_sees_local_revocation_with_remote_check_enabled() {
+        let now = Utc::now();
+        let fixture = connection_fixture(
+            now,
+            now - chrono::Duration::hours(1),
+            now + chrono::Duration::hours(1),
+            true,
+        )
+        .await;
+        lock_unpoisoned(&fixture.backend.revoked_local).insert("grant-status".to_string());
+        let check = fixture
+            .manager
+            .check_connection(ConnectionCheckOptions {
+                expiring_soon_threshold_seconds: None,
+                check_remote_revoked: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(check.status.state, ConnectionState::Revoked);
+        assert!(check.parked);
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-009
+    async fn check_connection_ignores_grants_absent_from_the_remote_list() {
+        let now = Utc::now();
+        let fixture = connection_fixture(
+            now,
+            now - chrono::Duration::hours(1),
+            now + chrono::Duration::hours(1),
+            true,
+        )
+        .await;
+        *lock_unpoisoned(&fixture.backend.remote_grants_missing) = true;
+        let check = fixture
+            .manager
+            .check_connection(ConnectionCheckOptions {
+                expiring_soon_threshold_seconds: None,
+                check_remote_revoked: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(check.status.state, ConnectionState::Active);
+        assert!(!check.parked);
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-009
+    async fn check_connection_remembers_confirmed_remote_revocation() {
+        let now = Utc::now();
+        let fixture = connection_fixture(
+            now,
+            now - chrono::Duration::hours(1),
+            now + chrono::Duration::hours(1),
+            true,
+        )
+        .await;
+        lock_unpoisoned(&fixture.backend.revoked_remote).insert("grant-status".to_string());
+        let remote = fixture
+            .manager
+            .check_connection(ConnectionCheckOptions {
+                expiring_soon_threshold_seconds: None,
+                check_remote_revoked: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(remote.status.state, ConnectionState::Revoked);
+        assert!(remote.parked);
+
+        let local = fixture
+            .manager
+            .check_connection(ConnectionCheckOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(local.status.state, ConnectionState::Revoked);
+        assert!(!local.reported);
+    }
+
+    type TestSyncFuture<'a> =
+        std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), SessionError>> + Send + 'a>>;
+
+    struct ParkFailsSync;
+
+    impl crate::session::SessionSyncControl for ParkFailsSync {
+        fn stop<'a>(&'a self, _binding: crate::session::SessionSyncBinding) -> TestSyncFuture<'a> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn park<'a>(&'a self, _binding: crate::session::SessionSyncBinding) -> TestSyncFuture<'a> {
+            Box::pin(async {
+                Err(SessionError::Sync {
+                    operation: "park",
+                    detail: "park failed".to_string(),
+                })
+            })
+        }
+
+        fn resume<'a>(
+            &'a self,
+            _binding: crate::session::SessionSyncBinding,
+        ) -> TestSyncFuture<'a> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn refresh_registration<'a>(
+            &'a self,
+            _binding: crate::session::SessionSyncBinding,
+        ) -> TestSyncFuture<'a> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct FailingStopSync;
+
+    impl crate::session::SessionSyncControl for FailingStopSync {
+        fn stop<'a>(&'a self, _binding: crate::session::SessionSyncBinding) -> TestSyncFuture<'a> {
+            Box::pin(async {
+                Err(SessionError::Sync {
+                    operation: "stop sync",
+                    detail: "stop failed".to_string(),
+                })
+            })
+        }
+
+        fn park<'a>(&'a self, _binding: crate::session::SessionSyncBinding) -> TestSyncFuture<'a> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn resume<'a>(
+            &'a self,
+            _binding: crate::session::SessionSyncBinding,
+        ) -> TestSyncFuture<'a> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn refresh_registration<'a>(
+            &'a self,
+            _binding: crate::session::SessionSyncBinding,
+        ) -> TestSyncFuture<'a> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-009
+    async fn check_connection_clears_caches_and_reports_when_parking_fails() {
+        let now = Utc::now();
+        let fixture = fixture_with_vault(true).await;
+        let backend = Arc::new(GrantBackend::default());
+        let record = status_record(
+            status_grant_value(
+                "grant-status",
+                now - chrono::Duration::hours(2),
+                now - chrono::Duration::hours(1),
+            ),
+            "grant-status",
+        );
+        lock_unpoisoned(&backend.owner).push(record.clone());
+        lock_unpoisoned(&backend.delegate).push(record);
+        let permissions = Arc::new(crate::permissions::PermissionsApi::new(backend));
+        let runtime = SessionRuntime {
+            permissions: Some(permissions),
+            sync: Some(Arc::new(ParkFailsSync)),
+            ..Default::default()
+        };
+        fixture.manager.lock().await.unwrap();
+        fixture
+            .add_identity(
+                "did:example:delegate",
+                "Delegate",
+                Some("did:example:owner"),
+                2,
+            )
+            .await;
+        persist_session_binding(
+            fixture.storage.as_ref(),
+            "did:example:owner",
+            Some("did:example:delegate"),
+            Some(vec![]),
+        )
+        .await
+        .unwrap();
+        let mut options = manager_options(&fixture);
+        options.delegate_key_cleaner = Some(fixture.cleaner.clone());
+        options.remote_grant_source = Some(RecordingGrantSource::new(false));
+        options.clock = Some(Arc::new(move || now));
+        options.session_runtime = runtime;
+        let manager = AuthManager::create(options).await.unwrap();
+        manager
+            .connect_headless(HeadlessConnectOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let _subscription = manager.on(move |event| captured.lock().unwrap().push(event.clone()));
+
+        let error = manager
+            .check_connection(ConnectionCheckOptions::default())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "AgentSessionSyncFailed");
+        assert!(fixture
+            .cleaner
+            .cleared()
+            .contains(&"did:example:delegate".to_string()));
+        assert!(manager.session().is_some());
+        let status_events = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|event| matches!(event, AuthEvent::ConnectionStatus { .. }))
+            .count();
+        assert_eq!(status_events, 1);
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-009
+    async fn check_connection_race_with_refresh_does_not_park_new_session() {
+        let now = Utc::now();
+        let fixture = connection_fixture(
+            now,
+            now - chrono::Duration::hours(1),
+            now + chrono::Duration::hours(1),
+            true,
+        )
+        .await;
+        lock_unpoisoned(&fixture.backend.revoked_remote).insert("grant-status".to_string());
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        *lock_unpoisoned(&fixture.backend.remote_started) = Some(started.clone());
+        *lock_unpoisoned(&fixture.backend.remote_release) = Some(release.clone());
+        let (request, response) = (
+            refresh_request("did:example:delegate", "did:example:owner"),
+            refresh_response(
+                "did:example:delegate",
+                "did:example:owner",
+                "new-grant",
+                "new-rev",
+            ),
+        );
+        let manager = &fixture.manager;
+        let check = manager.check_connection(ConnectionCheckOptions {
+            expiring_soon_threshold_seconds: None,
+            check_remote_revoked: true,
+        });
+        let refresh = async {
+            started.notified().await;
+            let pending = manager.begin_refresh().await.unwrap();
+            let new_session = manager
+                .complete_refresh(pending, &request, response)
+                .await
+                .unwrap();
+            release.notify_one();
+            new_session
+        };
+        let (check_result, new_session) = tokio::join!(check, refresh);
+        let check_result = check_result.unwrap();
+        assert_eq!(check_result.status.state, ConnectionState::Revoked);
+        assert!(!check_result.parked);
+        assert!(!check_result.reported);
+        let binding = new_session.sync_binding();
+        let _ = fixture.sync.register(binding.clone());
+        assert!(!fixture.sync.is_parked(&binding).unwrap());
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-010
+    async fn refresh_keeps_new_session_active_when_old_sync_stop_fails() {
+        let fixture = fixture_with_vault(true).await;
+        fixture.manager.lock().await.unwrap();
+        fixture
+            .add_identity(
+                "did:example:delegate",
+                "Delegate",
+                Some("did:example:owner"),
+                2,
+            )
+            .await;
+        persist_session_binding(
+            fixture.storage.as_ref(),
+            "did:example:owner",
+            Some("did:example:delegate"),
+            Some(vec![RevocationEntry {
+                grant_id: "old-grant".to_string(),
+                revocation_grant_id: "old-rev".to_string(),
+            }]),
+        )
+        .await
+        .unwrap();
+        let source = RecordingGrantSource::new(false);
+        let mut options = manager_options(&fixture);
+        options.remote_grant_source = Some(source);
+        options.clock = Some(Arc::new(Utc::now));
+        options.session_runtime.sync = Some(Arc::new(FailingStopSync));
+        let manager = AuthManager::create(options).await.unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let _subscription = manager.on(move |event| captured.lock().unwrap().push(event.clone()));
+        let old_session = manager
+            .connect_headless(HeadlessConnectOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        let request = refresh_request("did:example:delegate", "did:example:owner");
+        let response = refresh_response(
+            "did:example:delegate",
+            "did:example:owner",
+            "new-grant",
+            "new-rev",
+        );
+
+        let pending = manager.begin_refresh().await.unwrap();
+        let new_session = manager
+            .complete_refresh(pending, &request, response)
+            .await
+            .unwrap();
+
+        assert_eq!(manager.state(), AuthState::Connected);
+        assert!(new_session.ensure_active().await.is_ok());
+        assert!(old_session.ensure_active().await.is_err());
+        assert!(events.lock().unwrap().iter().any(|event| matches!(
+            event,
+            AuthEvent::SessionCleanupFailed { error }
+                if error.code() == "AgentSessionSyncFailed"
+        )));
+        let persisted = read_persisted_session(fixture.storage.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            persisted.delegate_did.as_deref(),
+            Some("did:example:delegate")
+        );
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-008
+    async fn complete_connect_keeps_identity_and_session_when_old_sync_stop_fails() {
+        let fixture = fixture_with_vault(true).await;
+        fixture
+            .add_identity("did:example:owner", "Owner", None, 1)
+            .await;
+        fixture.manager.lock().await.unwrap();
+        let source = RecordingGrantSource::new(false);
+        let mut options = manager_options(&fixture);
+        options.remote_grant_source = Some(source);
+        options.session_runtime.sync = Some(Arc::new(FailingStopSync));
+        let manager = AuthManager::create(options).await.unwrap();
+        let old_session = manager
+            .connect_headless(HeadlessConnectOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        let (delegate_did, portable) = connect_delegate_portable(33);
+        let (request, response) = connect_exchange(
+            &delegate_did,
+            Some(portable),
+            "did:example:owner",
+            "grant-1",
+        );
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let _subscription = manager.on(move |event| captured.lock().unwrap().push(event.clone()));
+
+        let pending = manager.begin_connect().unwrap();
+        let session = manager
+            .complete_connect(
+                pending,
+                &request,
+                response,
+                CompleteConnectOptions::with_password(PASSWORD),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(session.did(), "did:example:owner");
+        assert_eq!(session.delegate_did(), Some(delegate_did.as_str()));
+        assert_eq!(manager.state(), AuthState::Connected);
+        assert!(session.ensure_active().await.is_ok());
+        assert!(old_session.ensure_active().await.is_err());
+        assert!(events.lock().unwrap().iter().any(|event| matches!(
+            event,
+            AuthEvent::SessionCleanupFailed { error }
+                if error.code() == "AgentSessionSyncFailed"
+        )));
+        assert!(fixture
+            .manager
+            .identity_discovery
+            .get(&fixture.tenant, &delegate_did)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(!fixture
+            .keys
+            .list(Some(&fixture.tenant))
+            .await
+            .unwrap()
+            .is_empty());
+        let persisted = read_persisted_session(fixture.storage.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            persisted.delegate_did.as_deref(),
+            Some(delegate_did.as_str())
+        );
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-011
+    async fn failed_delegate_replacement_restores_binding_and_journal() {
+        let fixture = fixture_with_vault(true).await;
+        fixture
+            .add_identity(
+                "did:example:old-delegate",
+                "Old Delegate",
+                Some("did:example:owner"),
+                41,
+            )
+            .await;
+        persist_session_binding(
+            fixture.storage.as_ref(),
+            "did:example:owner",
+            Some("did:example:old-delegate"),
+            Some(vec![RevocationEntry {
+                grant_id: "old-grant".to_string(),
+                revocation_grant_id: "old-rev".to_string(),
+            }]),
+        )
+        .await
+        .unwrap();
+        fixture.manager.lock().await.unwrap();
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let storage = Arc::new(GatedStorage {
+            inner: fixture.storage.clone(),
+            gate_armed: std::sync::atomic::AtomicBool::new(true),
+            started: started.clone(),
+            release: release.clone(),
+        });
+        let source = RecordingGrantSource::new(false);
+        let mut options = manager_options(&fixture);
+        options.storage = storage;
+        options.remote_grant_source = Some(source);
+        let manager = AuthManager::create(options).await.unwrap();
+        let (delegate_did, portable) = connect_delegate_portable(43);
+        let (request, response) = connect_exchange(
+            &delegate_did,
+            Some(portable),
+            "did:example:owner",
+            "grant-1",
+        );
+        let pending = manager.begin_connect().unwrap();
+        let mut complete = Box::pin(manager.complete_connect(
+            pending,
+            &request,
+            response,
+            CompleteConnectOptions::with_password(PASSWORD),
+        ));
+        tokio::select! {
+            _ = &mut complete => panic!("connect completed before the binding write"),
+            _ = started.notified() => {}
+        }
+        manager.invalidate_connection_attempts();
+        release.notify_one();
+        let error = complete.await.unwrap_err();
+        assert_eq!(error.code(), "AuthManagerConnectionInvalidated");
+
+        let persisted = read_persisted_session(fixture.storage.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            persisted.delegate_did.as_deref(),
+            Some("did:example:old-delegate")
+        );
+        assert!(read_revocation_retry_entries(fixture.storage.as_ref())
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(manager
+            .identity_discovery
+            .get(&fixture.tenant, &delegate_did)
+            .await
+            .unwrap()
+            .is_none());
+
+        manager.lock().await.unwrap();
+        let outcome = manager
+            .restore_session(RestoreSessionOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        assert_eq!(outcome.status, RestoreStatus::Restored);
+        assert_eq!(
+            outcome.session.unwrap().delegate_did(),
+            Some("did:example:old-delegate")
+        );
+    }
+
+    struct RollbackFailingStorage {
+        inner: Arc<MemoryStorage>,
+        gate_armed: std::sync::atomic::AtomicBool,
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl StorageAdapter for RollbackFailingStorage {
+        fn get<'a>(&'a self, key: &'a str) -> StorageFuture<'a, Option<String>> {
+            self.inner.get(key)
+        }
+
+        fn set<'a>(&'a self, key: &'a str, value: &'a str) -> StorageFuture<'a, ()> {
+            if key == STORAGE_KEY_SESSION
+                && self
+                    .gate_armed
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                let started = self.started.clone();
+                let release = self.release.clone();
+                let inner = self.inner.clone();
+                let key = key.to_string();
+                let value = value.to_string();
+                return Box::pin(async move {
+                    started.notify_one();
+                    release.notified().await;
+                    inner.set(&key, &value).await
+                });
+            }
+            self.inner.set(key, value)
+        }
+
+        fn remove<'a>(&'a self, key: &'a str) -> StorageFuture<'a, ()> {
+            if key == STORAGE_KEY_SESSION {
+                return Box::pin(async { Err(StorageError::failed("injected rollback failure")) });
+            }
+            self.inner.remove(key)
+        }
+
+        fn clear(&self) -> StorageFuture<'_, ()> {
+            self.inner.clear()
+        }
+
+        fn close(&self) -> StorageFuture<'_, ()> {
+            self.inner.close()
+        }
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-008
+    async fn failed_first_connect_removes_identity_keys_and_binding() {
+        let fixture = fixture_with_vault(true).await;
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let storage = Arc::new(GatedStorage {
+            inner: fixture.storage.clone(),
+            gate_armed: std::sync::atomic::AtomicBool::new(true),
+            started: started.clone(),
+            release: release.clone(),
+        });
+        let mut options = manager_options(&fixture);
+        options.storage = storage;
+        options.remote_grant_source = Some(RecordingGrantSource::new(false));
+        let manager = AuthManager::create(options).await.unwrap();
+        let (delegate_did, portable) = connect_delegate_portable(37);
+        let (request, response) = connect_exchange(
+            &delegate_did,
+            Some(portable),
+            "did:example:owner",
+            "grant-1",
+        );
+        let pending = manager.begin_connect().unwrap();
+        let mut complete = Box::pin(manager.complete_connect(
+            pending,
+            &request,
+            response,
+            CompleteConnectOptions::with_password(PASSWORD),
+        ));
+        tokio::select! {
+            _ = &mut complete => panic!("connect completed before the binding write"),
+            _ = started.notified() => {}
+        }
+        manager.invalidate_connection_attempts();
+        release.notify_one();
+        let error = complete.await.unwrap_err();
+        assert_eq!(error.code(), "AuthManagerConnectionInvalidated");
+
+        assert!(manager
+            .identity_discovery
+            .get(&fixture.tenant, &delegate_did)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(fixture
+            .keys
+            .list(Some(&fixture.tenant))
+            .await
+            .unwrap()
+            .is_empty());
+        let persisted = read_persisted_session(fixture.storage.as_ref())
+            .await
+            .unwrap();
+        assert!(persisted
+            .as_ref()
+            .and_then(|session| session.delegate_did.as_deref())
+            .is_none_or(|delegate| delegate != delegate_did));
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-008
+    async fn failed_first_connect_keeps_identity_and_reports_when_binding_rollback_fails() {
+        let fixture = fixture_with_vault(true).await;
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let storage = Arc::new(RollbackFailingStorage {
+            inner: fixture.storage.clone(),
+            gate_armed: std::sync::atomic::AtomicBool::new(true),
+            started: started.clone(),
+            release: release.clone(),
+        });
+        let mut options = manager_options(&fixture);
+        options.storage = storage;
+        options.remote_grant_source = Some(RecordingGrantSource::new(false));
+        let manager = AuthManager::create(options).await.unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let _subscription = manager.on(move |event| captured.lock().unwrap().push(event.clone()));
+        let (delegate_did, portable) = connect_delegate_portable(38);
+        let (request, response) = connect_exchange(
+            &delegate_did,
+            Some(portable),
+            "did:example:owner",
+            "grant-1",
+        );
+        let pending = manager.begin_connect().unwrap();
+        let mut complete = Box::pin(manager.complete_connect(
+            pending,
+            &request,
+            response,
+            CompleteConnectOptions::with_password(PASSWORD),
+        ));
+        tokio::select! {
+            _ = &mut complete => panic!("connect completed before the binding write"),
+            _ = started.notified() => {}
+        }
+        manager.invalidate_connection_attempts();
+        release.notify_one();
+        let error = complete.await.unwrap_err();
+        assert_eq!(error.code(), "AuthManagerConnectionInvalidated");
+
+        assert!(manager
+            .identity_discovery
+            .get(&fixture.tenant, &delegate_did)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(!fixture
+            .keys
+            .list(Some(&fixture.tenant))
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(events.lock().unwrap().iter().any(|event| matches!(
+            event,
+            AuthEvent::SessionCleanupFailed { error }
+                if error.code() == "AgentSessionCleanupFailed"
+        )));
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-009
+    async fn stale_check_after_refresh_preserves_new_lifetime_remembered_revocation() {
+        let now = Utc::now();
+        let fixture = connection_fixture(
+            now,
+            now - chrono::Duration::hours(1),
+            now + chrono::Duration::hours(1),
+            true,
+        )
+        .await;
+        lock_unpoisoned(&fixture.backend.revoked_remote).insert("grant-status".to_string());
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        *lock_unpoisoned(&fixture.backend.remote_started) = Some(started.clone());
+        *lock_unpoisoned(&fixture.backend.remote_release) = Some(release.clone());
+        let manager = &fixture.manager;
+        let mut stale = Box::pin(manager.check_connection(ConnectionCheckOptions {
+            expiring_soon_threshold_seconds: None,
+            check_remote_revoked: true,
+        }));
+        tokio::select! {
+            _ = &mut stale => panic!("stale check finished before the remote read gate"),
+            _ = started.notified() => {}
+        }
+
+        let request = refresh_request("did:example:delegate", "did:example:owner");
+        let response = refresh_response(
+            "did:example:delegate",
+            "did:example:owner",
+            "new-grant",
+            "new-rev",
+        );
+        let pending = manager.begin_refresh().await.unwrap();
+        let new_session = manager
+            .complete_refresh(pending, &request, response)
+            .await
+            .unwrap();
+        let _ = fixture.sync.register(new_session.sync_binding());
+        *lock_unpoisoned(&fixture.backend.remote_started) = None;
+        *lock_unpoisoned(&fixture.backend.remote_release) = None;
+
+        let new_check = manager
+            .check_connection(ConnectionCheckOptions {
+                expiring_soon_threshold_seconds: None,
+                check_remote_revoked: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(new_check.status.state, ConnectionState::Revoked);
+
+        release.notify_one();
+        let stale_result = stale.await.unwrap();
+        assert_eq!(stale_result.status.state, ConnectionState::Revoked);
+        assert!(!stale_result.parked);
+
+        let local_check = manager
+            .check_connection(ConnectionCheckOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(local_check.status.state, ConnectionState::Revoked);
+    }
+
+    struct RollbackSetFailingStorage {
+        inner: Arc<MemoryStorage>,
+        gate_armed: std::sync::atomic::AtomicBool,
+        fail_session_sets: std::sync::atomic::AtomicBool,
+        started: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    impl StorageAdapter for RollbackSetFailingStorage {
+        fn get<'a>(&'a self, key: &'a str) -> StorageFuture<'a, Option<String>> {
+            self.inner.get(key)
+        }
+
+        fn set<'a>(&'a self, key: &'a str, value: &'a str) -> StorageFuture<'a, ()> {
+            if key == STORAGE_KEY_SESSION {
+                if self
+                    .gate_armed
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    let started = self.started.clone();
+                    let release = self.release.clone();
+                    let inner = self.inner.clone();
+                    let key = key.to_string();
+                    let value = value.to_string();
+                    return Box::pin(async move {
+                        started.notify_one();
+                        release.notified().await;
+                        inner.set(&key, &value).await
+                    });
+                }
+                if self
+                    .fail_session_sets
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    return Box::pin(async {
+                        Err(StorageError::failed("injected rollback set failure"))
+                    });
+                }
+            }
+            self.inner.set(key, value)
+        }
+
+        fn remove<'a>(&'a self, key: &'a str) -> StorageFuture<'a, ()> {
+            self.inner.remove(key)
+        }
+
+        fn clear(&self) -> StorageFuture<'_, ()> {
+            self.inner.clear()
+        }
+
+        fn close(&self) -> StorageFuture<'_, ()> {
+            self.inner.close()
+        }
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-011
+    async fn failed_connect_rollback_keeps_staged_journal_when_session_restore_fails() {
+        let fixture = fixture_with_vault(true).await;
+        fixture
+            .add_identity(
+                "did:example:old-delegate",
+                "Old Delegate",
+                Some("did:example:owner"),
+                41,
+            )
+            .await;
+        persist_session_binding(
+            fixture.storage.as_ref(),
+            "did:example:owner",
+            Some("did:example:old-delegate"),
+            Some(vec![RevocationEntry {
+                grant_id: "old-grant".to_string(),
+                revocation_grant_id: "old-rev".to_string(),
+            }]),
+        )
+        .await
+        .unwrap();
+        fixture.manager.lock().await.unwrap();
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let storage = Arc::new(RollbackSetFailingStorage {
+            inner: fixture.storage.clone(),
+            gate_armed: std::sync::atomic::AtomicBool::new(true),
+            fail_session_sets: std::sync::atomic::AtomicBool::new(false),
+            started: started.clone(),
+            release: release.clone(),
+        });
+        let mut options = manager_options(&fixture);
+        options.storage = storage.clone();
+        options.remote_grant_source = Some(RecordingGrantSource::new(false));
+        let manager = AuthManager::create(options).await.unwrap();
+        let (delegate_did, portable) = connect_delegate_portable(45);
+        let (request, response) = connect_exchange(
+            &delegate_did,
+            Some(portable),
+            "did:example:owner",
+            "grant-1",
+        );
+        let pending = manager.begin_connect().unwrap();
+        let mut complete = Box::pin(manager.complete_connect(
+            pending,
+            &request,
+            response,
+            CompleteConnectOptions::with_password(PASSWORD),
+        ));
+        tokio::select! {
+            _ = &mut complete => panic!("connect completed before the binding write"),
+            _ = started.notified() => {}
+        }
+        manager.invalidate_connection_attempts();
+        storage
+            .fail_session_sets
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        release.notify_one();
+        let error = complete.await.unwrap_err();
+        assert_eq!(error.code(), "AuthManagerConnectionInvalidated");
+
+        let entries = read_revocation_retry_entries(fixture.storage.as_ref())
+            .await
+            .unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].delegate_did, "did:example:old-delegate");
+        assert_eq!(
+            entries[0].revocations,
+            vec![RevocationEntry {
+                grant_id: "old-grant".to_string(),
+                revocation_grant_id: "old-rev".to_string(),
+            }]
+        );
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-008
+    async fn sync_remote_grants_does_not_reimport_locally_revoked_grant() {
+        let fixture = fixture_with_vault(true).await;
+        add_delegate_identity(&fixture).await;
+        let (clock, _time) = fixed_clock(1_700_000_000_000);
+        let future = at_millis(1_700_000_060_000);
+        let revoked_grant = test_grant(
+            "local-revoked",
+            "did:example:owner",
+            "did:example:delegate",
+            test_scope(Some("https://module.example/revoked")),
+            future,
+            Some("e30"),
+        );
+        let active_local = test_grant(
+            "local-active",
+            "did:example:owner",
+            "did:example:delegate",
+            test_scope(Some("https://module.example/active")),
+            future,
+            Some("e30"),
+        );
+        let new_remote = test_grant(
+            "new-grant",
+            "did:example:owner",
+            "did:example:delegate",
+            test_scope(Some("https://module.example/new")),
+            future,
+            Some("e30"),
+        );
+        let source = Arc::new(MockGrantSource::new(
+            vec![revoked_grant.clone(), new_remote],
+            vec![revoked_grant, active_local],
+        ));
+        source.mark_revoked("local-revoked");
+        let scope = Arc::new(RecordingSyncScope::new(true));
+        let manager =
+            delegated_manager(&fixture, Some(source.clone()), Some(scope.clone()), clock).await;
+        persist_session_binding(
+            fixture.storage.as_ref(),
+            "did:example:owner",
+            Some("did:example:delegate"),
+            Some(Vec::new()),
+        )
+        .await
+        .unwrap();
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let captured = events.clone();
+        let _subscription = manager.on(move |event| captured.lock().unwrap().push(event.clone()));
+
+        let result = manager
+            .sync_remote_grants(SyncRemoteGrantsOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(result.imported_count, 1);
+        assert_eq!(result.added_modules, vec!["https://module.example/new"]);
+        assert_eq!(source.import_calls(), 1);
+        let calls = scope.take_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0].modules,
+            SyncScopeModules::Modules(vec![
+                "https://module.example/active".to_string(),
+                "https://module.example/new".to_string(),
+            ])
+        );
+        assert!(events.lock().unwrap().contains(&AuthEvent::GrantsUpdated {
+            connected_did: "did:example:owner".to_string(),
+            delegate_did: "did:example:delegate".to_string(),
+            imported_count: 1,
+            added_modules: vec!["https://module.example/new".to_string()],
+        }));
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-010
+    async fn refresh_prunes_expired_mapping_for_locally_revoked_grant() {
+        let fixture = fixture_with_vault(true).await;
+        fixture.manager.lock().await.unwrap();
+        fixture
+            .add_identity(
+                "did:example:delegate",
+                "Delegate",
+                Some("did:example:owner"),
+                2,
+            )
+            .await;
+        persist_session_binding(
+            fixture.storage.as_ref(),
+            "did:example:owner",
+            Some("did:example:delegate"),
+            Some(vec![RevocationEntry {
+                grant_id: "old-grant-revoked-expired".to_string(),
+                revocation_grant_id: "old-rev".to_string(),
+            }]),
+        )
+        .await
+        .unwrap();
+        let source = RecordingGrantSource::new(false);
+        let now = Utc::now();
+        source.set_local_grants(vec![connect_grant_entry(
+            "old-grant-revoked-expired",
+            "did:example:owner",
+            "did:example:delegate",
+            now - chrono::Duration::hours(1),
+        )]);
+        source.mark_revoked("old-grant-revoked-expired");
+        let mut options = manager_options(&fixture);
+        options.remote_grant_source = Some(source);
+        options.delegate_key_cleaner = Some(fixture.cleaner.clone());
+        options.clock = Some(Arc::new(Utc::now));
+        let manager = AuthManager::create(options).await.unwrap();
+        manager
+            .connect_headless(HeadlessConnectOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+        let request = refresh_request("did:example:delegate", "did:example:owner");
+        let response = refresh_response(
+            "did:example:delegate",
+            "did:example:owner",
+            "new-grant",
+            "new-rev",
+        );
+
+        let pending = manager.begin_refresh().await.unwrap();
+        manager
+            .complete_refresh(pending, &request, response)
+            .await
+            .unwrap();
+
+        let persisted = read_persisted_session(fixture.storage.as_ref())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            persisted.revocations,
+            vec![RevocationEntry {
+                grant_id: "new-grant".to_string(),
+                revocation_grant_id: "new-rev".to_string(),
+            }]
         );
     }
 }

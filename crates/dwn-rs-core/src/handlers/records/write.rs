@@ -1,8 +1,11 @@
 use std::future::Future;
 use std::sync::Arc;
 
+use base64::Engine as _;
+
 use crate::auth::resolver::DidResolver;
 use crate::descriptors::records::is_initial_write;
+use crate::descriptors::MessageDescriptor;
 use crate::descriptors::{
     messages::record_id, records::records_write_descriptor, Descriptor, Records,
     RecordsWriteDescriptor,
@@ -89,6 +92,18 @@ impl From<ModuleDefinitionLookupError> for RecordsWriteValidationError {
             ModuleDefinitionLookupError::InvalidMessage(detail) => Self::Detail(detail),
         }
     }
+}
+
+fn owner_signature_payload_descriptor_cid(signature: &crate::auth::Jws) -> Option<String> {
+    let payload = signature.payload.as_deref()?;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    value
+        .get("descriptorCid")
+        .and_then(|value| value.as_str())
+        .map(str::to_string)
 }
 
 impl<MessageStore, DataStore> Handler for RecordsWriteHandler<MessageStore, DataStore>
@@ -462,6 +477,18 @@ where
         message: &Message<Descriptor>,
         auth: &AuthorizationContext,
     ) -> Result<(), ModuleAuthorizationError> {
+        if let Some(owner) = &auth.owner {
+            if owner.owner != tenant {
+                return Err(DwnError::new(
+                    DwnErrorCode::RecordsWriteOwnerAndTenantMismatch,
+                    format!(
+                        "Owner {} must be the same as tenant {} when specified.",
+                        owner.owner, tenant
+                    ),
+                )
+                .into());
+            }
+        }
         // Control writes carry their own authority question — may this actor
         // mint this role's key material — so they do not fall through to the
         // ordinary grant and module-action ladder.
@@ -470,13 +497,16 @@ where
                 .await
                 .map_err(|error| error.to_string().into());
         }
-        if permissions::authorize_delegated_records_write(message, auth, &self.message_store)
+        permissions::authorize_delegated_records_write(message, auth, &self.message_store)
             .await
-            .map_err(|error| error.to_string())?
-        {
+            .map_err(|error| error.to_string())?;
+        if auth.author == tenant {
             return Ok(());
         }
-        if auth.author == tenant {
+        if self
+            .owner_countersignature_authorizes_tenant(tenant, message, auth)
+            .await
+        {
             return Ok(());
         }
         if permissions::authorize_records_write_with_grant_id(
@@ -492,6 +522,36 @@ where
         }
         self.authorize_against_module(tenant, message, auth, RecordsAuthorizationKind::Write)
             .await
+    }
+
+    async fn owner_countersignature_authorizes_tenant(
+        &self,
+        tenant: &str,
+        message: &Message<Descriptor>,
+        auth: &AuthorizationContext,
+    ) -> bool {
+        let Some(owner) = &auth.owner else {
+            return false;
+        };
+        if owner.owner != tenant || owner.signer != tenant {
+            return false;
+        }
+        let Some(owner_signature) = message.fields.authorization().owner_signature.as_ref() else {
+            return false;
+        };
+        let Some(resolver) = self.did_resolver.as_deref() else {
+            return false;
+        };
+        let Some(descriptor_cid) = owner_signature_payload_descriptor_cid(owner_signature) else {
+            return false;
+        };
+        if descriptor_cid != message.descriptor.cid().to_string() {
+            return false;
+        }
+        matches!(
+            owner_signature.verify_signatures(resolver).await,
+            Ok(signers) if signers.len() == 1 && signers[0] == tenant
+        )
     }
 
     async fn authorize_against_module(

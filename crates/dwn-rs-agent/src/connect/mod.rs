@@ -12,8 +12,10 @@ pub mod jwe;
 pub mod jwt;
 pub mod provider;
 pub mod sas;
+pub mod status;
 pub mod types;
 pub mod uri;
+pub mod validate_grants;
 
 pub use approval::{
     ConnectApprovalApi, ConnectApprovalError, ConnectApprovalErrorKind, ConnectApprovalOutput,
