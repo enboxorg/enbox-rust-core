@@ -53,12 +53,9 @@ pub(crate) async fn retry_pending_revocations(
     let mut settled_delegates = Vec::new();
     for entry in entries {
         let grants = match permissions {
-            Some(permissions) => fetch_local_grants(
-                permissions,
-                &entry.connected_did,
-                &entry.delegate_did,
-            )
-            .await,
+            Some(permissions) => {
+                fetch_local_grants(permissions, &entry.connected_did, &entry.delegate_did).await
+            }
             None => None,
         };
         let mut unresolved = Vec::new();
@@ -265,7 +262,6 @@ async fn deliver_to_endpoints(
 mod tests {
     use super::*;
     use crate::auth::storage::MemoryStorage;
-    use std::collections::BTreeSet;
     use crate::dwn::{DwnEndpointError, DwnFuture, DwnResponse, DwnTransportError};
     use crate::permissions::{
         PermissionFuture, PermissionQuery, PermissionRecordBackend, PermissionRecordRead,
@@ -274,6 +270,7 @@ mod tests {
     use crate::stores::DwnStatus;
     use dwn_rs_core::replies::Status;
     use serde_json::json;
+    use std::collections::BTreeSet;
     use std::sync::{Arc, Mutex};
 
     const OWNER: &str = "did:example:owner";
@@ -520,19 +517,15 @@ mod tests {
     async fn delivers_revocation_grant_then_revocation_to_every_endpoint() {
         let now = at("2025-01-01T00:30:00Z");
         let storage = seeded_storage().await;
-        let permissions = PermissionsApi::new(GrantBackend::with_records(grants(
-            at("2025-01-01T01:00:00Z"),
-        )));
+        let permissions = PermissionsApi::new(GrantBackend::with_records(grants(at(
+            "2025-01-01T01:00:00Z",
+        ))));
         let transport = FakeTransport::new(|_| Action::Accept);
 
-        let outcome = retry_pending_revocations(
-            &storage,
-            Some(&permissions),
-            Some(transport.as_ref()),
-            now,
-        )
-        .await
-        .unwrap();
+        let outcome =
+            retry_pending_revocations(&storage, Some(&permissions), Some(transport.as_ref()), now)
+                .await
+                .unwrap();
 
         assert_eq!(outcome.settled_delegates, vec![DELEGATE.to_string()]);
         assert!(read_revocation_retry_entries(&storage)
@@ -553,9 +546,9 @@ mod tests {
     #[tokio::test]
     async fn one_accepted_endpoint_confirms_and_rejections_keep_the_journal() {
         let now = at("2025-01-01T00:30:00Z");
-        let permissions = PermissionsApi::new(GrantBackend::with_records(grants(
-            at("2025-01-01T01:00:00Z"),
-        )));
+        let permissions = PermissionsApi::new(GrantBackend::with_records(grants(at(
+            "2025-01-01T01:00:00Z",
+        ))));
 
         let conflict = FakeTransport::new(|endpoint| {
             if endpoint == ENDPOINT_B {
@@ -565,13 +558,16 @@ mod tests {
             }
         });
         let storage = seeded_storage().await;
-        assert!(
-            retry_pending_revocations(&storage, Some(&permissions), Some(conflict.as_ref()), now)
-                .await
-                .unwrap()
-                .settled_delegates
-                .contains(&DELEGATE.to_string())
-        );
+        assert!(retry_pending_revocations(
+            &storage,
+            Some(&permissions),
+            Some(conflict.as_ref()),
+            now
+        )
+        .await
+        .unwrap()
+        .settled_delegates
+        .contains(&DELEGATE.to_string()));
 
         let rejecting = FakeTransport::new(|endpoint| {
             if endpoint == ENDPOINT_A {
@@ -581,20 +577,13 @@ mod tests {
             }
         });
         let storage = seeded_storage().await;
-        let outcome = retry_pending_revocations(
-            &storage,
-            Some(&permissions),
-            Some(rejecting.as_ref()),
-            now,
-        )
-        .await
-        .unwrap();
+        let outcome =
+            retry_pending_revocations(&storage, Some(&permissions), Some(rejecting.as_ref()), now)
+                .await
+                .unwrap();
         assert!(outcome.settled_delegates.is_empty());
         assert_eq!(
-            read_revocation_retry_entries(&storage)
-                .await
-                .unwrap()
-                .len(),
+            read_revocation_retry_entries(&storage).await.unwrap().len(),
             1
         );
     }
@@ -608,14 +597,10 @@ mod tests {
         let permissions = PermissionsApi::new(backend);
         let transport = FakeTransport::new(|_| Action::Conflict);
 
-        let outcome = retry_pending_revocations(
-            &storage,
-            Some(&permissions),
-            Some(transport.as_ref()),
-            now,
-        )
-        .await
-        .unwrap();
+        let outcome =
+            retry_pending_revocations(&storage, Some(&permissions), Some(transport.as_ref()), now)
+                .await
+                .unwrap();
 
         assert_eq!(outcome.settled_delegates, vec![DELEGATE.to_string()]);
         assert!(read_revocation_retry_entries(&storage)
@@ -629,19 +614,15 @@ mod tests {
     async fn expired_mapping_settles_without_sending() {
         let now = at("2025-01-01T02:00:00Z");
         let storage = seeded_storage().await;
-        let permissions = PermissionsApi::new(GrantBackend::with_records(grants(
-            at("2025-01-01T01:00:00Z"),
-        )));
+        let permissions = PermissionsApi::new(GrantBackend::with_records(grants(at(
+            "2025-01-01T01:00:00Z",
+        ))));
         let transport = FakeTransport::new(|_| Action::Accept);
 
-        let outcome = retry_pending_revocations(
-            &storage,
-            Some(&permissions),
-            Some(transport.as_ref()),
-            now,
-        )
-        .await
-        .unwrap();
+        let outcome =
+            retry_pending_revocations(&storage, Some(&permissions), Some(transport.as_ref()), now)
+                .await
+                .unwrap();
 
         assert_eq!(outcome.settled_delegates, vec![DELEGATE.to_string()]);
         assert!(transport.calls().is_empty());
@@ -665,14 +646,10 @@ mod tests {
         ]));
         let transport = FakeTransport::new(|_| Action::Accept);
 
-        let outcome = retry_pending_revocations(
-            &storage,
-            Some(&permissions),
-            Some(transport.as_ref()),
-            now,
-        )
-        .await
-        .unwrap();
+        let outcome =
+            retry_pending_revocations(&storage, Some(&permissions), Some(transport.as_ref()), now)
+                .await
+                .unwrap();
 
         assert_eq!(outcome.settled_delegates, vec![DELEGATE.to_string()]);
         assert!(transport.calls().is_empty());
@@ -681,9 +658,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn request_and_total_timeouts_bound_hung_endpoints() {
         let now = at("2025-01-01T00:30:00Z");
-        let permissions = Arc::new(PermissionsApi::new(GrantBackend::with_records(grants(
-            at("2025-01-01T01:00:00Z"),
-        ))));
+        let permissions = Arc::new(PermissionsApi::new(GrantBackend::with_records(grants(at(
+            "2025-01-01T01:00:00Z",
+        )))));
         let transport = FakeTransport::new(|_| Action::Hang);
         let storage = seeded_storage().await;
 
@@ -707,10 +684,7 @@ mod tests {
         let outcome = outcome.await.unwrap().unwrap();
         assert!(outcome.settled_delegates.is_empty());
         assert_eq!(
-            read_revocation_retry_entries(&storage)
-                .await
-                .unwrap()
-                .len(),
+            read_revocation_retry_entries(&storage).await.unwrap().len(),
             1
         );
         assert_eq!(transport.calls().len(), 4);
