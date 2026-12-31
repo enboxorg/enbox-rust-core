@@ -403,7 +403,11 @@ mod tests {
             &'a self,
             request: PermissionWrite,
         ) -> PermissionFuture<'a, PermissionWriteOutcome> {
-            let status = *self.write_status.lock().unwrap();
+            let status = if request.store {
+                *self.write_status.lock().unwrap()
+            } else {
+                202
+            };
             Box::pin(async move {
                 Ok(PermissionWriteOutcome {
                     record: DataEncodedRecord {
@@ -593,6 +597,32 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn duplicate_local_revocation_settles_on_retry() {
+        let now = at("2025-01-01T00:30:00Z");
+        let storage = seeded_storage().await;
+        let backend = GrantBackend::with_records(grants(at("2025-01-01T01:00:00Z")));
+        *backend.write_status.lock().unwrap() = 409;
+        let permissions = PermissionsApi::new(backend);
+        let transport = FakeTransport::new(|_| Action::Conflict);
+
+        let outcome = retry_pending_revocations(
+            &storage,
+            Some(&permissions),
+            Some(transport.as_ref()),
+            now,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.settled_delegates, vec![DELEGATE.to_string()]);
+        assert!(read_revocation_retry_entries(&storage)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(transport.calls().len(), 4);
     }
 
     #[tokio::test]

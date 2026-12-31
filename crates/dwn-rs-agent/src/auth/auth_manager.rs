@@ -9704,6 +9704,7 @@ mod tests {
     #[derive(Clone, Copy)]
     enum TestTransportBehavior {
         Accept,
+        Conflict,
         Reject,
         Hang,
     }
@@ -9762,6 +9763,9 @@ mod tests {
                 match behavior {
                     TestTransportBehavior::Accept => {
                         Ok(DwnResponse::new(Status::new(202, "Accepted"), json!({})))
+                    }
+                    TestTransportBehavior::Conflict => {
+                        Ok(DwnResponse::new(Status::new(409, "Conflict"), json!({})))
                     }
                     TestTransportBehavior::Reject => {
                         Ok(DwnResponse::new(Status::new(500, "Rejected"), json!({})))
@@ -9842,6 +9846,7 @@ mod tests {
     struct RevocationBackend {
         records: Mutex<Vec<DataEncodedRecord>>,
         writes: AtomicUsize,
+        write_status: Mutex<i32>,
     }
 
     impl PermissionRecordBackend for RevocationBackend {
@@ -9865,6 +9870,11 @@ mod tests {
             request: PermissionWrite,
         ) -> PermissionFuture<'a, PermissionWriteOutcome> {
             let index = self.writes.fetch_add(1, Ordering::SeqCst) + 1;
+            let status = if request.store {
+                *self.write_status.lock().unwrap()
+            } else {
+                202
+            };
             Box::pin(async move {
                 Ok(PermissionWriteOutcome {
                     record: DataEncodedRecord {
@@ -9875,8 +9885,8 @@ mod tests {
                         }),
                     },
                     status: DwnStatus {
-                        code: 202,
-                        detail: "Accepted".to_string(),
+                        code: status,
+                        detail: "test".to_string(),
                     },
                 })
             })
@@ -10003,6 +10013,7 @@ mod tests {
         let backend = Arc::new(RevocationBackend {
             records: Mutex::new(records),
             writes: AtomicUsize::new(0),
+            write_status: Mutex::new(202),
         });
         let permissions = Arc::new(crate::permissions::PermissionsApi::with_clock(
             backend,
@@ -10254,5 +10265,371 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    fn revocation_grant_records(expires: DateTime<Utc>) -> Vec<DataEncodedRecord> {
+        let owner_scope = PermissionScope::Records(RecordsScope {
+            method: RecordsMethod::Read,
+            module: "https://example.com/notes".to_string(),
+            selector: None,
+        });
+        let revocation_scope = PermissionScope::Records(RecordsScope {
+            method: RecordsMethod::Write,
+            module: PERMISSIONS_MODULE_URI.to_string(),
+            selector: Some(RecordsSelector::ContextId(ContextId("grant-1".to_string()))),
+        });
+        vec![
+            DataEncodedRecord {
+                record_id: "grant-1".to_string(),
+                message: connect_grant_value_with_scope(
+                    "grant-1",
+                    "did:example:owner",
+                    "did:example:delegate",
+                    expires,
+                    owner_scope,
+                ),
+            },
+            DataEncodedRecord {
+                record_id: "revocation-1".to_string(),
+                message: connect_grant_value_with_scope(
+                    "revocation-1",
+                    "did:example:owner",
+                    "did:example:delegate",
+                    expires,
+                    revocation_scope,
+                ),
+            },
+        ]
+    }
+
+    fn revocation_permissions(
+        records: Vec<DataEncodedRecord>,
+        now: DateTime<Utc>,
+        write_status: i32,
+    ) -> Arc<crate::permissions::PermissionsApi> {
+        let backend = Arc::new(RevocationBackend {
+            records: Mutex::new(records),
+            writes: AtomicUsize::new(0),
+            write_status: Mutex::new(write_status),
+        });
+        Arc::new(crate::permissions::PermissionsApi::with_clock(
+            backend,
+            Arc::new(move || now),
+        ))
+    }
+
+    fn revocation_test_transport(
+        behavior: TestTransportBehavior,
+        log: Arc<Mutex<Vec<String>>>,
+        identities: Arc<InMemoryIdentityStore>,
+        tenant: String,
+        delegate: &str,
+    ) -> Arc<TestRevocationTransport> {
+        Arc::new(TestRevocationTransport {
+            endpoints: vec!["https://a.example".to_string()],
+            log,
+            behavior,
+            entered: Arc::new(Notify::new()),
+            identities,
+            tenant,
+            delegate: delegate.to_string(),
+            identity_present_at_send: Mutex::new(None),
+        })
+    }
+
+    fn one_mapping_entry(delegate: &str) -> RetryEntry {
+        RetryEntry {
+            delegate_did: delegate.to_string(),
+            connected_did: "did:example:owner".to_string(),
+            revocations: vec![RevocationEntry {
+                grant_id: "grant-1".to_string(),
+                revocation_grant_id: "revocation-1".to_string(),
+            }],
+        }
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-011
+    async fn restore_after_journal_only_completes_interrupted_disconnect() {
+        let env = revocation_env(TestTransportBehavior::Accept, false).await;
+        stage_revocation_retry_entry(
+            env.storage.as_ref(),
+            Vec::new(),
+            one_mapping_entry("did:example:delegate"),
+        )
+        .await
+        .unwrap();
+        env.manager.lock().await.unwrap();
+        env.log.lock().unwrap().clear();
+
+        let outcome = env
+            .manager
+            .restore_session(RestoreSessionOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.status, RestoreStatus::InterruptedDisconnect);
+        assert!(outcome.session.is_none());
+        assert!(!outcome.revocation_retry_pending);
+        assert_eq!(
+            env.storage.get(STORAGE_KEY_SESSION).await.unwrap(),
+            None
+        );
+        assert!(read_revocation_retry_entries(env.storage.as_ref())
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(env
+            .identities
+            .get(Some(&env.tenant), "did:example:delegate", false)
+            .await
+            .unwrap()
+            .is_none());
+        let log = env.log.lock().unwrap().clone();
+        let clear_keys = position(&log, |entry| entry == "clear-keys:did:example:delegate");
+        let revoke = position(&log, |entry| entry.starts_with("send:"));
+        assert!(clear_keys < revoke);
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-011
+    async fn restore_after_session_removal_settles_journal_without_restoring() {
+        let env = revocation_env(TestTransportBehavior::Accept, false).await;
+        stage_revocation_retry_entry(
+            env.storage.as_ref(),
+            Vec::new(),
+            one_mapping_entry("did:example:delegate"),
+        )
+        .await
+        .unwrap();
+        env.manager.lock().await.unwrap();
+        env.storage.remove(STORAGE_KEY_SESSION).await.unwrap();
+        env.log.lock().unwrap().clear();
+
+        let outcome = env
+            .manager
+            .restore_session(RestoreSessionOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.status, RestoreStatus::NoPersistedSession);
+        assert!(outcome.session.is_none());
+        assert!(!outcome.revocation_retry_pending);
+        assert!(read_revocation_retry_entries(env.storage.as_ref())
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(env
+            .identities
+            .get(Some(&env.tenant), "did:example:delegate", false)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-011
+    async fn restore_reopens_confirmed_journal_row_and_settles_it() {
+        let fixture = fixture_with_vault(true).await;
+        fixture
+            .add_identity("did:example:local", "Local", None, 1)
+            .await;
+        fixture
+            .add_identity(
+                "did:example:delegate",
+                "Delegate",
+                Some("did:example:owner"),
+                2,
+            )
+            .await;
+        persist_session_binding(fixture.storage.as_ref(), "did:example:local", None, None)
+            .await
+            .unwrap();
+        stage_revocation_retry_entry(
+            fixture.storage.as_ref(),
+            Vec::new(),
+            one_mapping_entry("did:example:delegate"),
+        )
+        .await
+        .unwrap();
+        fixture.manager.lock().await.unwrap();
+
+        let now = Utc::now();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let transport = revocation_test_transport(
+            TestTransportBehavior::Conflict,
+            log.clone(),
+            fixture.identities.clone(),
+            fixture.tenant.clone(),
+            "did:example:delegate",
+        );
+        let mut options = manager_options(&fixture);
+        options.session_runtime.permissions = Some(revocation_permissions(
+            revocation_grant_records(now + chrono::Duration::hours(1)),
+            now,
+            409,
+        ));
+        options.remote_dwn_transport = Some(transport);
+        options.clock = Some(Arc::new(move || now));
+        let manager = AuthManager::create(options).await.unwrap();
+
+        let outcome = manager
+            .restore_session(RestoreSessionOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.status, RestoreStatus::Restored);
+        assert_eq!(outcome.session.unwrap().did(), "did:example:local");
+        assert!(!outcome.revocation_retry_pending);
+        assert!(read_revocation_retry_entries(fixture.storage.as_ref())
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(fixture
+            .identities
+            .get(Some(&fixture.tenant), "did:example:delegate", false)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.starts_with("send:")));
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-011
+    async fn restore_other_delegate_retry_failure_does_not_block_current_session() {
+        let fixture = fixture_with_vault(true).await;
+        fixture
+            .add_identity("did:example:local", "Local", None, 1)
+            .await;
+        persist_session_binding(fixture.storage.as_ref(), "did:example:local", None, None)
+            .await
+            .unwrap();
+        stage_revocation_retry_entry(
+            fixture.storage.as_ref(),
+            Vec::new(),
+            one_mapping_entry("did:example:other"),
+        )
+        .await
+        .unwrap();
+        fixture.manager.lock().await.unwrap();
+
+        let now = Utc::now();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let transport = revocation_test_transport(
+            TestTransportBehavior::Reject,
+            log.clone(),
+            fixture.identities.clone(),
+            fixture.tenant.clone(),
+            "did:example:other",
+        );
+        let mut options = manager_options(&fixture);
+        options.session_runtime.permissions = Some(revocation_permissions(
+            revocation_grant_records(now + chrono::Duration::hours(1)),
+            now,
+            202,
+        ));
+        options.remote_dwn_transport = Some(transport);
+        options.clock = Some(Arc::new(move || now));
+        let manager = AuthManager::create(options).await.unwrap();
+
+        let outcome = manager
+            .restore_session(RestoreSessionOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.status, RestoreStatus::Restored);
+        assert_eq!(outcome.session.unwrap().did(), "did:example:local");
+        assert!(outcome.revocation_retry_pending);
+        assert_eq!(
+            read_revocation_retry_entries(fixture.storage.as_ref())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.starts_with("send:")));
+    }
+
+    #[tokio::test]
+    // Covers: ENBOX-CONNECT-011
+    async fn restore_expired_journal_entry_settles_and_retires_delegate_without_sending() {
+        let fixture = fixture_with_vault(true).await;
+        fixture
+            .add_identity("did:example:local", "Local", None, 1)
+            .await;
+        fixture
+            .add_identity(
+                "did:example:delegate",
+                "Delegate",
+                Some("did:example:owner"),
+                2,
+            )
+            .await;
+        persist_session_binding(fixture.storage.as_ref(), "did:example:local", None, None)
+            .await
+            .unwrap();
+        stage_revocation_retry_entry(
+            fixture.storage.as_ref(),
+            Vec::new(),
+            one_mapping_entry("did:example:delegate"),
+        )
+        .await
+        .unwrap();
+        fixture.manager.lock().await.unwrap();
+
+        let now = Utc::now();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let transport = revocation_test_transport(
+            TestTransportBehavior::Accept,
+            log.clone(),
+            fixture.identities.clone(),
+            fixture.tenant.clone(),
+            "did:example:delegate",
+        );
+        let mut options = manager_options(&fixture);
+        options.session_runtime.permissions = Some(revocation_permissions(
+            revocation_grant_records(now - chrono::Duration::hours(1)),
+            now,
+            202,
+        ));
+        options.remote_dwn_transport = Some(transport);
+        options.clock = Some(Arc::new(move || now));
+        let manager = AuthManager::create(options).await.unwrap();
+
+        let outcome = manager
+            .restore_session(RestoreSessionOptions::with_password(PASSWORD))
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.status, RestoreStatus::Restored);
+        assert_eq!(outcome.session.unwrap().did(), "did:example:local");
+        assert!(!outcome.revocation_retry_pending);
+        assert!(read_revocation_retry_entries(fixture.storage.as_ref())
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(fixture
+            .identities
+            .get(Some(&fixture.tenant), "did:example:delegate", false)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(manager.pending_sync_actions().contains(&PendingSyncAction::RemoveIdentity {
+            connected_did: "did:example:owner".to_string(),
+            delegate_did: "did:example:delegate".to_string(),
+        }));
+        assert!(!log
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|entry| entry.starts_with("send:")));
     }
 }
