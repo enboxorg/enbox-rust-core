@@ -21,10 +21,10 @@ use crate::connect::status::{
     ConnectionStatusOptions,
 };
 use crate::connect::types::{ConnectRequest, ConnectRequestType, ConnectResponse};
-use crate::dwn::RemoteDwnTransport;
 use crate::connect::validate_grants::{
     validate_connect_grants, ValidateGrantsError, ValidatedGrant,
 };
+use crate::dwn::RemoteDwnTransport;
 use crate::permissions::PermissionGrantEntry;
 use crate::session::{
     AgentSession, AgentSessionIdentity, AgentSessionOwner, AgentSessionParams, SessionEndReason,
@@ -48,7 +48,6 @@ use super::recovery::{
     RestoreFromPhraseOptions, RestoreFromPhraseOutcome, RestoreSessionOptions,
     RestoreSessionOutcome, RestoreStatus,
 };
-use super::revocation;
 use super::registration::{
     load_validated_registration_tokens, normalize_registration_dids,
     normalize_registration_endpoints, persist_registration_tokens,
@@ -61,6 +60,7 @@ use super::remote_grants::{
     EnsureIdentityOptionsRequest, RemoteGrantFetchRequest, RemoteGrantImportRequest,
     RemoteGrantSource, SyncRemoteGrantsOptions, SyncRemoteGrantsResult, SyncScopeController,
 };
+use super::revocation;
 use super::session_state::{
     has_session_binding, merge_persisted_session_revocations, parse_revocation_retry_entries,
     persist_session_binding, read_persisted_session, read_revocation_retry_entries,
@@ -3296,7 +3296,8 @@ impl AuthManager {
         )
         .await
         {
-            self.retire_settled_delegates(outcome.settled_delegates).await;
+            self.retire_settled_delegates(outcome.settled_delegates)
+                .await;
         }
     }
 
@@ -3426,8 +3427,7 @@ mod tests {
     };
     use crate::delegate_decryption::DelegateDecryptionKeyCache;
     use crate::dwn::{
-        DwnEndpointError, DwnFuture, DwnRequest, DwnResponse, DwnTransportError,
-        RemoteDwnTransport,
+        DwnEndpointError, DwnFuture, DwnRequest, DwnResponse, DwnTransportError, RemoteDwnTransport,
     };
     use crate::permissions::{
         DataEncodedRecord, PermissionFuture, PermissionGrantEntry, PermissionQuery,
@@ -3437,13 +3437,13 @@ mod tests {
         AgentDataStore, DwnStatus, InMemoryDidStore, InMemoryIdentityStore, InMemoryKeyStore,
         SetOptions, KEY_URI_PREFIX_JWK,
     };
-    use dwn_rs_core::replies::Status;
     use base64::prelude::{Engine, BASE64_URL_SAFE_NO_PAD as base64url};
     use chrono::{DateTime, Utc};
     use dwn_rs_core::permissions::{
         ContextId, MessagesScope, PermissionGrant, PermissionScope, RecordsMethod, RecordsScope,
         RecordsSelector, PERMISSIONS_MODULE_URI,
     };
+    use dwn_rs_core::replies::Status;
     use serde_json::json;
     use std::sync::atomic::{AtomicI64, AtomicUsize};
     use std::sync::Arc;
@@ -9742,10 +9742,7 @@ mod tests {
             endpoint: &'a str,
             request: &'a DwnRequest,
         ) -> DwnFuture<'a, Result<DwnResponse, DwnTransportError>> {
-            self.log
-                .lock()
-                .unwrap()
-                .push(format!("send:{endpoint}"));
+            self.log.lock().unwrap().push(format!("send:{endpoint}"));
             Box::pin(async move {
                 let present = self
                     .identities
@@ -9790,10 +9787,7 @@ mod tests {
         }
 
         fn set<'a>(&'a self, key: &'a str, value: &'a str) -> StorageFuture<'a, ()> {
-            self.log
-                .lock()
-                .unwrap()
-                .push(format!("storage-set:{key}"));
+            self.log.lock().unwrap().push(format!("storage-set:{key}"));
             let fail = self.fail_retry_writes && key == STORAGE_KEY_REVOCATION_RETRY_CONTEXT;
             if fail {
                 return Box::pin(async {
@@ -9836,10 +9830,7 @@ mod tests {
         }
 
         fn clear_all_delegate_decryption_keys(&self) {
-            self.log
-                .lock()
-                .unwrap()
-                .push("clear-all-keys".to_string());
+            self.log.lock().unwrap().push("clear-all-keys".to_string());
         }
     }
 
@@ -10046,10 +10037,7 @@ mod tests {
         let event_log = log.clone();
         let subscription = manager.on(move |event| match event {
             AuthEvent::StateChange { current, .. } => {
-                event_log
-                    .lock()
-                    .unwrap()
-                    .push(format!("state:{current:?}"));
+                event_log.lock().unwrap().push(format!("state:{current:?}"));
             }
             AuthEvent::SessionEnd { .. } => {
                 event_log
@@ -10107,7 +10095,10 @@ mod tests {
         assert!(leave_connected < session_end);
         assert!(session_end < revoke);
 
-        assert_eq!(*env.transport.identity_present_at_send.lock().unwrap(), Some(true));
+        assert_eq!(
+            *env.transport.identity_present_at_send.lock().unwrap(),
+            Some(true)
+        );
         assert!(env
             .manager
             .pending_sync_actions()
@@ -10127,10 +10118,7 @@ mod tests {
             .is_empty());
         assert_eq!(env.manager.state(), AuthState::Unlocked);
         assert!(env.manager.session().is_none());
-        assert_eq!(
-            env.storage.get(STORAGE_KEY_SESSION).await.unwrap(),
-            None
-        );
+        assert_eq!(env.storage.get(STORAGE_KEY_SESSION).await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -10165,19 +10153,15 @@ mod tests {
         let env = revocation_env(TestTransportBehavior::Hang, false).await;
         let manager = env.manager.clone();
         let transport = env.transport.clone();
-        let task = tokio::spawn(async move {
-            manager.disconnect(DisconnectOptions::default()).await
-        });
+        let task =
+            tokio::spawn(async move { manager.disconnect(DisconnectOptions::default()).await });
         transport.entered.notified().await;
         task.abort();
         let _ = task.await;
 
         assert_eq!(env.manager.state(), AuthState::Unlocked);
         assert!(env.manager.session().is_none());
-        assert_eq!(
-            env.storage.get(STORAGE_KEY_SESSION).await.unwrap(),
-            None
-        );
+        assert_eq!(env.storage.get(STORAGE_KEY_SESSION).await.unwrap(), None);
         let entries = read_revocation_retry_entries(env.storage.as_ref())
             .await
             .unwrap();
@@ -10371,10 +10355,7 @@ mod tests {
         assert_eq!(outcome.status, RestoreStatus::InterruptedDisconnect);
         assert!(outcome.session.is_none());
         assert!(!outcome.revocation_retry_pending);
-        assert_eq!(
-            env.storage.get(STORAGE_KEY_SESSION).await.unwrap(),
-            None
-        );
+        assert_eq!(env.storage.get(STORAGE_KEY_SESSION).await.unwrap(), None);
         assert!(read_revocation_retry_entries(env.storage.as_ref())
             .await
             .unwrap()
@@ -10622,10 +10603,12 @@ mod tests {
             .await
             .unwrap()
             .is_none());
-        assert!(manager.pending_sync_actions().contains(&PendingSyncAction::RemoveIdentity {
-            connected_did: "did:example:owner".to_string(),
-            delegate_did: "did:example:delegate".to_string(),
-        }));
+        assert!(manager
+            .pending_sync_actions()
+            .contains(&PendingSyncAction::RemoveIdentity {
+                connected_did: "did:example:owner".to_string(),
+                delegate_did: "did:example:delegate".to_string(),
+            }));
         assert!(!log
             .lock()
             .unwrap()
