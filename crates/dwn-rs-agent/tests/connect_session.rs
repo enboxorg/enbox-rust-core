@@ -1,7 +1,7 @@
 //! Connect session lifecycle against a real local DWN.
 
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 
 use base64::prelude::{Engine as _, BASE64_URL_SAFE_NO_PAD as base64url};
 use chrono::{DateTime, Utc};
@@ -11,17 +11,23 @@ use dwn_rs_agent::agent::{
 };
 use dwn_rs_agent::auth::native_remote_grants::NativeRemoteGrantSource;
 use dwn_rs_agent::auth::{
-    AuthManager, AuthManagerOptions, CompleteConnectOptions, IdentityDiscovery, MemoryStorage,
+    read_persisted_session, read_revocation_retry_entries, AuthManager, AuthManagerOptions,
+    AuthState, CompleteConnectOptions, DisconnectOptions, IdentityDiscovery, MemoryStorage,
     RemoteGrantFetchRequest, RemoteGrantImportRequest, RemoteGrantSource,
 };
 use dwn_rs_agent::connect::status::{ConnectionCheckOptions, ConnectionState};
 use dwn_rs_agent::connect::types::{ConnectRequest, ConnectResponse};
 use dwn_rs_agent::delegate_decryption::DelegateDecryptionKeyCache;
+use dwn_rs_agent::dwn::{
+    DwnEndpointError, DwnFuture, DwnRequest, DwnResponse, DwnTransportError, RemoteDwnTransport,
+};
 use dwn_rs_agent::permissions::{
     DataEncodedRecord, FetchGrantsParams, NativePermissionBackend, PermissionFuture,
     PermissionGrantEntry, PermissionRecordSigner, PermissionsApi, PermissionsError,
 };
-use dwn_rs_agent::stores::{InMemoryDidStore, InMemoryIdentityStore, InMemoryKeyStore};
+use dwn_rs_agent::stores::{
+    AgentDataStore, InMemoryDidStore, InMemoryIdentityStore, InMemoryKeyStore,
+};
 use dwn_rs_agent::stores::{StoreDwnProcessor, StoreError, StoreFuture};
 use dwn_rs_core::auth::jws::Algorithm;
 use dwn_rs_core::auth::{ed25519_jwk, PrivateJwkSigner, StaticPublicKeyResolver};
@@ -33,8 +39,9 @@ use dwn_rs_core::interfaces::messages::modules::Definition;
 use dwn_rs_core::permissions::{
     parse_permission_grant_record, ConnectSessionMetadata, ConnectSessionTransport,
     PermissionGrantData, PermissionScope, RecordsMethod, RecordsScope, PERMISSIONS_GRANT_PATH,
-    PERMISSIONS_MODULE_URI,
+    PERMISSIONS_MODULE_URI, PERMISSIONS_REVOCATION_PATH,
 };
+use dwn_rs_core::replies::Status;
 use dwn_rs_core::{Descriptor, Fields, Message, Reply};
 use dwn_rs_stores::SqliteNativeDwn;
 use serde_json::{json, Value};
@@ -760,8 +767,61 @@ fn protected_kid(message: &Value) -> String {
     header["kid"].as_str().unwrap().to_string()
 }
 
+#[derive(Clone, Debug)]
+struct RecordedOwnerRequest {
+    endpoint: String,
+    tenant: String,
+    message: Value,
+    has_data: bool,
+}
+
+struct RecordingOwnerTransport {
+    endpoints: Vec<String>,
+    requests: Mutex<Vec<RecordedOwnerRequest>>,
+}
+
+impl RecordingOwnerTransport {
+    fn new() -> Self {
+        Self {
+            endpoints: vec![
+                "https://owner-a.example".to_string(),
+                "https://owner-b.example".to_string(),
+            ],
+            requests: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn requests(&self) -> Vec<RecordedOwnerRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl RemoteDwnTransport for RecordingOwnerTransport {
+    fn resolve_endpoints<'a>(
+        &'a self,
+        _target_did: &'a str,
+    ) -> DwnFuture<'a, Result<Vec<String>, DwnEndpointError>> {
+        let endpoints = self.endpoints.clone();
+        Box::pin(async move { Ok(endpoints) })
+    }
+
+    fn send<'a>(
+        &'a self,
+        endpoint: &'a str,
+        request: &'a DwnRequest,
+    ) -> DwnFuture<'a, Result<DwnResponse, DwnTransportError>> {
+        self.requests.lock().unwrap().push(RecordedOwnerRequest {
+            endpoint: endpoint.to_string(),
+            tenant: request.tenant.clone(),
+            message: request.message.clone(),
+            has_data: request.data.is_some(),
+        });
+        Box::pin(async { Ok(DwnResponse::new(Status::new(202, "Accepted"), json!({}))) })
+    }
+}
+
 #[tokio::test]
-// Covers: ENBOX-CONNECT-008, ENBOX-CONNECT-009, DWN-AUTH-006
+// Covers: ENBOX-CONNECT-008, ENBOX-CONNECT-009, ENBOX-CONNECT-011, DWN-AUTH-006
 async fn completes_a_typescript_connect_response_in_rust() {
     let fixture: Value = serde_json::from_str(
         &std::fs::read_to_string(concat!(
@@ -775,6 +835,8 @@ async fn completes_a_typescript_connect_response_in_rust() {
     let response: ConnectResponse = serde_json::from_value(fixture["response"].clone()).unwrap();
     let provider_did = response.provider_did.clone();
     let delegate_did = response.delegate_did.clone();
+    let grant_id = response.session_revocations[0].grant_id.clone();
+    let revocation_grant_id = response.session_revocations[0].revocation_grant_id.clone();
     let provider_kid = protected_kid(&response.delegate_grants[0]);
     let provider_public = decode_did_jwk(&provider_did);
 
@@ -836,20 +898,24 @@ async fn completes_a_typescript_connect_response_in_rust() {
         1,
         Arc::new(ReadyNetwork),
     );
-    vault
+    let initialization = vault
         .initialize("password", None, Vec::new())
         .await
         .unwrap();
+    let tenant = initialization.portable_did.uri;
     let vault = Arc::new(vault);
+    let storage = Arc::new(MemoryStorage::new());
     let identities = Arc::new(InMemoryIdentityStore::default());
     let dids = Arc::new(InMemoryDidStore::default());
     let keys = Arc::new(InMemoryKeyStore::default());
+    let transport = Arc::new(RecordingOwnerTransport::new());
     let mut options = AuthManagerOptions::new(
         vault,
-        Arc::new(MemoryStorage::new()),
-        IdentityDiscovery::new(identities, dids, keys),
+        storage.clone(),
+        IdentityDiscovery::new(identities.clone(), dids.clone(), keys.clone()),
     );
     options.remote_grant_source = Some(source);
+    options.remote_dwn_transport = Some(transport.clone());
     options.delegate_key_cleaner =
         Some(Arc::new(DelegateDecryptionKeyCache::new(Arc::new(|| {
             at("2025-01-01T00:30:00Z")
@@ -903,4 +969,78 @@ async fn completes_a_typescript_connect_response_in_rust() {
         .await
         .unwrap();
     assert_eq!(check.status.state, ConnectionState::Active);
+
+    let key_curves = |jwks: Vec<ssi_jwk::JWK>| -> BTreeSet<String> {
+        jwks.iter()
+            .map(|jwk| {
+                serde_json::to_value(jwk).unwrap()["crv"]
+                    .as_str()
+                    .unwrap()
+                    .to_string()
+            })
+            .collect()
+    };
+    assert_eq!(
+        key_curves(keys.list(Some(&tenant)).await.unwrap()),
+        BTreeSet::from(["Ed25519".to_string(), "X25519".to_string()])
+    );
+
+    manager
+        .disconnect(DisconnectOptions::default())
+        .await
+        .unwrap();
+
+    assert_eq!(manager.state(), AuthState::Unlocked);
+    assert!(manager.session().is_none());
+    assert!(read_persisted_session(storage.as_ref())
+        .await
+        .unwrap()
+        .is_none());
+    assert!(read_revocation_retry_entries(storage.as_ref())
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(keys.list(Some(&tenant)).await.unwrap().is_empty());
+    assert!(identities
+        .get(Some(&tenant), &delegate_did, false)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(manager.pending_sync_actions().iter().any(|action| matches!(
+        action,
+        dwn_rs_agent::auth::PendingSyncAction::RemoveIdentity {
+            connected_did,
+            delegate_did: removed,
+        } if connected_did == &provider_did && removed == &delegate_did
+    )));
+
+    let requests = transport.requests();
+    assert_eq!(requests.len(), 4);
+    assert!(requests.iter().all(|request| {
+        request.tenant == provider_did
+            && request.has_data
+            && request.endpoint.starts_with("https://owner-")
+    }));
+    assert_eq!(
+        requests
+            .iter()
+            .map(|request| request.endpoint.as_str())
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from(["https://owner-a.example", "https://owner-b.example"])
+    );
+    let first_revocation = requests
+        .iter()
+        .position(|request| {
+            request.message["descriptor"]["modulePath"] == json!(PERMISSIONS_REVOCATION_PATH)
+        })
+        .unwrap();
+    assert_eq!(first_revocation, 2);
+    assert!(requests[..first_revocation].iter().all(|request| {
+        request.message["recordId"] == json!(revocation_grant_id)
+            && request.message["descriptor"]["modulePath"] == json!(PERMISSIONS_GRANT_PATH)
+    }));
+    assert!(requests[first_revocation..].iter().all(|request| {
+        request.message["descriptor"]["modulePath"] == json!(PERMISSIONS_REVOCATION_PATH)
+            && request.message["descriptor"]["parentId"] == json!(grant_id)
+    }));
 }
