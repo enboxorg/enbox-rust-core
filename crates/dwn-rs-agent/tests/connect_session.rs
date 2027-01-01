@@ -930,6 +930,7 @@ async fn completes_a_typescript_connect_response_in_rust() {
             pending,
             &request,
             response,
+            None,
             CompleteConnectOptions::with_password("password"),
         )
         .await
