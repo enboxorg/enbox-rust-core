@@ -569,9 +569,9 @@ mod tests {
         );
 
         // Identity-only execution requires an authenticate-only shape.
+        type Mutation = Box<dyn Fn(&mut Value)>;
         for mutate in [
-            Box::new(|request: &mut Value| request["requestType"] = json!("connect"))
-                as Box<dyn Fn(&mut Value)>,
+            Box::new(|request: &mut Value| request["requestType"] = json!("connect")) as Mutation,
             Box::new(|request: &mut Value| request["permissionRequests"] = json!([{}])),
             Box::new(|request: &mut Value| request["delegateDid"] = json!("did:example:d")),
             Box::new(|request: &mut Value| request["requestedSessionTtlSeconds"] = json!(60)),

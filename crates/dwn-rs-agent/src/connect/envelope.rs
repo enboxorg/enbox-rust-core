@@ -516,6 +516,7 @@ fn open_response_payload(
     Ok(verified.payload)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assert_response_context_and_time(
     aud: &str,
     nonce: &str,
@@ -1491,7 +1492,8 @@ mod tests {
             );
             seal_raw(payload, &provider_signer, header, &ecdh_key)
         };
-        let cases: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
+        type Mutation = Box<dyn Fn(&mut Value)>;
+        let cases: Vec<(&str, Mutation)> = vec![
             ("extra key", Box::new(|p| p["extra"] = json!(true))),
             (
                 "delegateDid",
