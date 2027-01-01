@@ -348,6 +348,10 @@ async fn ts_app_completes_connect_against_the_rust_wallet() {
         Some(revocation_count as u64)
     );
     assert_eq!(result["appSymbols"], json!(wallet_symbols));
+    write_json(
+        &workdir.path().join("rust-done.json"),
+        &json!({"done": true}),
+    );
     finish_fixture(child, "ts-app").await;
 }
 

@@ -5,7 +5,9 @@
 //
 // Prerequisites: `bun` on PATH (override with ENBOX_BUN) and an `enbox`
 // checkout at ENBOX_TS_ROOT with workspace dependencies installed and built
-// (`bun run build`) so sibling package imports resolve.
+// (`bun install && bun run build`). The fixture imports the built package
+// dist entries; package source entries fail under bun source loading because
+// their type re-exports use `.js` specifiers.
 //
 // Modes:
 //   ts-app    - plays the requesting app (ConnectClient + RelayClientTransport)
@@ -34,7 +36,7 @@ if (!enboxTsRoot) {
 
 const importEnbox = (relative) => import(resolve(enboxTsRoot, relative));
 
-const { DwnServer, defaultDwnServerConfig } = await importEnbox('packages/dwn-server/src/index.ts');
+const { DwnServer, defaultDwnServerConfig } = await importEnbox('packages/dwn-server/dist/esm/src/index.js');
 const {
   ConnectClient,
   ConnectProvider,
@@ -45,7 +47,7 @@ const {
   pollRelayComplete,
   postRelayHandshake,
   postRelayResponse,
-} = await importEnbox('packages/connect/src/index.ts');
+} = await importEnbox('packages/connect/dist/esm/index.js');
 
 const MODULE_URI = 'https://example.com/modules/notes';
 const MODULE_DEFINITION = {
@@ -157,6 +159,9 @@ async function runTsApp() {
       sessionRevocationCount: result.sessionRevocations.length,
       appSymbols,
     });
+    // Keep the relay alive until the Rust wallet has observed the completion
+    // marker and read the opened result.
+    await waitForJson(join(workdir, 'rust-done.json'));
   } finally {
     await server.stop().catch(() => {});
   }
@@ -167,8 +172,8 @@ async function runTsWallet() {
   try {
     await writeJson(join(workdir, 'relay.json'), { connectServerUrl });
 
-    const { PlatformAgentTestHarness } = await importEnbox('packages/agent/src/test-harness.ts');
-    const { EnboxUserAgent, executeConnectApproval } = await importEnbox('packages/agent/src/index.ts');
+    const { PlatformAgentTestHarness } = await importEnbox('packages/agent/dist/esm/test-harness.js');
+    const { EnboxUserAgent, executeConnectApproval } = await importEnbox('packages/agent/dist/esm/index.js');
     const testDataLocation = join(workdir, 'wallet-data');
     await mkdir(testDataLocation, { recursive: true });
     const harness = await PlatformAgentTestHarness.setup({
