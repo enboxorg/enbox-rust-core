@@ -840,7 +840,7 @@ fn assert_provider(request: &Value, provider_did: &str) -> Result<(), ConnectAut
 
 fn assert_now(now: i64) -> Result<(), ConnectAuthenticationError> {
     const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
-    if now < 0 || now > MAX_SAFE_INTEGER - CONNECT_AUTHENTICATION_MAX_AGE_SECONDS {
+    if !(0..=MAX_SAFE_INTEGER - CONNECT_AUTHENTICATION_MAX_AGE_SECONDS).contains(&now) {
         return Err(ConnectAuthenticationFailure::ExpiredProof.into());
     }
     Ok(())
@@ -1261,7 +1261,8 @@ mod tests {
     fn malformed_auth_request_matrix() {
         // Covers: ENBOX-CONNECT-013
         let base = valid_authenticate_request();
-        let mutations: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
+        type Mutation = Box<dyn Fn(&mut Value)>;
+        let mutations: Vec<(&str, Mutation)> = vec![
             (
                 "client not did:jwk",
                 Box::new(|r| r["clientDid"] = json!("did:dht:abc")),
