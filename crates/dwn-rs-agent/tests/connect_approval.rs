@@ -373,6 +373,7 @@ fn connect_request(
             language: Some("en".to_string()),
             languages: Some(vec!["en".to_string()]),
             timezone: Some("UTC".to_string()),
+            extra: Default::default(),
         }),
         authentication: None,
         permission_requests: vec![ConnectPermissionRequest {
