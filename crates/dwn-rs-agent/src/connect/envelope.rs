@@ -177,15 +177,16 @@ fn validate_raw_module_metadata(definition: &Map<String, Value>) -> ConnectResul
 }
 
 /// Raw-payload checks that typed deserialization cannot express: explicit
-/// `null` where an optional field is absent-or-typed, any `authentication`
-/// key at all (even `null` or malformed), and the strict top-level key set
-/// plus reserved `$encryption` namespace on each raw `moduleDefinition`.
+/// `null` where an optional field is absent-or-typed, authentication request
+/// validation on the untyped payload, and the strict top-level key set plus
+/// reserved `$encryption` namespace on each raw `moduleDefinition`.
 fn check_raw_request_payload(payload: &Value) -> ConnectResult<()> {
-    if payload.get("authentication").is_some() {
-        return Err(ConnectError::UnsupportedAuthentication);
-    }
-    if payload.get("requestType").and_then(Value::as_str) == Some("authenticate") {
-        return Err(ConnectError::UnsupportedAuthentication);
+    let has_authentication = payload.get("authentication").is_some();
+    let is_authenticate_type =
+        payload.get("requestType").and_then(Value::as_str) == Some("authenticate");
+    if has_authentication || is_authenticate_type {
+        super::owner_authentication::assert_connect_request_authentication(payload)
+            .map_err(|_| ConnectError::InvalidRequest("invalid connect authentication request"))?;
     }
     for field in [
         "appIcon",
@@ -585,22 +586,72 @@ mod tests {
         );
     }
 
-    #[test]
-    fn authenticate_request_is_rejected_on_open() {
-        // Covers: ENBOX-CONNECT-013
+    fn authenticate_request() -> ConnectRequest {
         let mut request = valid_request();
+        request.permission_requests.clear();
+        request.nonce = "abcdefghijklmnopqrstuv".to_string();
+        request.state = "zyxwvutsrqponmlkjihgfea".to_string();
         request.request_type = Some(ConnectRequestType::Authenticate);
+        request.authentication = Some(ConnectAuthenticationParams {
+            version: 1,
+            audience: "https://identity.example".to_string(),
+            challenge: "ABCDEFGHIJKLMNOPQRSTUV".to_string(),
+        });
+        request
+    }
+
+    #[test]
+    fn authentication_requests_open_by_validation() {
+        // Covers: ENBOX-CONNECT-013
         let key = [7u8; 32];
+        let open_dir =
+            |jwe: &str| open_request(jwe, &ConnectRequestDecryption::Dir { request_key: &key });
+        let authenticate = authenticate_request();
         let jwe = seal_request(
-            &request,
+            &authenticate,
             &client_signer(),
             &ConnectRequestEncryption::Dir { request_key: &key },
         )
         .unwrap();
+        let opened =
+            open_request_with_raw(&jwe, &ConnectRequestDecryption::Dir { request_key: &key })
+                .unwrap();
+        assert_eq!(opened.request, authenticate);
         assert_eq!(
-            open_request(&jwe, &ConnectRequestDecryption::Dir { request_key: &key }),
-            Err(ConnectError::UnsupportedAuthentication)
+            opened.raw_payload,
+            serde_json::to_value(&authenticate).unwrap()
         );
+
+        // Hybrid: permission request plus valid authentication params opens.
+        let mut hybrid = valid_request();
+        hybrid.nonce = "abcdefghijklmnopqrstuv".to_string();
+        hybrid.state = "zyxwvutsrqponmlkjihgfea".to_string();
+        hybrid.authentication = Some(ConnectAuthenticationParams {
+            version: 1,
+            audience: "https://identity.example".to_string(),
+            challenge: "ABCDEFGHIJKLMNOPQRSTUV".to_string(),
+        });
+        let jwe = seal_request(
+            &hybrid,
+            &client_signer(),
+            &ConnectRequestEncryption::Dir { request_key: &key },
+        )
+        .unwrap();
+        assert_eq!(open_dir(&jwe).unwrap(), hybrid);
+
+        // Malformed authentication params fail closed.
+        let mut bad = authenticate;
+        bad.authentication.as_mut().unwrap().challenge = "short".to_string();
+        let jwe = seal_request(
+            &bad,
+            &client_signer(),
+            &ConnectRequestEncryption::Dir { request_key: &key },
+        )
+        .unwrap();
+        assert!(matches!(
+            open_dir(&jwe),
+            Err(ConnectError::InvalidRequest(_))
+        ));
     }
 
     #[test]
@@ -1081,15 +1132,24 @@ mod tests {
             p["authentication"] =
                 json!({"version": 1, "audience": "https://identity.example", "challenge": "c"});
         });
-        assert_eq!(open_dir(&jwe), Err(ConnectError::UnsupportedAuthentication));
+        assert!(matches!(
+            open_dir(&jwe),
+            Err(ConnectError::InvalidRequest(_))
+        ));
         let jwe = seal_mutated(&|p: &mut Value| {
             p["authentication"] = Value::Null;
         });
-        assert_eq!(open_dir(&jwe), Err(ConnectError::UnsupportedAuthentication));
+        assert!(matches!(
+            open_dir(&jwe),
+            Err(ConnectError::InvalidRequest(_))
+        ));
         let jwe = seal_mutated(&|p: &mut Value| {
             p["authentication"] = json!({"version": 2});
         });
-        assert_eq!(open_dir(&jwe), Err(ConnectError::UnsupportedAuthentication));
+        assert!(matches!(
+            open_dir(&jwe),
+            Err(ConnectError::InvalidRequest(_))
+        ));
         // delegateDid null on a redirect request.
         let jwe = seal_mutated(&|p: &mut Value| {
             p["reply"] = json!({"mode": "redirect", "callbackUrl": "https://relay.example/cb", "redirectUri": "https://app.example/return"});
