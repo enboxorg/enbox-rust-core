@@ -5,6 +5,21 @@
 //! ([`RelayHttp`]), matching the agent crate's transport-seam doctrine; hosts
 //! supply the concrete client (reqwest, FFI bridge, or an in-process fake in
 //! tests).
+//!
+//! # Popup and `postMessage` channels are host-owned
+//!
+//! There is no Rust popup transport. A browser or webview host that carries a
+//! connect request over a popup or `postMessage` must enforce the channel's
+//! origin pinning itself, mirroring `dweb-connect-messages.ts`:
+//!
+//! - Every outbound message sets an explicit `targetOrigin` and never `"*"`.
+//! - Every inbound message is dropped unless both `event.origin` matches the
+//!   approved wallet origin and `event.source` matches the popup window the
+//!   host opened.
+//!
+//! The agent crate only supplies the envelope side for that channel
+//! (`ReplyDescriptor::PostMessage` and the `ecdh-es` request encryption that
+//! binds the wallet origin into `apv`).
 
 pub mod relay;
 
