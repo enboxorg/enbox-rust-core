@@ -6,6 +6,7 @@ use dwn_rs_core::interfaces::messages::modules::{validate_definition_with_option
 use dwn_rs_core::permissions::PermissionScope;
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
+use std::collections::BTreeMap;
 use std::fmt;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
@@ -381,7 +382,7 @@ pub struct ConnectPermissionRequest {
 }
 
 /// Self-reported client/environment display hints (unauthenticated).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[serde(default)]
 pub struct ConnectClientMetadata {
@@ -397,6 +398,9 @@ pub struct ConnectClientMetadata {
     pub languages: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timezone: Option<String>,
+    /// Unknown keys are preserved so canonical request digests stay exact.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 /// The user-facing purpose of a connect request.
@@ -825,6 +829,26 @@ mod tests {
         let parsed_back: SealedDelegateDid = serde_json::from_value(wire).unwrap();
         assert_eq!(parsed_back, sealed);
         assert!(sealed.has_private_keys());
+    }
+
+    #[test]
+    fn client_metadata_preserves_unknown_keys() {
+        let metadata: ConnectClientMetadata = serde_json::from_value(json!({
+            "origin": "https://app.example",
+            "language": "en",
+            "timezone": "UTC",
+            "futureHint": {"nested": [1, 2]},
+            "custom": "kept"
+        }))
+        .unwrap();
+        assert_eq!(metadata.origin.as_deref(), Some("https://app.example"));
+        assert_eq!(metadata.extra.len(), 2);
+        assert_eq!(metadata.extra["custom"], json!("kept"));
+        let wire = serde_json::to_value(&metadata).unwrap();
+        assert_eq!(wire["futureHint"], json!({"nested": [1, 2]}));
+        assert_eq!(wire["custom"], json!("kept"));
+        let parsed_back: ConnectClientMetadata = serde_json::from_value(wire).unwrap();
+        assert_eq!(parsed_back, metadata);
     }
 
     #[test]
