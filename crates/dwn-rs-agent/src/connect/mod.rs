@@ -19,8 +19,13 @@ pub mod uri;
 pub mod validate_grants;
 
 pub use approval::{
+    create_connect_authentication_proof, execute_connect_authentication,
+    prepare_connect_approval_authentication, prepare_connect_authentication_proof,
     ConnectApprovalApi, ConnectApprovalError, ConnectApprovalErrorKind, ConnectApprovalOutput,
-    ConnectApprovalPhase, ConnectApprovalResult, ExecuteConnectApprovalParams,
-    MintedConnectDelegate, CONNECT_SESSION_DEFAULT_TTL_SECONDS, CONNECT_SESSION_MAX_TTL_SECONDS,
+    ConnectApprovalPhase, ConnectApprovalResult, ConnectAuthenticationApprovalResult,
+    ConnectWalletAuthenticationError, ExecuteConnectApprovalParams,
+    ExecuteConnectAuthenticationParams, MintedConnectDelegate, OwnerAuthenticationApprovalParams,
+    PrepareConnectAuthenticationProofParams, CONNECT_SESSION_DEFAULT_TTL_SECONDS,
+    CONNECT_SESSION_MAX_TTL_SECONDS,
 };
 pub use error::{ConnectError, ConnectResult};

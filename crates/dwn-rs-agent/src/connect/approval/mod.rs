@@ -1,6 +1,7 @@
 //! Connect approval ceremony: pure request checks, session metadata, delegate
 //! minting, module preparation, grant fan-out, and the approval operation.
 
+mod authentication;
 mod checks;
 mod delegate;
 mod fanout;
@@ -9,6 +10,13 @@ mod operation;
 mod plan;
 mod prepare;
 
+pub use self::authentication::{
+    create_connect_authentication_proof, execute_connect_authentication,
+    prepare_connect_approval_authentication, prepare_connect_authentication_proof,
+    ConnectAuthenticationApprovalResult, ConnectWalletAuthenticationError,
+    ExecuteConnectAuthenticationParams, OwnerAuthenticationApprovalParams,
+    PrepareConnectAuthenticationProofParams,
+};
 pub use self::checks::{
     create_connect_session_metadata, is_canonical_http_origin, resolve_session_ttl_seconds,
     validate_approval_request, CheckedApproval, CONNECT_SESSION_DEFAULT_TTL_SECONDS,
@@ -65,6 +73,8 @@ pub enum ConnectApprovalErrorKind {
     InvalidRequest(ConnectError),
     #[error("authentication-only requests use execute_connect_authentication")]
     AuthenticationOnlyRequest,
+    #[error("owner authentication failed: {0}")]
+    OwnerAuthentication(ConnectWalletAuthenticationError),
     #[error("provider DID does not match expectedProviderDid")]
     ProviderMismatch,
     #[error("owner document id '{actual}' does not match provider DID '{expected}'")]
@@ -176,6 +186,7 @@ impl ConnectApprovalErrorKind {
         match self {
             Self::InvalidRequest(_) => "invalid_request",
             Self::AuthenticationOnlyRequest => "authentication_only_request",
+            Self::OwnerAuthentication(error) => error.code(),
             Self::ProviderMismatch => "provider_mismatch",
             Self::OwnerDocumentMismatch { .. } => "owner_document_mismatch",
             Self::InvalidVerifiedOrigin => "invalid_verified_origin",
