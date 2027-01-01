@@ -34,8 +34,10 @@ use super::envelope::{
 };
 use super::error::ConnectError;
 use super::jwe::{b64u_encode, decode_canonical_32, is_all_zero, validate_response_secret};
+use super::jwt::JwtSigner;
 use super::owner_authentication::{ConnectAuthenticationError, ConnectAuthenticationFailure};
-use super::transport::relay::{post_relay_complete, push_par_request};
+use super::provider::{ConnectApproval, ConnectProvider};
+use super::transport::relay::{post_relay_complete, post_relay_response, push_par_request};
 use super::transport::{
     concatenate_url, encode_relay_state, send_relay_request, ConnectRequestProfile,
     ConnectTransportError, RelayHttp, RelayHttpMethod, RelayHttpRequest, RequestProfileEncryption,
@@ -928,6 +930,98 @@ pub async fn complete_redirect_authentication(
     }
 }
 
+/// Generates a fresh 256-bit (32-byte), non-zero redirect response secret.
+pub fn generate_redirect_response_secret() -> Result<Zeroizing<[u8; 32]>, RedirectError> {
+    let mut secret = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *secret)
+        .map_err(|_| RedirectError::Invalid("response secret generation failed"))?;
+    validate_response_secret(&secret[..])?;
+    Ok(secret)
+}
+
+/// Advisory flag for the wallet consent UI: whether `redirect_uri` is
+/// explicitly allowlisted by the manifest published at its origin's
+/// `/.well-known/enbox-app`. Any manifest failure yields `false`.
+pub async fn verify_redirect_uri_manifest(http: &dyn RelayHttp, redirect_uri: &str) -> bool {
+    if validate_redirect_uri(redirect_uri).is_err() {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(redirect_uri) else {
+        return false;
+    };
+    let origin = parsed.origin().ascii_serialization();
+    let manifest = fetch_connect_app_manifest(http, &origin).await;
+    is_redirect_uri_verified_in_manifest(redirect_uri, manifest.as_ref())
+}
+
+/// The wallet's decision for an opened redirect request.
+pub enum RedirectWalletDecision {
+    /// Approve a delegation or combined request.
+    Approved(ConnectApproval),
+    /// Approve an authentication-only request with the owner proof.
+    Authenticated(String),
+    /// Deny the request.
+    Denied,
+}
+
+/// Wallet-side redirect response: seals the approved response (or the literal
+/// `DENIED` token) with the redirect channel binding — a fresh 256-bit
+/// `responseSecret` and never a handshake key — posts it to the request's
+/// `callbackUrl`, and builds the fragment-only return URI. Returns the return
+/// URI for the wallet to navigate to.
+pub async fn respond_to_redirect_request(
+    http: &dyn RelayHttp,
+    request: &ConnectRequest,
+    provider_did: &str,
+    response_signer: &JwtSigner,
+    decision: RedirectWalletDecision,
+    now_unix_seconds: i64,
+) -> Result<String, RedirectError> {
+    let ReplyDescriptor::Redirect {
+        callback_url,
+        redirect_uri,
+    } = &request.reply
+    else {
+        return Err(RedirectError::Invalid(
+            "wallet redirect helper requires a redirect request",
+        ));
+    };
+    let response_secret = match decision {
+        RedirectWalletDecision::Denied => None,
+        _ => Some(generate_redirect_response_secret()?),
+    };
+    let id_token = match decision {
+        RedirectWalletDecision::Denied => CONNECT_DENIED_TOKEN.to_string(),
+        RedirectWalletDecision::Approved(approval) => {
+            let secret = response_secret.as_ref().expect("secret generated");
+            ConnectProvider::seal_approved_response(
+                request,
+                provider_did,
+                approval,
+                response_signer,
+                None,
+                Some(&**secret),
+                now_unix_seconds,
+            )?
+        }
+        RedirectWalletDecision::Authenticated(proof) => {
+            let secret = response_secret.as_ref().expect("secret generated");
+            ConnectProvider::seal_authentication_response(
+                request,
+                provider_did,
+                &proof,
+                response_signer,
+                None,
+                Some(&**secret),
+                now_unix_seconds,
+            )?
+        }
+    };
+    post_relay_response(http, callback_url, &request.state, &id_token).await?;
+    let secret_slice = response_secret.as_ref().map(|secret| &secret[..]);
+    build_redirect_return_uri(redirect_uri, &request.state, secret_slice)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -1581,6 +1675,7 @@ mod tests {
     struct RedirectRelayState {
         request_jwe: String,
         token_answers: VecDeque<TokenAnswer>,
+        callback_tokens: Vec<String>,
         token_gets: usize,
         complete_posts: usize,
     }
@@ -1637,6 +1732,34 @@ mod tests {
                         status: 201,
                         headers: Vec::new(),
                         body: br#"{"ok":true}"#.to_vec(),
+                    })
+                } else if request.url == format!("{CONNECT_SERVER_URL}/callback") {
+                    let body = String::from_utf8_lossy(request.body.as_deref().unwrap_or(&[]))
+                        .into_owned();
+                    let mut id_token = None;
+                    for (name, value) in url::form_urlencoded::parse(body.as_bytes()) {
+                        if name == "id_token" {
+                            id_token = Some(value.into_owned());
+                        }
+                    }
+                    let id_token = id_token.expect("callback carries id_token");
+                    let mut guard = responder_state.lock().unwrap();
+                    guard.callback_tokens.push(id_token.clone());
+                    guard.token_answers.push_back(TokenAnswer::Body(id_token));
+                    Ok(RelayHttpResponse {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: Vec::new(),
+                    })
+                } else if request.url
+                    == format!("https://app.example{APP_MANIFEST_WELL_KNOWN_PATH}")
+                {
+                    Ok(RelayHttpResponse {
+                        status: 200,
+                        headers: Vec::new(),
+                        body: serde_json::json!({"redirectUris": [REDIRECT_URI]})
+                            .to_string()
+                            .into_bytes(),
                     })
                 } else {
                     panic!("unexpected URL {}", request.url);
@@ -1885,7 +2008,6 @@ mod tests {
             .await
             .unwrap();
         let request = open_stored_request(&relay, &prepared.wallet_uri);
-        let response_secret = [7u8; 32];
         let request_payload = serde_json::to_value(&request).unwrap();
         let proof = create_owner_authentication_proof(
             PrepareOwnerAuthenticationProofParams {
@@ -1900,20 +2022,16 @@ mod tests {
         .await
         .unwrap();
         let response_signer = JwtSigner::from_seed([13u8; 32]);
-        let response_jwe = ConnectProvider::seal_authentication_response(
+        let return_url = respond_to_redirect_request(
+            http.as_ref(),
             &request,
             &owner.did,
-            &proof,
             &response_signer,
-            None,
-            Some(&response_secret),
+            RedirectWalletDecision::Authenticated(proof),
             now_unix_seconds(),
         )
+        .await
         .unwrap();
-        relay.set_token(TokenAnswer::Body(response_jwe));
-        let return_url =
-            build_redirect_return_uri(REDIRECT_URI, &request.state, Some(&response_secret))
-                .unwrap();
         let now = prepared.pending_session.created_at_ms + 1_000;
 
         let error = complete_redirect_connect(
@@ -2193,5 +2311,151 @@ mod tests {
             document,
             signer,
         }
+    }
+
+    // Covers: ENBOX-CONNECT-012
+    #[test]
+    fn generates_non_zero_redirect_response_secrets() {
+        let first = generate_redirect_response_secret().unwrap();
+        let second = generate_redirect_response_secret().unwrap();
+        assert_eq!(first.len(), 32);
+        assert!(first.iter().any(|byte| *byte != 0));
+        assert_ne!(*first, *second);
+    }
+
+    // Covers: ENBOX-CONNECT-012
+    #[tokio::test]
+    async fn wallet_manifest_flag_returns_false_when_manifest_is_absent() {
+        let http = FakeHttp::new(|_| {
+            Ok(RelayHttpResponse {
+                status: 404,
+                headers: Vec::new(),
+                body: Vec::new(),
+            })
+        });
+        assert!(!verify_redirect_uri_manifest(http.as_ref(), REDIRECT_URI).await);
+        assert!(!verify_redirect_uri_manifest(http.as_ref(), "not-a-url").await);
+        assert_eq!(http.calls.lock().unwrap().len(), 1);
+    }
+
+    // Covers: ENBOX-CONNECT-012
+    #[tokio::test]
+    async fn wallet_helper_round_trips_through_prepare_and_complete() {
+        let relay = RedirectRelay::new();
+        let http = relay.http_arc();
+        let prepared = prepare_redirect_connect_request(http.as_ref(), base_prepare_params())
+            .await
+            .unwrap();
+        let request = open_stored_request(&relay, &prepared.wallet_uri);
+
+        assert!(verify_redirect_uri_manifest(http.as_ref(), REDIRECT_URI).await);
+        assert!(!verify_redirect_uri_manifest(http.as_ref(), "https://app.example/other").await);
+
+        let delegate_signer = JwtSigner::from_seed([9u8; 32]);
+        let delegate_uri = delegate_signer.did().to_string();
+        let delegate_portable = SealedDelegateDid::new(
+            delegate_uri.clone(),
+            serde_json::json!({"id": delegate_uri}),
+            serde_json::json!({"published": false}),
+            Some(vec![serde_json::json!({
+                "kty": "OKP",
+                "crv": "Ed25519",
+                "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+            })]),
+        )
+        .unwrap();
+        let response_signer = JwtSigner::from_seed([21u8; 32]);
+        let return_uri = respond_to_redirect_request(
+            http.as_ref(),
+            &request,
+            "did:example:owner",
+            &response_signer,
+            RedirectWalletDecision::Approved(ConnectApproval {
+                delegate_did: delegate_uri.clone(),
+                delegate_portable_did: Some(delegate_portable),
+                delegate_grants: Vec::new(),
+                session_revocations: Vec::new(),
+                authentication_proof: None,
+            }),
+            now_unix_seconds(),
+        )
+        .await
+        .unwrap();
+        assert!(return_uri.contains("#enbox_state="));
+        assert!(return_uri.contains("&enbox_key="));
+        assert!(!return_uri.contains('?'));
+
+        let sealed_token = relay
+            .state
+            .lock()
+            .unwrap()
+            .callback_tokens
+            .last()
+            .cloned()
+            .expect("callback posted the sealed response");
+        let now = prepared.pending_session.created_at_ms + 1_000;
+
+        let wrong_secret_uri = {
+            let parsed = parse_redirect_return_uri(&return_uri).unwrap().unwrap();
+            let RedirectReturnPayload::Response { state, .. } = parsed else {
+                panic!("wallet response return URI");
+            };
+            build_redirect_return_uri(REDIRECT_URI, &state, Some(&[8u8; 32])).unwrap()
+        };
+        let error = complete_redirect_connect(
+            complete_options(&relay, &prepared.pending_session, &wrong_secret_uri),
+            now,
+        )
+        .await
+        .unwrap_err();
+        assert!(!error.to_string().is_empty());
+        assert_eq!(relay.complete_posts(), 0);
+        assert_eq!(relay.token_gets(), 1);
+
+        relay.set_token(TokenAnswer::Body(sealed_token));
+        let result = complete_redirect_connect(
+            complete_options(&relay, &prepared.pending_session, &return_uri),
+            now,
+        )
+        .await
+        .unwrap()
+        .expect("wallet-assisted redirect opens");
+        assert_eq!(result.connected_did, "did:example:owner");
+        assert_eq!(result.delegate_portable_did.uri(), delegate_uri);
+        relay.wait_complete().await;
+        assert_eq!(relay.complete_posts(), 1);
+
+        let relay = RedirectRelay::new();
+        let http = relay.http_arc();
+        let prepared = prepare_redirect_connect_request(http.as_ref(), base_prepare_params())
+            .await
+            .unwrap();
+        let request = open_stored_request(&relay, &prepared.wallet_uri);
+        let denied_uri = respond_to_redirect_request(
+            http.as_ref(),
+            &request,
+            "did:example:owner",
+            &response_signer,
+            RedirectWalletDecision::Denied,
+            now_unix_seconds(),
+        )
+        .await
+        .unwrap();
+        assert!(denied_uri.contains("enbox_error=denied"));
+        assert!(!denied_uri.contains("enbox_key="));
+        assert_eq!(
+            relay.state.lock().unwrap().callback_tokens,
+            vec![CONNECT_DENIED_TOKEN.to_string()]
+        );
+        let now = prepared.pending_session.created_at_ms + 1_000;
+        assert!(complete_redirect_connect(
+            complete_options(&relay, &prepared.pending_session, &denied_uri),
+            now
+        )
+        .await
+        .unwrap()
+        .is_none());
+        assert_eq!(relay.token_gets(), 0);
+        assert_eq!(relay.complete_posts(), 0);
     }
 }
