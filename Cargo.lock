@@ -1528,6 +1528,7 @@ dependencies = [
  "hkdf",
  "hmac 0.13.0",
  "pbkdf2",
+ "reqwest",
  "rusqlite",
  "ryu-js",
  "serde",
