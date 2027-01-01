@@ -389,6 +389,7 @@ pub async fn fetch_connect_app_manifest(
             url: format!("{origin}{APP_MANIFEST_WELL_KNOWN_PATH}"),
             headers: Vec::new(),
             body: None,
+            follow_redirects: false,
             timeout: APP_MANIFEST_TIMEOUT,
         },
         None,
@@ -696,6 +697,7 @@ async fn try_fetch_redirect_token_attempt(
             url: token_url.to_string(),
             headers: Vec::new(),
             body: None,
+            follow_redirects: true,
             timeout,
         },
         None,
@@ -1216,6 +1218,10 @@ mod tests {
         let http = FakeHttp::new(|request| {
             assert_eq!(request.method, RelayHttpMethod::Get);
             assert_eq!(request.timeout, APP_MANIFEST_TIMEOUT);
+            assert!(
+                !request.follow_redirects,
+                "manifest fetch must not follow redirects"
+            );
             Ok(response(
                 200,
                 &serde_json::json!({

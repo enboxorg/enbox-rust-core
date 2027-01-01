@@ -80,6 +80,10 @@ pub struct RelayHttpRequest {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Option<Vec<u8>>,
+    /// Whether the host may follow HTTP redirects for this request. Hosts must
+    /// not follow redirects when this is `false`: the app-manifest fetch relies
+    /// on it so a redirect cannot escape the origin pin.
+    pub follow_redirects: bool,
     /// Per-request abort budget the host must honour.
     pub timeout: Duration,
 }
@@ -99,7 +103,8 @@ impl RelayHttpResponse {
     }
 }
 
-/// Host-owned HTTP client seam for the connect relay routes.
+/// Host-owned HTTP client seam for the connect relay routes. Implementations
+/// must honour [`RelayHttpRequest::follow_redirects`].
 pub trait RelayHttp: Send + Sync {
     fn request<'a>(
         &'a self,
