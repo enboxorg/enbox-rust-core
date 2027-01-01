@@ -269,6 +269,14 @@ fn check_raw_response_payload(payload: &Value) -> ConnectResult<()> {
     Ok(())
 }
 
+/// An opened request together with the raw verified JWT payload, which
+/// preserves unknown keys needed by the canonical authentication digest.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OpenedConnectRequest {
+    pub request: ConnectRequest,
+    pub raw_payload: Value,
+}
+
 /// Opens a sealed connect request: decrypts with the channel-pinned
 /// allow-list, checks header/origin binding, verifies the JWT, validates
 /// the request shape, and checks `signer == clientDid`.
@@ -276,6 +284,15 @@ pub fn open_request(
     jwe: &str,
     decryption: &ConnectRequestDecryption<'_>,
 ) -> ConnectResult<ConnectRequest> {
+    Ok(open_request_with_raw(jwe, decryption)?.request)
+}
+
+/// Opens a sealed connect request and returns the raw signed payload
+/// alongside the typed request.
+pub fn open_request_with_raw(
+    jwe: &str,
+    decryption: &ConnectRequestDecryption<'_>,
+) -> ConnectResult<OpenedConnectRequest> {
     let (plaintext, header, wallet_origin) = match decryption {
         ConnectRequestDecryption::Dir { request_key } => {
             let (plaintext, header) =
@@ -310,14 +327,18 @@ pub fn open_request(
         .map_err(|_| ConnectError::MalformedJwt("payload must be UTF-8"))?;
     let verified = verify_jwt(jwt)?;
     check_raw_request_payload(&verified.payload)?;
-    let request: ConnectRequest = serde_json::from_value(verified.payload).map_err(|_| {
+    let raw_payload = verified.payload;
+    let request: ConnectRequest = serde_json::from_value(raw_payload.clone()).map_err(|_| {
         ConnectError::InvalidRequest("payload does not match the ConnectRequest shape")
     })?;
     validate_connect_request(&request)?;
     if verified.signer_did != request.client_did {
         return Err(ConnectError::SignerMismatch);
     }
-    Ok(request)
+    Ok(OpenedConnectRequest {
+        request,
+        raw_payload,
+    })
 }
 
 /// Signs a connect response as a JWT and seals it to the request's

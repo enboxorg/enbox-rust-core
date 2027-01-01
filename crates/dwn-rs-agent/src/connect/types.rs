@@ -577,12 +577,12 @@ fn parse_safe_connect_url(
     Ok(parsed)
 }
 
-fn validate_callback_url(value: &str) -> ConnectResult<()> {
+pub(crate) fn validate_callback_url(value: &str) -> ConnectResult<()> {
     parse_safe_connect_url(value, ConnectError::InvalidRequest)?;
     Ok(())
 }
 
-fn validate_redirect_uri(value: &str) -> ConnectResult<()> {
+pub(crate) fn validate_redirect_uri(value: &str) -> ConnectResult<()> {
     let parsed = parse_safe_connect_url(value, ConnectError::InvalidRequest)?;
     if !parsed.query().unwrap_or_default().is_empty() || value.contains('?') {
         return Err(ConnectError::InvalidRequest(
