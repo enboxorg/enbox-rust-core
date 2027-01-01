@@ -13,6 +13,7 @@ pub mod jwe;
 pub mod jwt;
 pub mod owner_authentication;
 pub mod provider;
+pub mod redirect;
 pub mod sas;
 pub mod status;
 pub mod transport;
