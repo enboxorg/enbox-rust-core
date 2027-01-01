@@ -1,0 +1,115 @@
+{
+  "digest": "OSC9QYMMO_pUKN4d33l8qGE72fOUVkFXBEeN7KK8ouo",
+  "inputs": {
+    "audience": "https://identity.example",
+    "challenge": "ABCDEFGHIJKLMNOPQRSTUV",
+    "now": 1800000000
+  },
+  "oracle": "rust",
+  "request": {
+    "appName": "Test identity provider",
+    "authentication": {
+      "audience": "https://identity.example",
+      "challenge": "ABCDEFGHIJKLMNOPQRSTUV",
+      "version": 1
+    },
+    "clientDid": "did:jwk:eyJr",
+    "nonce": "abcdefghijklmnopqrstuv",
+    "permissionRequests": [],
+    "reply": {
+      "mode": "post_message"
+    },
+    "requestType": "authenticate",
+    "responseKey": {
+      "crv": "X25519",
+      "kty": "OKP",
+      "x": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    },
+    "state": "zyxwvutsrqponmlkjihgfea",
+    "supportedDidMethods": [
+      "did:example"
+    ]
+  },
+  "schemaVersion": 1,
+  "source": {
+    "generator": "BLESS_CONNECT_AUTH_FIXTURES=1",
+    "repository": "enboxorg/enbox-rust-core",
+    "tool": "crates/dwn-rs-agent/tests/connect_owner_auth_interop.rs"
+  },
+  "vectors": {
+    "edDsa": {
+      "algorithm": "EdDSA",
+      "document": {
+        "authentication": [
+          "did:example:owner#login"
+        ],
+        "id": "did:example:owner",
+        "verificationMethod": [
+          {
+            "controller": "did:example:owner",
+            "id": "did:example:owner#login",
+            "publicKeyJwk": {
+              "crv": "Ed25519",
+              "kty": "OKP",
+              "x": "RFs9HK2cTyyCXp0YOagrqRPLvUvpnw_LxEG5VdVyLns"
+            },
+            "type": "JsonWebKey2020"
+          }
+        ]
+      },
+      "methodId": "did:example:owner#login",
+      "proof": "eyJhbGciOiJFZERTQSIsImtpZCI6ImRpZDpleGFtcGxlOm93bmVyI2xvZ2luIiwidHlwIjoiZW5ib3gtY29ubmVjdC1vd25lci1hdXRoZW50aWNhdGlvbitqd3QifQ.eyJhdWQiOiJodHRwczovL2lkZW50aXR5LmV4YW1wbGUiLCJleHAiOjE4MDAwMDAzMDAsImlhdCI6MTgwMDAwMDAwMCwiaXNzIjoiZGlkOmV4YW1wbGU6b3duZXIiLCJub25jZSI6IkFCQ0RFRkdISUpLTE1OT1BRUlNUVVYiLCJwdXJwb3NlIjoiZW5ib3gtY29ubmVjdC1hdXRoZW50aWNhdGlvbiIsInJlcXVlc3RfaGFzaCI6Ik9TQzlRWU1NT19wVUtONGQzM2w4cUdFNzJmT1VWa0ZYQkVlTjdLSzhvdW8iLCJzdWIiOiJkaWQ6ZXhhbXBsZTpvd25lciJ9._ueGQgHYHZv08AFthuDeZpP02oG8rgrQm9Pqn3zTTJXtyA56xtOPY_AvWU4dY5-ZfZuIVt78xdg75pcUmpfkBg",
+      "providerDid": "did:example:owner"
+    },
+    "es256": {
+      "algorithm": "ES256",
+      "document": {
+        "authentication": [
+          "did:example:owner#login"
+        ],
+        "id": "did:example:owner",
+        "verificationMethod": [
+          {
+            "controller": "did:example:owner",
+            "id": "did:example:owner#login",
+            "publicKeyJwk": {
+              "crv": "P-256",
+              "kty": "EC",
+              "x": "9zyn7ll9McPYZnArW3b-zfbXJQWq7KVf0ysl0Jxo02Y",
+              "y": "fRiv6azmoebHdCNKGU0jJ-UGwk-nYpyC8-nFycAd1tk"
+            },
+            "type": "JsonWebKey2020"
+          }
+        ]
+      },
+      "methodId": "did:example:owner#login",
+      "proof": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImRpZDpleGFtcGxlOm93bmVyI2xvZ2luIiwidHlwIjoiZW5ib3gtY29ubmVjdC1vd25lci1hdXRoZW50aWNhdGlvbitqd3QifQ.eyJhdWQiOiJodHRwczovL2lkZW50aXR5LmV4YW1wbGUiLCJleHAiOjE4MDAwMDAzMDAsImlhdCI6MTgwMDAwMDAwMCwiaXNzIjoiZGlkOmV4YW1wbGU6b3duZXIiLCJub25jZSI6IkFCQ0RFRkdISUpLTE1OT1BRUlNUVVYiLCJwdXJwb3NlIjoiZW5ib3gtY29ubmVjdC1hdXRoZW50aWNhdGlvbiIsInJlcXVlc3RfaGFzaCI6Ik9TQzlRWU1NT19wVUtONGQzM2w4cUdFNzJmT1VWa0ZYQkVlTjdLSzhvdW8iLCJzdWIiOiJkaWQ6ZXhhbXBsZTpvd25lciJ9.CUpnBZqSuIrqG46lDN7o0ie_D7cR-Jz7EmezRsSj8wWYg8G4QgQrJMd6SDtT8Se4czgPZM0NQgWN84ce_NuYcg",
+      "providerDid": "did:example:owner"
+    },
+    "es256k": {
+      "algorithm": "ES256K",
+      "document": {
+        "authentication": [
+          "did:example:owner#login"
+        ],
+        "id": "did:example:owner",
+        "verificationMethod": [
+          {
+            "controller": "did:example:owner",
+            "id": "did:example:owner#login",
+            "publicKeyJwk": {
+              "crv": "secp256k1",
+              "kty": "EC",
+              "x": "BFKq9EEnBGJROw5KNB2u7x5G1QDKvwZiXVLIXdN_TUo",
+              "y": "7rZ4ak7t9kVVZEjQkNisZ8rzFrb4Vc0Quu1e738gJHo"
+            },
+            "type": "JsonWebKey2020"
+          }
+        ]
+      },
+      "methodId": "did:example:owner#login",
+      "proof": "eyJhbGciOiJFUzI1NksiLCJraWQiOiJkaWQ6ZXhhbXBsZTpvd25lciNsb2dpbiIsInR5cCI6ImVuYm94LWNvbm5lY3Qtb3duZXItYXV0aGVudGljYXRpb24rand0In0.eyJhdWQiOiJodHRwczovL2lkZW50aXR5LmV4YW1wbGUiLCJleHAiOjE4MDAwMDAzMDAsImlhdCI6MTgwMDAwMDAwMCwiaXNzIjoiZGlkOmV4YW1wbGU6b3duZXIiLCJub25jZSI6IkFCQ0RFRkdISUpLTE1OT1BRUlNUVVYiLCJwdXJwb3NlIjoiZW5ib3gtY29ubmVjdC1hdXRoZW50aWNhdGlvbiIsInJlcXVlc3RfaGFzaCI6Ik9TQzlRWU1NT19wVUtONGQzM2w4cUdFNzJmT1VWa0ZYQkVlTjdLSzhvdW8iLCJzdWIiOiJkaWQ6ZXhhbXBsZTpvd25lciJ9.WntYYvl7jybOP79RJ_HtIlOicNsiDoZzwc0nZvTXHJ97b1qmtJrbU2qu5sD7WwOu06qJYGZSJxhX4uVVk-hetg",
+      "providerDid": "did:example:owner"
+    }
+  }
+}
