@@ -7,10 +7,13 @@ use dwn_rs_core::permissions::{
 };
 
 use crate::agent::PortableDid;
+use crate::connect::error::ConnectError;
 use crate::connect::jwe::b64u_encode;
 use crate::connect::provider::assert_expected_provider_did;
 use crate::connect::sas::VerifiedHandshake;
-use crate::connect::types::{validate_connect_request, ConnectRequest, ReplyDescriptor};
+use crate::connect::types::{
+    validate_connect_request, ConnectRequest, ConnectRequestType, ReplyDescriptor,
+};
 
 use super::{
     ConnectApprovalError, ConnectApprovalErrorKind, ConnectApprovalPhase, ConnectApprovalResult,
@@ -221,6 +224,15 @@ pub fn validate_approval_request(
     sas_evidence: Option<&VerifiedHandshake>,
     approved_session_ttl_seconds: Option<f64>,
 ) -> ConnectApprovalResult<CheckedApproval> {
+    // The approval ceremony is delegate-only; authentication-bearing requests
+    // are handled outside it.
+    if request.request_type == Some(ConnectRequestType::Authenticate)
+        || request.authentication.is_some()
+    {
+        return Err(check_error(ConnectApprovalErrorKind::InvalidRequest(
+            ConnectError::UnsupportedAuthentication,
+        )));
+    }
     validate_connect_request(request)
         .map_err(|error| check_error(ConnectApprovalErrorKind::InvalidRequest(error)))?;
 
@@ -322,8 +334,7 @@ pub fn validate_approval_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::connect::error::ConnectError;
-    use crate::connect::types::{ConnectRequestType, X25519PrivateJwk};
+    use crate::connect::types::{ConnectAuthenticationParams, X25519PrivateJwk};
     use dwn_rs_core::interfaces::messages::modules::{Action, ActionRole, Can, RuleSet, Type};
     use dwn_rs_core::permissions::{RecordsMethod, RecordsScope};
     use serde_json::{json, Number};
@@ -447,6 +458,39 @@ mod tests {
         assert!(matches!(
             check_kind(&hybrid, &owner(), None, None),
             Some(ConnectApprovalErrorKind::InvalidRequest(_))
+        ));
+
+        // Valid authentication-only and hybrid requests are rejected at the
+        // checks phase before any approval side effects.
+        let mut valid_authenticate = request();
+        valid_authenticate.permission_requests.clear();
+        valid_authenticate.request_type = Some(ConnectRequestType::Authenticate);
+        valid_authenticate.nonce = "abcdefghijklmnopqrstuv".to_string();
+        valid_authenticate.state = "zyxwvutsrqponmlkjihgfea".to_string();
+        valid_authenticate.authentication = Some(ConnectAuthenticationParams {
+            version: 1,
+            audience: "https://identity.example".to_string(),
+            challenge: "ABCDEFGHIJKLMNOPQRSTUV".to_string(),
+        });
+        assert!(matches!(
+            check_kind(&valid_authenticate, &owner(), None, None),
+            Some(ConnectApprovalErrorKind::InvalidRequest(
+                ConnectError::UnsupportedAuthentication
+            ))
+        ));
+        let mut valid_hybrid = request();
+        valid_hybrid.nonce = "abcdefghijklmnopqrstuv".to_string();
+        valid_hybrid.state = "zyxwvutsrqponmlkjihgfea".to_string();
+        valid_hybrid.authentication = Some(ConnectAuthenticationParams {
+            version: 1,
+            audience: "https://identity.example".to_string(),
+            challenge: "ABCDEFGHIJKLMNOPQRSTUV".to_string(),
+        });
+        assert!(matches!(
+            check_kind(&valid_hybrid, &owner(), None, None),
+            Some(ConnectApprovalErrorKind::InvalidRequest(
+                ConnectError::UnsupportedAuthentication
+            ))
         ));
         let mut invalid = request();
         invalid.nonce = String::new();

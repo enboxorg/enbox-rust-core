@@ -26,3 +26,4 @@ pub use approval::{
     MintedConnectDelegate, CONNECT_SESSION_DEFAULT_TTL_SECONDS, CONNECT_SESSION_MAX_TTL_SECONDS,
 };
 pub use error::{ConnectError, ConnectResult};
+pub use types::ConnectAuthenticationResponse;

@@ -2,14 +2,14 @@
 //! response with channel binding, and the deny token.
 
 use super::envelope::{
-    open_request, open_request_with_raw, seal_response, ConnectRequestDecryption,
-    OpenedConnectRequest,
+    open_request, open_request_with_raw, seal_authentication_response, seal_response,
+    ConnectRequestDecryption, OpenedConnectRequest,
 };
 use super::error::{ConnectError, ConnectResult, KEY_BYTE_LENGTH};
 use super::jwt::JwtSigner;
 use super::types::{
-    ConnectRequest, ConnectRequestType, ConnectResponse, ReplyDescriptor, SealedDelegateDid,
-    SessionRevocation, CONNECT_DENIED_TOKEN,
+    ConnectAuthenticationResponse, ConnectRequest, ConnectRequestType, ConnectResponse,
+    ReplyDescriptor, SealedDelegateDid, SessionRevocation, CONNECT_DENIED_TOKEN,
 };
 use serde_json::Value;
 
@@ -101,14 +101,12 @@ impl ConnectProvider {
     ) -> ConnectResult<String> {
         assert_expected_provider_did(request, provider_did)?;
         assert_channel_binding(request, handshake_key, response_secret)?;
-        if request.authentication.is_some()
-            || request.request_type == Some(ConnectRequestType::Authenticate)
-        {
+        if request.request_type == Some(ConnectRequestType::Authenticate) {
             return Err(ConnectError::UnsupportedAuthentication);
         }
-        if approval.authentication_proof.is_some() {
+        if request.authentication.is_some() != approval.authentication_proof.is_some() {
             return Err(ConnectError::InvalidResponse(
-                "authenticationProof without an authentication request",
+                "authenticationProof must match the authentication request",
             ));
         }
         match &request.delegate_did {
@@ -138,10 +136,54 @@ impl ConnectProvider {
             delegate_grants: approval.delegate_grants,
             delegate_portable_did: approval.delegate_portable_did,
             session_revocations: approval.session_revocations,
-            authentication_proof: None,
+            authentication_proof: approval.authentication_proof,
             response_type: None,
         };
         seal_response(
+            &response,
+            signer,
+            &request.response_key,
+            handshake_key,
+            response_secret,
+        )
+    }
+
+    /// Seals an authentication-only approval's proof into the exact 8-key
+    /// authentication response variant.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_authentication_response(
+        request: &ConnectRequest,
+        provider_did: &str,
+        authentication_proof: &str,
+        signer: &JwtSigner,
+        handshake_key: Option<&super::types::X25519PublicJwk>,
+        response_secret: Option<&[u8; KEY_BYTE_LENGTH]>,
+        now_unix_seconds: i64,
+    ) -> ConnectResult<String> {
+        assert_expected_provider_did(request, provider_did)?;
+        assert_channel_binding(request, handshake_key, response_secret)?;
+        let raw = serde_json::to_value(request)
+            .map_err(|_| ConnectError::InvalidRequest("request must serialize"))?;
+        super::owner_authentication::assert_connect_authentication_request(&raw)
+            .map_err(|_| ConnectError::InvalidRequest("invalid connect authentication request"))?;
+        if authentication_proof.is_empty() {
+            return Err(ConnectError::InvalidResponse(
+                "authenticationProof must not be empty",
+            ));
+        }
+        let response = ConnectAuthenticationResponse {
+            response_type: "authentication".to_string(),
+            provider_did: provider_did.to_string(),
+            aud: request.client_did.clone(),
+            iat: now_unix_seconds,
+            exp: now_unix_seconds
+                .checked_add(CONNECT_RESPONSE_TTL_SECONDS)
+                .ok_or(ConnectError::InvalidTimeWindow)?,
+            nonce: request.nonce.clone(),
+            state: request.state.clone(),
+            authentication_proof: authentication_proof.to_string(),
+        };
+        seal_authentication_response(
             &response,
             signer,
             &request.response_key,
@@ -432,22 +474,172 @@ mod tests {
             Err(ConnectError::DelegateMismatch)
         );
 
-        // Authentication-bearing requests and stray proofs never seal.
+        // Hybrid requests need exactly one proof; stray proofs never seal.
         let mut authenticated = request(json!({"mode": "post_message"}));
+        authenticated.nonce = "abcdefghijklmnopqrstuv".to_string();
+        authenticated.state = "zyxwvutsrqponmlkjihgfea".to_string();
         authenticated.authentication = Some(crate::connect::types::ConnectAuthenticationParams {
             version: 1,
             audience: "https://identity.example".to_string(),
-            challenge: "challenge".to_string(),
+            challenge: "ABCDEFGHIJKLMNOPQRSTUV".to_string(),
         });
-        assert_eq!(
-            seal(&authenticated, approval(true), None, None),
-            Err(ConnectError::UnsupportedAuthentication)
-        );
-        let mut with_proof = approval(true);
-        with_proof.authentication_proof = Some("proof".to_string());
         assert!(matches!(
-            seal(&post_message, with_proof, None, None),
+            seal(&authenticated, approval(true), None, None),
             Err(ConnectError::InvalidResponse(_))
         ));
+        let mut with_proof = approval(true);
+        with_proof.authentication_proof = Some("proof".to_string());
+        let jwe = seal(&authenticated, with_proof, None, None).expect("hybrid response seals");
+        let opened = crate::connect::envelope::open_response(
+            &jwe,
+            &X25519PrivateJwk::from_bytes([0x22u8; 32]),
+            &crate::connect::envelope::ExpectedResponse {
+                client_did: &authenticated.client_did,
+                nonce: &authenticated.nonce,
+                state: &authenticated.state,
+                provider_did: Some("did:jwk:provider"),
+                handshake_key: None,
+            },
+            None,
+            NOW,
+        )
+        .expect("hybrid response opens");
+        assert_eq!(opened.authentication_proof.as_deref(), Some("proof"));
+        let mut stray = approval(true);
+        stray.authentication_proof = Some("proof".to_string());
+        assert!(matches!(
+            seal(&post_message, stray, None, None),
+            Err(ConnectError::InvalidResponse(_))
+        ));
+    }
+
+    #[test]
+    fn authentication_only_response_seals_and_opens() {
+        // Covers: ENBOX-CONNECT-013
+        let signer = JwtSigner::from_seed([9u8; 32]);
+        let handshake = X25519PrivateJwk::from_bytes([0x44u8; 32]).to_public();
+        let secret = [0x55u8; 32];
+        let recipient = X25519PrivateJwk::from_bytes([0x22u8; 32]);
+        let mut authenticate = request(json!({"mode": "post_message"}));
+        authenticate.nonce = "abcdefghijklmnopqrstuv".to_string();
+        authenticate.state = "zyxwvutsrqponmlkjihgfea".to_string();
+        authenticate.request_type = Some(ConnectRequestType::Authenticate);
+        authenticate.authentication = Some(crate::connect::types::ConnectAuthenticationParams {
+            version: 1,
+            audience: "https://identity.example".to_string(),
+            challenge: "ABCDEFGHIJKLMNOPQRSTUV".to_string(),
+        });
+        let jwe = ConnectProvider::seal_authentication_response(
+            &authenticate,
+            "did:jwk:provider",
+            "proof",
+            &signer,
+            None,
+            None,
+            NOW,
+        )
+        .expect("authentication response seals");
+        let opened = crate::connect::envelope::open_authentication_response(
+            &jwe,
+            &recipient,
+            &ExpectedResponse {
+                client_did: &authenticate.client_did,
+                nonce: &authenticate.nonce,
+                state: &authenticate.state,
+                provider_did: Some("did:jwk:provider"),
+                handshake_key: None,
+            },
+            None,
+            NOW,
+        )
+        .expect("authentication response opens");
+        assert_eq!(opened.authentication_proof, "proof");
+        assert_eq!(opened.iat, NOW);
+        assert_eq!(opened.exp, NOW + CONNECT_RESPONSE_TTL_SECONDS);
+
+        // Empty proof, non-authenticate requests, and provider mismatch reject.
+        assert!(matches!(
+            ConnectProvider::seal_authentication_response(
+                &authenticate,
+                "did:jwk:provider",
+                "",
+                &signer,
+                None,
+                None,
+                NOW,
+            ),
+            Err(ConnectError::InvalidResponse(_))
+        ));
+        let mut plain = authenticate.clone();
+        plain.request_type = Some(ConnectRequestType::Connect);
+        assert!(matches!(
+            ConnectProvider::seal_authentication_response(
+                &plain,
+                "did:jwk:provider",
+                "proof",
+                &signer,
+                None,
+                None,
+                NOW,
+            ),
+            Err(ConnectError::InvalidRequest(_))
+        ));
+        let mut with_expected = authenticate.clone();
+        with_expected.expected_provider_did = Some("did:jwk:provider".to_string());
+        assert_eq!(
+            ConnectProvider::seal_authentication_response(
+                &with_expected,
+                "did:jwk:other",
+                "proof",
+                &signer,
+                None,
+                None,
+                NOW,
+            ),
+            Err(ConnectError::ProviderMismatch)
+        );
+
+        // Channel binding applies to the authentication variant too.
+        let mut direct = authenticate.clone();
+        direct.reply = ReplyDescriptor::DirectPost {
+            callback_url: "https://relay.example/cb".to_string(),
+        };
+        assert_eq!(
+            ConnectProvider::seal_authentication_response(
+                &direct,
+                "did:jwk:provider",
+                "proof",
+                &signer,
+                None,
+                None,
+                NOW,
+            ),
+            Err(ConnectError::ChannelBinding)
+        );
+        assert!(ConnectProvider::seal_authentication_response(
+            &direct,
+            "did:jwk:provider",
+            "proof",
+            &signer,
+            Some(&handshake),
+            None,
+            NOW,
+        )
+        .is_ok());
+        let mut redirect = authenticate.clone();
+        redirect.reply = ReplyDescriptor::Redirect {
+            callback_url: "https://relay.example/cb".to_string(),
+            redirect_uri: "https://identity.example/return".to_string(),
+        };
+        assert!(ConnectProvider::seal_authentication_response(
+            &redirect,
+            "did:jwk:provider",
+            "proof",
+            &signer,
+            None,
+            Some(&secret),
+            NOW,
+        )
+        .is_ok());
     }
 }
