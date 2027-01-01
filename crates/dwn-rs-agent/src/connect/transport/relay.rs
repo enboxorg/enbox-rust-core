@@ -185,6 +185,38 @@ pub async fn post_relay_handshake(
     Ok(())
 }
 
+/// Posts the observational completion marker for `state` to the relay's
+/// `complete` route derived from `connect_server_url`.
+pub async fn post_relay_complete(
+    http: &dyn RelayHttp,
+    connect_server_url: &str,
+    state: &str,
+    timeout: Duration,
+    cancellation: Option<&CancellationToken>,
+) -> ConnectTransportResult<()> {
+    let complete_url = concatenate_url(connect_server_url, "complete")?;
+    let body = serde_json::to_vec(&json!({"state": state}))
+        .map_err(|_| ConnectTransportError::InvalidRequest("completion body must serialize"))?;
+    let response = send_relay_request(
+        http,
+        RelayHttpRequest {
+            method: RelayHttpMethod::Post,
+            url: complete_url,
+            headers: json_headers(),
+            body: Some(body),
+            timeout,
+        },
+        cancellation,
+    )
+    .await?;
+    if !response.is_success() {
+        return Err(ConnectTransportError::CompletionFailed {
+            status: response.status,
+        });
+    }
+    Ok(())
+}
+
 /// Posts the sealed response JWE, or the literal `DENIED` token, to the
 /// request's `callback_url` as a form-encoded `id_token` and `state` body.
 pub async fn post_relay_response(
@@ -424,27 +456,14 @@ impl RelayClientTransport {
             .state
             .clone()
             .ok_or(ConnectTransportError::ProfileRequired("confirm_complete"))?;
-        let complete_url = concatenate_url(&self.connect_server_url, "complete")?;
-        let body = serde_json::to_vec(&json!({"state": state}))
-            .map_err(|_| ConnectTransportError::InvalidRequest("completion body must serialize"))?;
-        let response = send_relay_request(
+        post_relay_complete(
             self.http.as_ref(),
-            RelayHttpRequest {
-                method: RelayHttpMethod::Post,
-                url: complete_url,
-                headers: json_headers(),
-                body: Some(body),
-                timeout: RELAY_HTTP_TIMEOUT,
-            },
+            &self.connect_server_url,
+            &state,
+            RELAY_HTTP_TIMEOUT,
             None,
         )
-        .await?;
-        if !response.is_success() {
-            return Err(ConnectTransportError::CompletionFailed {
-                status: response.status,
-            });
-        }
-        Ok(())
+        .await
     }
 
     async fn poll_response_cycle(

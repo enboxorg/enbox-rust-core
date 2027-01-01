@@ -16,29 +16,37 @@
 //!    with both the pending response private key and the fragment secret.
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
+use dwn_rs_core::auth::resolver::DidResolver;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use super::client::{
-    create_and_seal_connect_request, ConnectClientError, ConnectRequestInput,
-    OnAuthenticationRequest,
+    create_and_seal_connect_request, verify_response_authentication, ConnectAuthenticationResult,
+    ConnectClientError, ConnectRequestInput, ConnectResult, OnAuthenticationRequest,
+};
+use super::envelope::{
+    now_unix_seconds, open_authentication_response, open_response, ExpectedResponse,
 };
 use super::error::ConnectError;
 use super::jwe::{b64u_encode, decode_canonical_32, is_all_zero, validate_response_secret};
-use super::transport::relay::push_par_request;
+use super::owner_authentication::{ConnectAuthenticationError, ConnectAuthenticationFailure};
+use super::transport::relay::{post_relay_complete, push_par_request};
 use super::transport::{
-    concatenate_url, send_relay_request, ConnectRequestProfile, ConnectTransportError, RelayHttp,
-    RelayHttpMethod, RelayHttpRequest, RequestProfileEncryption, RELAY_HTTP_TIMEOUT,
+    concatenate_url, encode_relay_state, send_relay_request, ConnectRequestProfile,
+    ConnectTransportError, RelayHttp, RelayHttpMethod, RelayHttpRequest, RequestProfileEncryption,
+    RELAY_HTTP_TIMEOUT,
 };
 use super::types::{
     is_safe_connect_origin, validate_redirect_uri, ConnectAuthenticationParams,
     ConnectClientMetadata, ConnectPermissionRequest, ConnectRequest, ConnectRequestType,
-    ReplyDescriptor, X25519PrivateJwk,
+    ReplyDescriptor, SealedDelegateDid, X25519PrivateJwk, CONNECT_DENIED_TOKEN,
 };
+use crate::agent::PortableDid;
 
 /// Well-known path an app origin publishes to allowlist its exact `redirectUri` values.
 pub const APP_MANIFEST_WELL_KNOWN_PATH: &str = "/.well-known/enbox-app";
@@ -50,6 +58,7 @@ const PENDING_SESSION_FUTURE_SKEW_MS: i64 = 60_000;
 const APP_MANIFEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_APP_MANIFEST_BYTES: usize = 65_536;
 const MAX_APP_MANIFEST_REDIRECT_URIS: usize = 32;
+const RETRYABLE_TOKEN_HTTP_STATUSES: [u16; 6] = [204, 404, 429, 502, 503, 504];
 const REDIRECT_RETURN_STATE_PARAM: &str = "enbox_state";
 const REDIRECT_RETURN_KEY_PARAM: &str = "enbox_key";
 const REDIRECT_RETURN_ERROR_PARAM: &str = "enbox_error";
@@ -59,12 +68,20 @@ const REDIRECT_RETURN_ERROR_PARAM: &str = "enbox_error";
 pub enum RedirectError {
     #[error("connect: {0}")]
     Invalid(&'static str),
+    #[error("connect: redirect token fetch failed with HTTP {status}")]
+    TokenHttp { status: u16 },
+    #[error(
+        "connect: redirect response was not found on the relay (it may have expired or already been consumed)"
+    )]
+    TokenNotFound,
     #[error(transparent)]
     Transport(#[from] ConnectTransportError),
     #[error(transparent)]
     Client(#[from] ConnectClientError),
     #[error(transparent)]
     Protocol(#[from] ConnectError),
+    #[error(transparent)]
+    Authentication(#[from] ConnectAuthenticationError),
 }
 
 impl RedirectError {
@@ -72,10 +89,19 @@ impl RedirectError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::Invalid(_) => "invalid_request",
+            Self::TokenHttp { .. } => "redirect_token_failed",
+            Self::TokenNotFound => "redirect_token_not_found",
             Self::Transport(error) => error.code(),
             Self::Client(error) => error.code(),
             Self::Protocol(error) => error.code(),
+            Self::Authentication(error) => error.code(),
         }
+    }
+}
+
+impl From<ConnectAuthenticationFailure> for RedirectError {
+    fn from(failure: ConnectAuthenticationFailure) -> Self {
+        Self::Authentication(failure.into())
     }
 }
 
@@ -103,6 +129,15 @@ impl fmt::Debug for RedirectReturnPayload {
                 .debug_struct("Denied")
                 .field("state", state)
                 .finish(),
+        }
+    }
+}
+
+impl RedirectReturnPayload {
+    /// The echoed `enbox_state` correlator.
+    pub fn state(&self) -> &str {
+        match self {
+            Self::Response { state, .. } | Self::Denied { state } => state,
         }
     }
 }
@@ -500,14 +535,424 @@ pub async fn prepare_redirect_connect_request(
     })
 }
 
+/// Options shared by [`complete_redirect_connect`] and
+/// [`complete_redirect_authentication`].
+pub struct CompleteRedirectOptions {
+    /// Pending session persisted before navigating to the wallet.
+    pub pending_session: PendingRedirectConnectSession,
+    /// Full return URL carrying `#enbox_state=...&enbox_key=...` (or
+    /// `#enbox_error=denied`).
+    pub return_url: String,
+    /// Host HTTP client used for the token fetch and completion marker.
+    pub http: Arc<dyn RelayHttp>,
+    /// Local delegate credentials re-supplied from the vault when completing
+    /// a `refresh` redirect.
+    pub local_delegate_portable_did: Option<PortableDid>,
+    /// Optional provider DID guard that must agree with the pending session.
+    pub expected_provider_did: Option<String>,
+    /// DID resolver used to verify an owner authentication proof.
+    pub authentication_resolver: Option<Arc<dyn DidResolver>>,
+    /// Per-request HTTP timeout; defaults to the relay's 30 s budget.
+    pub timeout: Option<Duration>,
+    /// Maximum session lifetime; defaults to
+    /// [`DEFAULT_REDIRECT_SESSION_MAX_AGE_MS`].
+    pub max_session_age_ms: Option<i64>,
+}
+
+enum RedirectOutcome {
+    Connect(ConnectResult),
+    Authentication(ConnectAuthenticationResult),
+}
+
+enum TokenAttempt {
+    Token(String),
+    Status(u16),
+    Error(ConnectTransportError),
+}
+
+fn notify_redirect_complete(http: Arc<dyn RelayHttp>, connect_server_url: String, state: String) {
+    tokio::spawn(async move {
+        let _ = post_relay_complete(
+            http.as_ref(),
+            &connect_server_url,
+            &state,
+            RELAY_HTTP_TIMEOUT,
+            None,
+        )
+        .await;
+    });
+}
+
+fn assert_pending_redirect_session_mode(
+    session: &PendingRedirectConnectSession,
+    authentication_only: bool,
+) -> Result<(), RedirectError> {
+    let is_authentication = session.request.request_type == Some(ConnectRequestType::Authenticate);
+    if !authentication_only {
+        if is_authentication {
+            return Err(RedirectError::Invalid(
+                "use completeRedirectAuthentication() for an authentication-only redirect session.",
+            ));
+        }
+        return Ok(());
+    }
+    if !is_authentication || session.request.authentication.is_none() {
+        return Err(ConnectAuthenticationFailure::InvalidRequest.into());
+    }
+    Ok(())
+}
+
+fn validate_redirect_return(
+    options: &CompleteRedirectOptions,
+    now_ms: i64,
+) -> Result<RedirectReturnPayload, RedirectError> {
+    let session = &options.pending_session;
+    let max_session_age_ms = options
+        .max_session_age_ms
+        .unwrap_or(DEFAULT_REDIRECT_SESSION_MAX_AGE_MS);
+    if is_pending_redirect_session_expired(session, now_ms, max_session_age_ms) {
+        return Err(RedirectError::Invalid(
+            "pending redirect session has expired.",
+        ));
+    }
+    let Some(parsed) = parse_redirect_return_uri(&options.return_url)? else {
+        return Err(RedirectError::Invalid(
+            "return URL does not contain Enbox redirect parameters.",
+        ));
+    };
+    let parsed_return_url = url::Url::parse(&options.return_url)
+        .map_err(|_| RedirectError::Invalid("return URL is not a valid URL."))?;
+    let expected_return_url = url::Url::parse(&session.redirect_uri).map_err(|_| {
+        RedirectError::Invalid("pending redirect `redirectUri` is not a valid URL.")
+    })?;
+    let pre_hash = options
+        .return_url
+        .split('#')
+        .next()
+        .unwrap_or(&options.return_url);
+    if parsed_return_url.origin().ascii_serialization()
+        != expected_return_url.origin().ascii_serialization()
+        || parsed_return_url.path() != expected_return_url.path()
+        || pre_hash.contains('?')
+    {
+        return Err(RedirectError::Invalid(
+            "redirect return URL does not match the requested `redirectUri`.",
+        ));
+    }
+    if parsed.state() != session.state {
+        return Err(RedirectError::Invalid(
+            "redirect return `enbox_state` does not match the pending session.",
+        ));
+    }
+    Ok(parsed)
+}
+
+fn resolve_expected_provider_did(
+    session: &PendingRedirectConnectSession,
+    expected_provider_did: Option<&str>,
+) -> Result<Option<String>, RedirectError> {
+    if let (Some(expected), Some(pending)) = (
+        expected_provider_did,
+        session.expected_provider_did.as_deref(),
+    ) {
+        if expected != pending {
+            return Err(RedirectError::Invalid(
+                "`expectedProviderDid` does not match the pending redirect session.",
+            ));
+        }
+    }
+    Ok(expected_provider_did
+        .or(session.expected_provider_did.as_deref())
+        .map(str::to_string))
+}
+
+fn assert_refresh_delegate_matches(
+    session: &PendingRedirectConnectSession,
+    local_delegate: Option<&PortableDid>,
+) -> Result<(), RedirectError> {
+    match (&session.request.delegate_did, local_delegate) {
+        (Some(delegate_did), Some(local)) if &local.uri == delegate_did => Ok(()),
+        (Some(_), _) => Err(RedirectError::Invalid(
+            "completing a refresh redirect requires the matching `localDelegatePortableDid`.",
+        )),
+        (None, Some(_)) => Err(RedirectError::Invalid(
+            "`localDelegatePortableDid` must only be supplied when completing a refresh redirect.",
+        )),
+        (None, None) => Ok(()),
+    }
+}
+
+async fn try_fetch_redirect_token_attempt(
+    http: &dyn RelayHttp,
+    token_url: &str,
+    timeout: Duration,
+) -> Result<TokenAttempt, RedirectError> {
+    let response = match send_relay_request(
+        http,
+        RelayHttpRequest {
+            method: RelayHttpMethod::Get,
+            url: token_url.to_string(),
+            headers: Vec::new(),
+            body: None,
+            timeout,
+        },
+        None,
+    )
+    .await
+    {
+        Ok(response) => response,
+        Err(error) => return Ok(TokenAttempt::Error(error)),
+    };
+    if response.is_success() && response.status != 204 {
+        let body = String::from_utf8_lossy(&response.body).into_owned();
+        if !body.is_empty() {
+            return Ok(TokenAttempt::Token(body));
+        }
+        return Ok(TokenAttempt::Status(response.status));
+    }
+    if !RETRYABLE_TOKEN_HTTP_STATUSES.contains(&response.status) {
+        return Err(RedirectError::TokenHttp {
+            status: response.status,
+        });
+    }
+    Ok(TokenAttempt::Status(response.status))
+}
+
+/// Fetches the single-use relay token once on redirect return, retrying only
+/// transient propagation failures (three attempts, 250 ms backoff, shared
+/// deadline).
+async fn fetch_redirect_token_once(
+    http: &dyn RelayHttp,
+    connect_server_url: &str,
+    state: &str,
+    timeout: Duration,
+) -> Result<String, RedirectError> {
+    let encoded_state = encode_relay_state(state)?;
+    let token_url = concatenate_url(connect_server_url, &format!("token/{encoded_state}.jwt"))?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_status: Option<u16> = None;
+    let mut last_error: Option<ConnectTransportError> = None;
+    for attempt in 0..3 {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let attempt_timeout = remaining.max(Duration::from_millis(1));
+        match try_fetch_redirect_token_attempt(http, &token_url, attempt_timeout).await? {
+            TokenAttempt::Token(token) => return Ok(token),
+            TokenAttempt::Error(error) => {
+                last_error = Some(error);
+                last_status = None;
+            }
+            TokenAttempt::Status(status) => {
+                last_status = Some(status);
+                last_error = None;
+            }
+        }
+        if attempt < 2 {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let backoff = remaining.min(Duration::from_millis(250));
+            if backoff.is_zero() {
+                break;
+            }
+            tokio::time::sleep(backoff).await;
+        }
+    }
+    if let Some(error) = last_error {
+        return Err(RedirectError::Transport(error));
+    }
+    if let Some(status) = last_status {
+        if status != 204 && status != 404 && !(200..300).contains(&status) {
+            return Err(RedirectError::TokenHttp { status });
+        }
+    }
+    Err(RedirectError::TokenNotFound)
+}
+
+fn sealed_delegate_from_portable(
+    portable: &PortableDid,
+) -> Result<SealedDelegateDid, RedirectError> {
+    let document = serde_json::to_value(&portable.document)
+        .map_err(|_| RedirectError::Invalid("delegate document must serialize"))?;
+    let metadata = serde_json::to_value(&portable.metadata)
+        .map_err(|_| RedirectError::Invalid("delegate metadata must serialize"))?;
+    let private_keys = match &portable.private_keys {
+        Some(keys) => Some(
+            keys.iter()
+                .map(serde_json::to_value)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| RedirectError::Invalid("delegate private keys must serialize"))?,
+        ),
+        None => None,
+    };
+    SealedDelegateDid::new(portable.uri.clone(), document, metadata, private_keys)
+        .map_err(RedirectError::Protocol)
+}
+
+async fn complete_redirect_flow(
+    options: &CompleteRedirectOptions,
+    authentication_only: bool,
+    now_ms: i64,
+) -> Result<Option<RedirectOutcome>, RedirectError> {
+    let session = &options.pending_session;
+    assert_pending_redirect_session_mode(session, authentication_only)?;
+    let parsed = validate_redirect_return(options, now_ms)?;
+    let effective_expected_provider_did =
+        resolve_expected_provider_did(session, options.expected_provider_did.as_deref())?;
+    if !authentication_only {
+        assert_refresh_delegate_matches(session, options.local_delegate_portable_did.as_ref())?;
+    }
+    let RedirectReturnPayload::Response {
+        response_secret, ..
+    } = parsed
+    else {
+        return Ok(None);
+    };
+    let token = fetch_redirect_token_once(
+        options.http.as_ref(),
+        &session.connect_server_url,
+        &session.state,
+        options.timeout.unwrap_or(RELAY_HTTP_TIMEOUT),
+    )
+    .await?;
+    if token == CONNECT_DENIED_TOKEN {
+        return Ok(None);
+    }
+    let expected = ExpectedResponse {
+        client_did: &session.client_did,
+        nonce: &session.nonce,
+        state: &session.state,
+        provider_did: effective_expected_provider_did.as_deref(),
+        handshake_key: None,
+    };
+    if authentication_only {
+        let response = open_authentication_response(
+            &token,
+            &session.response_private_key,
+            &expected,
+            Some(&response_secret),
+            now_unix_seconds(),
+        )?;
+        let authentication = verify_response_authentication(
+            &session.request,
+            Some(&response.authentication_proof),
+            &response.provider_did,
+            options.authentication_resolver.as_deref(),
+        )
+        .await?;
+        let Some(authentication) = authentication else {
+            return Err(ConnectAuthenticationFailure::InvalidProof.into());
+        };
+        notify_redirect_complete(
+            options.http.clone(),
+            session.connect_server_url.clone(),
+            session.state.clone(),
+        );
+        return Ok(Some(RedirectOutcome::Authentication(
+            ConnectAuthenticationResult {
+                connected_did: response.provider_did,
+                authentication,
+            },
+        )));
+    }
+    let response = open_response(
+        &token,
+        &session.response_private_key,
+        &expected,
+        Some(&response_secret),
+        now_unix_seconds(),
+    )?;
+    if response.authentication_proof.is_some() {
+        return Err(RedirectError::Client(
+            ConnectClientError::UnexpectedAuthenticationProof,
+        ));
+    }
+    let delegate_portable_did = match &options.local_delegate_portable_did {
+        Some(local) => {
+            if response.delegate_did != local.uri {
+                return Err(RedirectError::Client(
+                    ConnectClientError::DelegateMismatch {
+                        actual: response.delegate_did.clone(),
+                        expected: local.uri.clone(),
+                    },
+                ));
+            }
+            sealed_delegate_from_portable(local)?
+        }
+        None => response.delegate_portable_did.ok_or(RedirectError::Client(
+            ConnectClientError::MissingDelegatePortableDid,
+        ))?,
+    };
+    notify_redirect_complete(
+        options.http.clone(),
+        session.connect_server_url.clone(),
+        session.state.clone(),
+    );
+    Ok(Some(RedirectOutcome::Connect(ConnectResult {
+        delegate_portable_did,
+        delegate_grants: response.delegate_grants,
+        connected_did: response.provider_did,
+        session_revocations: response.session_revocations,
+    })))
+}
+
+/// Phase 2 of the same-device redirect connect flow (delegation / combined):
+/// parses `enbox_state` + `enbox_key` (or `enbox_error=denied`) from
+/// `return_url`, fetches the single-use response JWE from the relay, opens it
+/// with both the pending response private key and the fragment secret, and
+/// resolves the delegate portable DID. Returns `None` on denial. Fires the
+/// completion marker best-effort after a successful open.
+pub async fn complete_redirect_connect(
+    options: CompleteRedirectOptions,
+    now_ms: i64,
+) -> Result<Option<ConnectResult>, RedirectError> {
+    match complete_redirect_flow(&options, false, now_ms).await? {
+        Some(RedirectOutcome::Connect(result)) => Ok(Some(result)),
+        Some(RedirectOutcome::Authentication(_)) => unreachable!("connect flow yields delegation"),
+        None => Ok(None),
+    }
+}
+
+/// Phase 2 of the same-device redirect connect flow (authentication-only).
+/// Returns `None` on denial.
+pub async fn complete_redirect_authentication(
+    options: CompleteRedirectOptions,
+    now_ms: i64,
+) -> Result<Option<ConnectAuthenticationResult>, RedirectError> {
+    match complete_redirect_flow(&options, true, now_ms).await? {
+        Some(RedirectOutcome::Authentication(result)) => Ok(Some(result)),
+        Some(RedirectOutcome::Connect(_)) => {
+            unreachable!("authentication flow yields an authentication result")
+        }
+        None => Ok(None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
+    use std::future::Future;
+    use std::pin::Pin;
     use std::sync::Arc;
 
+    use ssi_dids_core::Document;
+    use ssi_jwk::JWK;
+    use tokio::sync::Notify;
+
     use super::*;
+    use crate::agent::{DidMetadata, PortableDid};
     use crate::connect::client::{random_token, OnAuthenticationRequest};
-    use crate::connect::envelope::{open_request, ConnectRequestDecryption};
+    use crate::connect::envelope::{
+        now_unix_seconds, open_request, seal_response, ConnectRequestDecryption,
+    };
+    use crate::connect::jwt::JwtSigner;
+    use crate::connect::owner_authentication::{
+        create_owner_authentication_proof, OwnerAuthenticationSigner,
+        PrepareOwnerAuthenticationProofParams, SigningAlgorithm,
+    };
+    use crate::connect::provider::{ConnectApproval, ConnectProvider};
     use crate::connect::transport::{RelayHttpFuture, RelayHttpResponse, RELAY_HTTP_TIMEOUT};
+    use crate::connect::types::{ConnectResponse, ReplyDescriptor};
     use crate::connect::uri::parse_wallet_connect_uri;
 
     const REDIRECT_URI: &str = "https://app.example/connect/callback";
@@ -1124,5 +1569,629 @@ mod tests {
             0,
             DEFAULT_REDIRECT_SESSION_MAX_AGE_MS
         ));
+    }
+
+    enum TokenAnswer {
+        Body(String),
+        Status(u16),
+        Error(ConnectTransportError),
+    }
+
+    #[derive(Default)]
+    struct RedirectRelayState {
+        request_jwe: String,
+        token_answers: VecDeque<TokenAnswer>,
+        token_gets: usize,
+        complete_posts: usize,
+    }
+
+    struct RedirectRelay {
+        http: Arc<FakeHttp>,
+        state: Arc<std::sync::Mutex<RedirectRelayState>>,
+        complete_notify: Arc<Notify>,
+    }
+
+    impl RedirectRelay {
+        fn new() -> Self {
+            let state = Arc::new(std::sync::Mutex::new(RedirectRelayState::default()));
+            let complete_notify = Arc::new(Notify::new());
+            let responder_state = state.clone();
+            let responder_notify = complete_notify.clone();
+            let http = FakeHttp::new(move |request| {
+                if request.url == format!("{CONNECT_SERVER_URL}/par") {
+                    let body: Value =
+                        serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
+                    responder_state.lock().unwrap().request_jwe =
+                        body["request"].as_str().unwrap().to_string();
+                    Ok(par_response())
+                } else if request
+                    .url
+                    .starts_with(&format!("{CONNECT_SERVER_URL}/token/"))
+                {
+                    let mut guard = responder_state.lock().unwrap();
+                    guard.token_gets += 1;
+                    let answer = guard.token_answers.pop_front();
+                    drop(guard);
+                    match answer {
+                        Some(TokenAnswer::Body(body)) => Ok(RelayHttpResponse {
+                            status: 200,
+                            headers: Vec::new(),
+                            body: body.into_bytes(),
+                        }),
+                        Some(TokenAnswer::Status(status)) => Ok(RelayHttpResponse {
+                            status,
+                            headers: Vec::new(),
+                            body: Vec::new(),
+                        }),
+                        Some(TokenAnswer::Error(error)) => Err(error),
+                        None => Ok(RelayHttpResponse {
+                            status: 204,
+                            headers: Vec::new(),
+                            body: Vec::new(),
+                        }),
+                    }
+                } else if request.url == format!("{CONNECT_SERVER_URL}/complete") {
+                    responder_state.lock().unwrap().complete_posts += 1;
+                    responder_notify.notify_one();
+                    Ok(RelayHttpResponse {
+                        status: 201,
+                        headers: Vec::new(),
+                        body: br#"{"ok":true}"#.to_vec(),
+                    })
+                } else {
+                    panic!("unexpected URL {}", request.url);
+                }
+            });
+            Self {
+                http,
+                state,
+                complete_notify,
+            }
+        }
+
+        fn http_arc(&self) -> Arc<dyn RelayHttp> {
+            self.http.clone()
+        }
+
+        fn set_token(&self, answer: TokenAnswer) {
+            let mut guard = self.state.lock().unwrap();
+            guard.token_answers.clear();
+            guard.token_answers.push_back(answer);
+        }
+
+        fn request_jwe(&self) -> String {
+            self.state.lock().unwrap().request_jwe.clone()
+        }
+
+        fn token_gets(&self) -> usize {
+            self.state.lock().unwrap().token_gets
+        }
+
+        fn complete_posts(&self) -> usize {
+            self.state.lock().unwrap().complete_posts
+        }
+
+        async fn wait_complete(&self) {
+            tokio::time::timeout(Duration::from_secs(1), self.complete_notify.notified())
+                .await
+                .expect("completion marker posted");
+        }
+    }
+
+    fn open_stored_request(relay: &RedirectRelay, wallet_uri: &str) -> ConnectRequest {
+        let wallet_params = parse_wallet_connect_uri(wallet_uri).expect("wallet URI parses");
+        let request_jwe = relay.request_jwe();
+        open_request(
+            &request_jwe,
+            &ConnectRequestDecryption::Dir {
+                request_key: &wallet_params.encryption_key,
+            },
+        )
+        .unwrap()
+    }
+
+    fn complete_options(
+        relay: &RedirectRelay,
+        session: &PendingRedirectConnectSession,
+        return_url: &str,
+    ) -> CompleteRedirectOptions {
+        CompleteRedirectOptions {
+            pending_session: session.clone(),
+            return_url: return_url.to_string(),
+            http: relay.http_arc(),
+            local_delegate_portable_did: None,
+            expected_provider_did: None,
+            authentication_resolver: None,
+            timeout: None,
+            max_session_age_ms: None,
+        }
+    }
+
+    // Covers: ENBOX-CONNECT-012
+    #[tokio::test]
+    async fn completes_a_delegation_redirect_handshake() {
+        let relay = RedirectRelay::new();
+        let http = relay.http_arc();
+        let prepared = prepare_redirect_connect_request(http.as_ref(), base_prepare_params())
+            .await
+            .unwrap();
+        assert_eq!(relay.token_gets(), 0, "phase 1 never polls the token");
+        let request = open_stored_request(&relay, &prepared.wallet_uri);
+        assert_eq!(
+            request.reply,
+            ReplyDescriptor::Redirect {
+                callback_url: format!("{CONNECT_SERVER_URL}/callback"),
+                redirect_uri: REDIRECT_URI.to_string(),
+            }
+        );
+
+        let owner = "did:example:owner";
+        let delegate_signer = JwtSigner::from_seed([9u8; 32]);
+        let delegate_uri = delegate_signer.did().to_string();
+        let response_secret = [7u8; 32];
+        let delegate_portable = SealedDelegateDid::new(
+            delegate_uri.clone(),
+            serde_json::json!({"id": delegate_uri}),
+            serde_json::json!({"published": false}),
+            Some(vec![serde_json::json!({
+                "kty": "OKP",
+                "crv": "Ed25519",
+                "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+            })]),
+        )
+        .unwrap();
+        let response_jwe = ConnectProvider::seal_approved_response(
+            &request,
+            owner,
+            ConnectApproval {
+                delegate_did: delegate_uri.clone(),
+                delegate_portable_did: Some(delegate_portable),
+                delegate_grants: Vec::new(),
+                session_revocations: Vec::new(),
+                authentication_proof: None,
+            },
+            &delegate_signer,
+            None,
+            Some(&response_secret),
+            now_unix_seconds(),
+        )
+        .unwrap();
+        let return_url =
+            build_redirect_return_uri(REDIRECT_URI, &request.state, Some(&response_secret))
+                .unwrap();
+        let wrong_secret_url =
+            build_redirect_return_uri(REDIRECT_URI, &request.state, Some(&[8u8; 32])).unwrap();
+        let now = prepared.pending_session.created_at_ms + 1_000;
+
+        relay.set_token(TokenAnswer::Body(response_jwe.clone()));
+        let error = complete_redirect_connect(
+            complete_options(&relay, &prepared.pending_session, &wrong_secret_url),
+            now,
+        )
+        .await
+        .unwrap_err();
+        assert!(!error.to_string().is_empty());
+        assert_eq!(relay.complete_posts(), 0);
+
+        let missing_portable_response = ConnectResponse {
+            provider_did: owner.to_string(),
+            delegate_did: delegate_uri.clone(),
+            aud: request.client_did.clone(),
+            iat: now_unix_seconds(),
+            exp: now_unix_seconds() + 300,
+            nonce: request.nonce.clone(),
+            state: request.state.clone(),
+            delegate_grants: Vec::new(),
+            delegate_portable_did: None,
+            session_revocations: Vec::new(),
+            authentication_proof: None,
+            response_type: None,
+        };
+        let missing_portable_jwe = seal_response(
+            &missing_portable_response,
+            &delegate_signer,
+            &request.response_key,
+            None,
+            Some(&response_secret),
+        )
+        .unwrap();
+        relay.set_token(TokenAnswer::Body(missing_portable_jwe));
+        let error = complete_redirect_connect(
+            complete_options(&relay, &prepared.pending_session, &return_url),
+            now,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("omitted `delegatePortableDid`"));
+        assert_eq!(relay.complete_posts(), 0);
+
+        relay.set_token(TokenAnswer::Body(response_jwe));
+        let result = complete_redirect_connect(
+            complete_options(&relay, &prepared.pending_session, &return_url),
+            now,
+        )
+        .await
+        .unwrap()
+        .expect("approved redirect");
+        assert_eq!(result.connected_did, owner);
+        assert_eq!(result.delegate_portable_did.uri(), delegate_uri);
+        relay.wait_complete().await;
+        assert_eq!(relay.complete_posts(), 1);
+    }
+
+    // Covers: ENBOX-CONNECT-012
+    #[tokio::test]
+    async fn returns_none_on_denial_and_rejects_state_mismatch() {
+        let relay = RedirectRelay::new();
+        let http = relay.http_arc();
+        let prepared = prepare_redirect_connect_request(http.as_ref(), base_prepare_params())
+            .await
+            .unwrap();
+        let state = prepared.pending_session.state.clone();
+        let now = prepared.pending_session.created_at_ms + 1_000;
+
+        let denied_url = build_redirect_return_uri(REDIRECT_URI, &state, None).unwrap();
+        assert!(complete_redirect_connect(
+            complete_options(&relay, &prepared.pending_session, &denied_url),
+            now
+        )
+        .await
+        .unwrap()
+        .is_none());
+        assert_eq!(relay.token_gets(), 0);
+        assert_eq!(relay.complete_posts(), 0);
+
+        relay.set_token(TokenAnswer::Body(CONNECT_DENIED_TOKEN.to_string()));
+        let secret_url = build_redirect_return_uri(REDIRECT_URI, &state, Some(&[7u8; 32])).unwrap();
+        assert!(complete_redirect_connect(
+            complete_options(&relay, &prepared.pending_session, &secret_url),
+            now
+        )
+        .await
+        .unwrap()
+        .is_none());
+        assert_eq!(relay.complete_posts(), 0);
+
+        let wrong_state_url =
+            build_redirect_return_uri(REDIRECT_URI, "other-state", Some(&[7u8; 32])).unwrap();
+        let token_gets_before_mismatch = relay.token_gets();
+        let error = complete_redirect_connect(
+            complete_options(&relay, &prepared.pending_session, &wrong_state_url),
+            now,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("enbox_state"));
+        assert_eq!(relay.token_gets(), token_gets_before_mismatch);
+    }
+
+    // Covers: ENBOX-CONNECT-012, ENBOX-CONNECT-013
+    #[tokio::test]
+    async fn completes_authentication_redirect_and_enforces_expected_provider_did() {
+        let relay = RedirectRelay::new();
+        let http = relay.http_arc();
+        let owner = owner_identity();
+        let challenge = random_token();
+        let mut params = base_prepare_params();
+        params.request_type = Some(ConnectRequestType::Authenticate);
+        params.authentication = Some(ConnectAuthenticationParams {
+            version: 1,
+            audience: "https://app.example".to_string(),
+            challenge: challenge.clone(),
+        });
+        params.expected_provider_did = Some(owner.did.clone());
+        params.supported_did_methods = Some(vec!["did:jwk".to_string()]);
+        let prepared = prepare_redirect_connect_request(http.as_ref(), params)
+            .await
+            .unwrap();
+        let request = open_stored_request(&relay, &prepared.wallet_uri);
+        let response_secret = [7u8; 32];
+        let request_payload = serde_json::to_value(&request).unwrap();
+        let proof = create_owner_authentication_proof(
+            PrepareOwnerAuthenticationProofParams {
+                request_payload: &request_payload,
+                subject: &owner.did,
+                document: &owner.document,
+                method_id: None,
+                signer: owner.signer.clone(),
+            },
+            now_unix_seconds(),
+        )
+        .await
+        .unwrap();
+        let response_signer = JwtSigner::from_seed([13u8; 32]);
+        let response_jwe = ConnectProvider::seal_authentication_response(
+            &request,
+            &owner.did,
+            &proof,
+            &response_signer,
+            None,
+            Some(&response_secret),
+            now_unix_seconds(),
+        )
+        .unwrap();
+        relay.set_token(TokenAnswer::Body(response_jwe));
+        let return_url =
+            build_redirect_return_uri(REDIRECT_URI, &request.state, Some(&response_secret))
+                .unwrap();
+        let now = prepared.pending_session.created_at_ms + 1_000;
+
+        let error = complete_redirect_connect(
+            complete_options(&relay, &prepared.pending_session, &return_url),
+            now,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("completeRedirectAuthentication"));
+
+        let mut mismatch = complete_options(&relay, &prepared.pending_session, &return_url);
+        mismatch.expected_provider_did = Some("did:example:other-provider".to_string());
+        let error = complete_redirect_authentication(mismatch, now)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("expectedProviderDid"));
+        assert_eq!(relay.token_gets(), 0);
+
+        let result = complete_redirect_authentication(
+            complete_options(&relay, &prepared.pending_session, &return_url),
+            now,
+        )
+        .await
+        .unwrap()
+        .expect("authenticated redirect");
+        assert_eq!(result.connected_did, owner.did);
+        assert_eq!(result.authentication.subject, owner.did);
+        assert_eq!(result.authentication.challenge, challenge);
+        relay.wait_complete().await;
+        assert_eq!(relay.complete_posts(), 1);
+    }
+
+    // Covers: ENBOX-CONNECT-012
+    #[tokio::test]
+    async fn completes_a_refresh_redirect_with_the_re_supplied_local_delegate() {
+        let relay = RedirectRelay::new();
+        let http = relay.http_arc();
+        let delegate_signer = JwtSigner::from_seed([9u8; 32]);
+        let delegate_uri = delegate_signer.did().to_string();
+        let local_delegate = PortableDid {
+            uri: delegate_uri.clone(),
+            document: serde_json::from_value(serde_json::json!({"id": delegate_uri})).unwrap(),
+            metadata: DidMetadata::default(),
+            private_keys: None,
+        };
+        let mut params = base_prepare_params();
+        params.request_type = Some(ConnectRequestType::Refresh);
+        params.delegate_did = Some(delegate_uri.clone());
+        params.expected_provider_did = Some("did:example:provider".to_string());
+        let prepared = prepare_redirect_connect_request(http.as_ref(), params)
+            .await
+            .unwrap();
+        let request = open_stored_request(&relay, &prepared.wallet_uri);
+        let response_secret = [7u8; 32];
+        let response_jwe = ConnectProvider::seal_approved_response(
+            &request,
+            "did:example:provider",
+            ConnectApproval {
+                delegate_did: delegate_uri.clone(),
+                delegate_portable_did: None,
+                delegate_grants: Vec::new(),
+                session_revocations: Vec::new(),
+                authentication_proof: None,
+            },
+            &delegate_signer,
+            None,
+            Some(&response_secret),
+            now_unix_seconds(),
+        )
+        .unwrap();
+        let return_url =
+            build_redirect_return_uri(REDIRECT_URI, &request.state, Some(&response_secret))
+                .unwrap();
+        let now = prepared.pending_session.created_at_ms + 1_000;
+
+        let error = complete_redirect_connect(
+            complete_options(&relay, &prepared.pending_session, &return_url),
+            now,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("localDelegatePortableDid"));
+        assert_eq!(relay.token_gets(), 0);
+
+        relay.set_token(TokenAnswer::Body(response_jwe));
+        let mut options = complete_options(&relay, &prepared.pending_session, &return_url);
+        options.local_delegate_portable_did = Some(local_delegate);
+        let result = complete_redirect_connect(options, now)
+            .await
+            .unwrap()
+            .expect("refreshed redirect");
+        assert_eq!(result.connected_did, "did:example:provider");
+        assert_eq!(result.delegate_portable_did.uri(), delegate_uri);
+    }
+
+    // Covers: ENBOX-CONNECT-012
+    #[tokio::test]
+    async fn enforces_session_expiry_and_exact_return_url_match() {
+        let relay = RedirectRelay::new();
+        let http = relay.http_arc();
+        let prepared = prepare_redirect_connect_request(http.as_ref(), base_prepare_params())
+            .await
+            .unwrap();
+        let created = prepared.pending_session.created_at_ms;
+        let secret = [7u8; 32];
+        let valid_return_url =
+            build_redirect_return_uri(REDIRECT_URI, &prepared.pending_session.state, Some(&secret))
+                .unwrap();
+        let fragment = url::Url::parse(&valid_return_url)
+            .unwrap()
+            .fragment()
+            .unwrap()
+            .to_string();
+
+        let mut expired_options =
+            complete_options(&relay, &prepared.pending_session, &valid_return_url);
+        expired_options.max_session_age_ms = Some(60_000);
+        let error = complete_redirect_connect(expired_options, created + 60_001)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("expired"));
+
+        for bad_return_url in [
+            format!("https://app.example/other/path#{fragment}"),
+            format!("{REDIRECT_URI}?#{fragment}"),
+            format!("{REDIRECT_URI}?injected=1#{fragment}"),
+        ] {
+            let error = complete_redirect_connect(
+                complete_options(&relay, &prepared.pending_session, &bad_return_url),
+                created + 1_000,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("does not match the requested `redirectUri`"),
+                "{bad_return_url}: {error}"
+            );
+        }
+        assert_eq!(relay.token_gets(), 0);
+    }
+
+    // Covers: ENBOX-CONNECT-012
+    #[tokio::test(start_paused = true)]
+    async fn retries_transient_token_errors_and_fast_fails_4xx() {
+        let relay = RedirectRelay::new();
+        let http = relay.http_arc();
+        let prepared = prepare_redirect_connect_request(http.as_ref(), base_prepare_params())
+            .await
+            .unwrap();
+        let return_url = build_redirect_return_uri(
+            REDIRECT_URI,
+            &prepared.pending_session.state,
+            Some(&[7u8; 32]),
+        )
+        .unwrap();
+        let now = prepared.pending_session.created_at_ms + 1_000;
+
+        relay.set_token(TokenAnswer::Status(403));
+        let error = complete_redirect_connect(
+            complete_options(&relay, &prepared.pending_session, &return_url),
+            now,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("HTTP 403"), "{error}");
+        assert_eq!(relay.token_gets(), 1);
+
+        {
+            let mut guard = relay.state.lock().unwrap();
+            guard.token_gets = 0;
+            guard.token_answers.clear();
+            guard
+                .token_answers
+                .push_back(TokenAnswer::Error(ConnectTransportError::HttpTimeout));
+            guard.token_answers.push_back(TokenAnswer::Status(503));
+            guard
+                .token_answers
+                .push_back(TokenAnswer::Body(CONNECT_DENIED_TOKEN.to_string()));
+        }
+        assert!(complete_redirect_connect(
+            complete_options(&relay, &prepared.pending_session, &return_url),
+            now
+        )
+        .await
+        .unwrap()
+        .is_none());
+        assert_eq!(relay.token_gets(), 3);
+
+        {
+            let mut guard = relay.state.lock().unwrap();
+            guard.token_gets = 0;
+            guard.token_answers.clear();
+            guard
+                .token_answers
+                .push_back(TokenAnswer::Error(ConnectTransportError::HttpTimeout));
+        }
+        let mut options = complete_options(&relay, &prepared.pending_session, &return_url);
+        options.timeout = Some(Duration::from_millis(100));
+        let error = complete_redirect_connect(options, now).await.unwrap_err();
+        assert_eq!(error.code(), "http_timeout", "{error}");
+        assert_eq!(relay.token_gets(), 1, "deadline exhausted before attempt 2");
+    }
+
+    struct OwnerKeySigner {
+        key_id: String,
+        jwk: JWK,
+    }
+
+    impl OwnerAuthenticationSigner for OwnerKeySigner {
+        fn algorithm(&self) -> SigningAlgorithm {
+            SigningAlgorithm::EdDsa
+        }
+
+        fn key_id(&self) -> &str {
+            &self.key_id
+        }
+
+        fn sign<'a>(
+            &'a self,
+            signing_input: &'a [u8],
+        ) -> Pin<
+            Box<
+                dyn Future<
+                        Output = Result<
+                            Vec<u8>,
+                            crate::connect::owner_authentication::ConnectAuthenticationError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                ssi_jws::sign_bytes(ssi_jwk::Algorithm::EdDSA, signing_input, &self.jwk).map_err(
+                    |_| {
+                        ConnectAuthenticationError::from(
+                            ConnectAuthenticationFailure::InvalidSignature,
+                        )
+                    },
+                )
+            })
+        }
+    }
+
+    struct OwnerIdentity {
+        did: String,
+        document: Document,
+        signer: Arc<dyn OwnerAuthenticationSigner>,
+    }
+
+    fn owner_identity() -> OwnerIdentity {
+        let jwk = JWK::generate_ed25519().unwrap();
+        let public = jwk.to_public();
+        let did = format!(
+            "did:jwk:{}",
+            b64u_encode(&serde_json::to_vec(&public).unwrap())
+        );
+        let method_id = format!("{did}#0");
+        let document: Document = serde_json::from_value(serde_json::json!({
+            "id": did,
+            "verificationMethod": [{
+                "id": method_id,
+                "type": "JsonWebKey2020",
+                "controller": did,
+                "publicKeyJwk": serde_json::to_value(&public).unwrap(),
+            }],
+            "authentication": [method_id],
+        }))
+        .unwrap();
+        let signer: Arc<dyn OwnerAuthenticationSigner> = Arc::new(OwnerKeySigner {
+            key_id: method_id,
+            jwk,
+        });
+        OwnerIdentity {
+            did,
+            document,
+            signer,
+        }
     }
 }
