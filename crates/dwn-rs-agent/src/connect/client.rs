@@ -7,16 +7,25 @@
 //! pre-approval SAS handshake, opens the response with the value checks, and
 //! maps it to a [`ConnectResult`].
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
+use dwn_rs_core::auth::resolver::DidResolver;
 use serde_json::Value;
 
 use super::envelope::{
-    now_unix_seconds, open_response, seal_request, ConnectRequestEncryption, ExpectedResponse,
+    now_unix_seconds, open_authentication_response, open_response, seal_request,
+    ConnectRequestEncryption, ExpectedResponse,
 };
 use super::error::ConnectError;
 use super::jwe::b64u_encode;
 use super::jwt::JwtSigner;
+use super::owner_authentication::{
+    uncached_authentication_resolver, verify_owner_authentication_proof,
+    ConnectAuthenticationError, ConnectAuthenticationFailure, ConnectAuthenticationReplayBinding,
+    ConnectAuthenticationReplayStore, ExpectedAuthentication, VerifiedConnectAuthentication,
+};
 use super::sas::{
     derive_verification_symbols, DeriveSasParams, VerificationSymbol,
     CONNECT_VERIFICATION_SYMBOL_COUNT,
@@ -52,6 +61,8 @@ pub type OnVerificationReady = Arc<
         + Send
         + Sync,
 >;
+pub type OnAuthenticationRequest =
+    Arc<dyn Fn(&ConnectRequest) -> Result<(), ConnectClientError> + Send + Sync>;
 
 /// Parameters for a single [`ConnectClient::connect`] handshake.
 #[derive(Clone, Debug, Default)]
@@ -61,7 +72,7 @@ pub struct ConnectClientParams {
     pub app_icon: Option<String>,
     pub application_id: Option<String>,
     pub client_metadata: Option<ConnectClientMetadata>,
-    /// Owner authentication params; rejected until authentication envelopes land.
+    /// Owner authentication params; rejected when a delegation response carries a proof.
     pub authentication: Option<ConnectAuthenticationParams>,
     /// DWN modules and permission scopes being requested.
     pub permission_requests: Vec<ConnectPermissionRequest>,
@@ -77,6 +88,18 @@ pub struct ConnectClientParams {
     pub supported_did_methods: Option<Vec<String>>,
 }
 
+/// Parameters for a single [`ConnectClient::authenticate`] handshake.
+#[derive(Clone, Debug)]
+pub struct ConnectClientAuthenticateParams {
+    pub app_name: String,
+    pub app_icon: Option<String>,
+    pub application_id: Option<String>,
+    pub client_metadata: Option<ConnectClientMetadata>,
+    pub authentication: ConnectAuthenticationParams,
+    pub expected_provider_did: Option<String>,
+    pub supported_did_methods: Option<Vec<String>>,
+}
+
 /// The delegated credentials a successful connect yields.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConnectResult {
@@ -86,6 +109,13 @@ pub struct ConnectResult {
     pub delegate_grants: Vec<Value>,
     pub connected_did: String,
     pub session_revocations: Vec<SessionRevocation>,
+}
+
+/// The verified owner authentication a successful authenticate yields.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConnectAuthenticationResult {
+    pub connected_did: String,
+    pub authentication: VerifiedConnectAuthentication,
 }
 
 /// Typed failures for the app-side connect client. Every variant carries a
@@ -113,6 +143,8 @@ pub enum ConnectClientError {
     MissingDelegatePortableDid,
     #[error("connect: response carries an `authenticationProof` without an authenticated request")]
     UnexpectedAuthenticationProof,
+    #[error(transparent)]
+    Authentication(ConnectAuthenticationError),
     #[error("connect: callback failed: {0}")]
     Callback(String),
 }
@@ -131,8 +163,21 @@ impl ConnectClientError {
             Self::DelegateMismatch { .. } => "delegate_did_mismatch",
             Self::MissingDelegatePortableDid => "missing_delegate_portable_did",
             Self::UnexpectedAuthenticationProof => "unexpected_authentication_proof",
+            Self::Authentication(error) => error.code(),
             Self::Callback(_) => "callback_failed",
         }
+    }
+}
+
+impl From<ConnectAuthenticationError> for ConnectClientError {
+    fn from(error: ConnectAuthenticationError) -> Self {
+        Self::Authentication(error)
+    }
+}
+
+impl From<ConnectAuthenticationFailure> for ConnectClientError {
+    fn from(failure: ConnectAuthenticationFailure) -> Self {
+        Self::Authentication(failure.into())
     }
 }
 
@@ -159,6 +204,7 @@ pub struct ConnectClient<T: ConnectTransport> {
     transport: T,
     on_wallet_uri_ready: Option<OnWalletUriReady>,
     on_verification_ready: Option<OnVerificationReady>,
+    authentication_resolver: Option<Arc<dyn DidResolver>>,
 }
 
 impl<T: ConnectTransport> ConnectClient<T> {
@@ -167,7 +213,15 @@ impl<T: ConnectTransport> ConnectClient<T> {
             transport,
             on_wallet_uri_ready: None,
             on_verification_ready: None,
+            authentication_resolver: None,
         }
+    }
+
+    /// Overrides the DID resolver used to verify an owner authentication proof.
+    /// Defaults to the uncached `did:dht`/`did:jwk` resolver.
+    pub fn with_authentication_resolver(mut self, resolver: Arc<dyn DidResolver>) -> Self {
+        self.authentication_resolver = Some(resolver);
+        self
     }
 
     /// Called when the transport hands back a wallet URI (QR/deep-link
@@ -231,69 +285,156 @@ impl<T: ConnectTransport + Clone + Send + 'static> ConnectClient<T> {
         Ok(Some(result))
     }
 
-    async fn exchange(
+    /// Executes one authentication-only handshake and returns the verified
+    /// owner authentication, or `None` when the user denied the request.
+    pub async fn authenticate(
         &mut self,
-        params: ConnectClientParams,
-    ) -> Result<Option<ConnectResult>, ConnectClientError> {
-        let signer = JwtSigner::from_seed(random_bytes_32()?);
-        let client_did = signer.did().to_string();
-        let response_private_key = X25519PrivateJwk::from_bytes(random_bytes_32()?);
-        let response_public_key = response_private_key.to_public();
-        let nonce = random_token();
-        let state = random_token();
-        let ConnectRequestProfile { encryption, reply } = self.transport.request_profile(&state)?;
-
-        let request = ConnectRequest {
-            client_did: client_did.clone(),
+        params: ConnectClientAuthenticateParams,
+    ) -> Result<Option<ConnectAuthenticationResult>, ConnectClientError> {
+        if self.transport.requires_handshake() && self.on_verification_ready.is_none() {
+            return Err(ConnectClientError::MissingVerificationReady);
+        }
+        let expected_provider_did = params.expected_provider_did.clone();
+        let input = ConnectRequestInput {
             app_name: params.app_name,
             app_icon: params.app_icon,
             application_id: params.application_id,
             client_metadata: params.client_metadata,
-            authentication: params.authentication,
-            permission_requests: params.permission_requests,
-            requested_session_ttl_seconds: params
-                .requested_session_ttl_seconds
-                .map(serde_json::Number::from),
-            delegate_did: params
-                .delegate_portable_did
-                .as_ref()
-                .map(|portable| portable.uri.clone()),
-            request_type: params.request_type,
-            expected_provider_did: params.expected_provider_did.clone(),
-            supported_did_methods: params.supported_did_methods.unwrap_or_else(|| {
-                DEFAULT_SUPPORTED_DID_METHODS
-                    .iter()
-                    .map(|method| method.to_string())
-                    .collect()
-            }),
-            nonce: nonce.clone(),
-            state: state.clone(),
-            response_key: response_public_key.clone(),
-            reply,
+            authentication: Some(params.authentication),
+            permission_requests: Vec::new(),
+            requested_session_ttl_seconds: None,
+            delegate_did: None,
+            request_type: Some(ConnectRequestType::Authenticate),
+            expected_provider_did: params.expected_provider_did,
+            supported_did_methods: params.supported_did_methods,
         };
-        validate_connect_request(&request)?;
-        let request_jwe = match encryption {
-            RequestProfileEncryption::Dir { request_key } => seal_request(
-                &request,
-                &signer,
-                &ConnectRequestEncryption::Dir {
-                    request_key: &request_key,
-                },
-            )?,
-            RequestProfileEncryption::EcdhEs {
-                wallet_epk,
-                wallet_origin,
-            } => seal_request(
-                &request,
-                &signer,
-                &ConnectRequestEncryption::EcdhEs {
-                    wallet_epk: &wallet_epk,
-                    wallet_origin: &wallet_origin,
-                },
-            )?,
+        let assembled = create_and_seal_connect_request(
+            input,
+            |state| {
+                self.transport
+                    .request_profile(state)
+                    .map_err(ConnectClientError::from)
+            },
+            None,
+        )
+        .await?;
+        let Some((response_ciphertext, verified_wallet_epk)) =
+            self.deliver_and_await(&assembled).await?
+        else {
+            return Ok(None);
+        };
+        let response = open_authentication_response(
+            &response_ciphertext,
+            &assembled.response_private_key,
+            &ExpectedResponse {
+                client_did: &assembled.client_did,
+                nonce: &assembled.nonce,
+                state: &assembled.state,
+                provider_did: expected_provider_did.as_deref(),
+                handshake_key: verified_wallet_epk.as_ref(),
+            },
+            None,
+            now_unix_seconds(),
+        )?;
+        let authentication = verify_response_authentication(
+            &assembled.request,
+            Some(&response.authentication_proof),
+            &response.provider_did,
+            self.authentication_resolver.as_deref(),
+        )
+        .await?
+        .ok_or(ConnectClientError::Authentication(
+            ConnectAuthenticationFailure::InvalidProof.into(),
+        ))?;
+        let _ = self.transport.confirm_complete().await;
+        Ok(Some(ConnectAuthenticationResult {
+            connected_did: response.provider_did,
+            authentication,
+        }))
+    }
+
+    async fn exchange(
+        &mut self,
+        params: ConnectClientParams,
+    ) -> Result<Option<ConnectResult>, ConnectClientError> {
+        let local_delegate = params.delegate_portable_did.clone();
+        let expected_provider_did = params.expected_provider_did.clone();
+        let assembled = create_and_seal_connect_request(
+            ConnectRequestInput {
+                app_name: params.app_name,
+                app_icon: params.app_icon,
+                application_id: params.application_id,
+                client_metadata: params.client_metadata,
+                authentication: params.authentication,
+                permission_requests: params.permission_requests,
+                requested_session_ttl_seconds: params.requested_session_ttl_seconds,
+                delegate_did: local_delegate.as_ref().map(|portable| portable.uri.clone()),
+                request_type: params.request_type,
+                expected_provider_did: params.expected_provider_did,
+                supported_did_methods: params.supported_did_methods,
+            },
+            |state| {
+                self.transport
+                    .request_profile(state)
+                    .map_err(ConnectClientError::from)
+            },
+            None,
+        )
+        .await?;
+        let Some((response_ciphertext, verified_wallet_epk)) =
+            self.deliver_and_await(&assembled).await?
+        else {
+            return Ok(None);
+        };
+        let response = open_response(
+            &response_ciphertext,
+            &assembled.response_private_key,
+            &ExpectedResponse {
+                client_did: &assembled.client_did,
+                nonce: &assembled.nonce,
+                state: &assembled.state,
+                provider_did: expected_provider_did.as_deref(),
+                handshake_key: verified_wallet_epk.as_ref(),
+            },
+            None,
+            now_unix_seconds(),
+        )?;
+        if response.authentication_proof.is_some() {
+            return Err(ConnectClientError::UnexpectedAuthenticationProof);
+        }
+
+        let delegate_portable_did = match &local_delegate {
+            Some(local) => {
+                if response.delegate_did != local.uri {
+                    return Err(ConnectClientError::DelegateMismatch {
+                        actual: response.delegate_did.clone(),
+                        expected: local.uri.clone(),
+                    });
+                }
+                portable_to_sealed(local)?
+            }
+            None => response
+                .delegate_portable_did
+                .ok_or(ConnectClientError::MissingDelegatePortableDid)?,
         };
 
-        if let Some(handoff) = self.transport.deliver_request(&request_jwe).await? {
+        Ok(Some(ConnectResult {
+            delegate_portable_did,
+            delegate_grants: response.delegate_grants,
+            connected_did: response.provider_did,
+            session_revocations: response.session_revocations,
+        }))
+    }
+
+    async fn deliver_and_await(
+        &mut self,
+        assembled: &AssembledConnectRequest,
+    ) -> Result<Option<(String, Option<X25519PublicJwk>)>, ConnectClientError> {
+        if let Some(handoff) = self
+            .transport
+            .deliver_request(&assembled.request_jwe)
+            .await?
+        {
             let Some(on_wallet_uri_ready) = &self.on_wallet_uri_ready else {
                 return Err(ConnectClientError::MissingWalletUriReady);
             };
@@ -319,11 +460,11 @@ impl<T: ConnectTransport + Clone + Send + 'static> ConnectClient<T> {
                 }
                 state_guard.pinned_wallet_epk = Some(wallet_epk.clone());
                 let symbols = match derive_verification_symbols(&DeriveSasParams {
-                    private_key: &response_private_key,
-                    request_jwe: &request_jwe,
-                    state: &state,
-                    nonce: &nonce,
-                    response_key: &response_public_key,
+                    private_key: &assembled.response_private_key,
+                    request_jwe: &assembled.request_jwe,
+                    state: &assembled.state,
+                    nonce: &assembled.nonce,
+                    response_key: &assembled.response_public_key,
                     wallet_epk,
                 }) {
                     Ok(symbols) => symbols,
@@ -376,45 +517,166 @@ impl<T: ConnectTransport + Clone + Send + 'static> ConnectClient<T> {
         if requires_handshake && verified_wallet_epk.is_none() {
             return Err(ConnectClientError::UnverifiedHandshake);
         }
+        Ok(Some((response_ciphertext, verified_wallet_epk)))
+    }
+}
 
-        let response = open_response(
-            &response_ciphertext,
-            &response_private_key,
-            &ExpectedResponse {
-                client_did: &client_did,
-                nonce: &nonce,
-                state: &state,
-                provider_did: params.expected_provider_did.as_deref(),
-                handshake_key: verified_wallet_epk.as_ref(),
-            },
-            None,
-            now_unix_seconds(),
-        )?;
-        if response.authentication_proof.is_some() {
-            return Err(ConnectClientError::UnexpectedAuthenticationProof);
+/// Fields shared by the delegation and authentication request assembly paths.
+pub(crate) struct ConnectRequestInput {
+    pub app_name: String,
+    pub app_icon: Option<String>,
+    pub application_id: Option<String>,
+    pub client_metadata: Option<ConnectClientMetadata>,
+    pub authentication: Option<ConnectAuthenticationParams>,
+    pub permission_requests: Vec<ConnectPermissionRequest>,
+    pub requested_session_ttl_seconds: Option<u64>,
+    pub delegate_did: Option<String>,
+    pub request_type: Option<ConnectRequestType>,
+    pub expected_provider_did: Option<String>,
+    pub supported_did_methods: Option<Vec<String>>,
+}
+
+/// The ephemeral handshake state and sealed request produced by
+/// [`create_and_seal_connect_request`].
+pub(crate) struct AssembledConnectRequest {
+    pub client_did: String,
+    pub response_private_key: X25519PrivateJwk,
+    pub response_public_key: X25519PublicJwk,
+    pub nonce: String,
+    pub state: String,
+    pub request: ConnectRequest,
+    pub request_jwe: String,
+}
+
+/// Mints the ephemeral client DID, X25519 response key, and correlators,
+/// validates the request, runs the authentication registration hook when the
+/// request authenticates the owner, and seals the JWE.
+pub(crate) async fn create_and_seal_connect_request(
+    input: ConnectRequestInput,
+    resolve_profile: impl FnOnce(&str) -> Result<ConnectRequestProfile, ConnectClientError>,
+    on_authentication_request: Option<&OnAuthenticationRequest>,
+) -> Result<AssembledConnectRequest, ConnectClientError> {
+    let signer = JwtSigner::from_seed(random_bytes_32()?);
+    let client_did = signer.did().to_string();
+    let response_private_key = X25519PrivateJwk::from_bytes(random_bytes_32()?);
+    let response_public_key = response_private_key.to_public();
+    let nonce = random_token();
+    let state = random_token();
+    let ConnectRequestProfile { encryption, reply } = resolve_profile(&state)?;
+
+    let request = ConnectRequest {
+        client_did: client_did.clone(),
+        app_name: input.app_name,
+        app_icon: input.app_icon,
+        application_id: input.application_id,
+        client_metadata: input.client_metadata,
+        authentication: input.authentication,
+        permission_requests: input.permission_requests,
+        requested_session_ttl_seconds: input
+            .requested_session_ttl_seconds
+            .map(serde_json::Number::from),
+        delegate_did: input.delegate_did,
+        request_type: input.request_type,
+        expected_provider_did: input.expected_provider_did,
+        supported_did_methods: input.supported_did_methods.unwrap_or_else(|| {
+            DEFAULT_SUPPORTED_DID_METHODS
+                .iter()
+                .map(|method| method.to_string())
+                .collect()
+        }),
+        nonce: nonce.clone(),
+        state: state.clone(),
+        response_key: response_public_key.clone(),
+        reply,
+    };
+    validate_connect_request(&request)?;
+    if request.authentication.is_some() {
+        if let Some(on_authentication_request) = on_authentication_request {
+            on_authentication_request(&request)?;
         }
+    }
+    let request_jwe = match encryption {
+        RequestProfileEncryption::Dir { request_key } => seal_request(
+            &request,
+            &signer,
+            &ConnectRequestEncryption::Dir {
+                request_key: &request_key,
+            },
+        )?,
+        RequestProfileEncryption::EcdhEs {
+            wallet_epk,
+            wallet_origin,
+        } => seal_request(
+            &request,
+            &signer,
+            &ConnectRequestEncryption::EcdhEs {
+                wallet_epk: &wallet_epk,
+                wallet_origin: &wallet_origin,
+            },
+        )?,
+    };
+    Ok(AssembledConnectRequest {
+        client_did,
+        response_private_key,
+        response_public_key,
+        nonce,
+        state,
+        request,
+        request_jwe,
+    })
+}
 
-        let delegate_portable_did = match &params.delegate_portable_did {
-            Some(local) => {
-                if response.delegate_did != local.uri {
-                    return Err(ConnectClientError::DelegateMismatch {
-                        actual: response.delegate_did.clone(),
-                        expected: local.uri.clone(),
-                    });
-                }
-                portable_to_sealed(local)?
-            }
-            None => response
-                .delegate_portable_did
-                .ok_or(ConnectClientError::MissingDelegatePortableDid)?,
-        };
+/// Shared response authentication proof check for connect and redirect
+/// completion. The app owns no issued challenge transaction, so replay
+/// protection matches TS: none is applied.
+pub(crate) async fn verify_response_authentication(
+    request: &ConnectRequest,
+    authentication_proof: Option<&str>,
+    provider_did: &str,
+    resolver: Option<&dyn DidResolver>,
+) -> Result<Option<VerifiedConnectAuthentication>, ConnectClientError> {
+    let Some(authentication) = &request.authentication else {
+        if authentication_proof.is_some() {
+            return Err(ConnectAuthenticationFailure::ContextMismatch.into());
+        }
+        return Ok(None);
+    };
+    let Some(proof) = authentication_proof else {
+        return Err(ConnectAuthenticationFailure::InvalidProof.into());
+    };
+    let request_payload = serde_json::to_value(request)
+        .map_err(|_| ConnectClientError::InvalidRequest("request must serialize"))?;
+    let default_resolver = uncached_authentication_resolver();
+    let resolver: &dyn DidResolver = match resolver {
+        Some(resolver) => resolver,
+        None => &default_resolver,
+    };
+    let clock = || now_unix_seconds();
+    let store = NoReplayProtection;
+    let verified = verify_owner_authentication_proof(
+        proof,
+        &request_payload,
+        ExpectedAuthentication {
+            audience: &authentication.audience,
+            challenge: &authentication.challenge,
+        },
+        provider_did,
+        resolver,
+        &clock,
+        &store,
+    )
+    .await?;
+    Ok(Some(verified))
+}
 
-        Ok(Some(ConnectResult {
-            delegate_portable_did,
-            delegate_grants: response.delegate_grants,
-            connected_did: response.provider_did,
-            session_revocations: response.session_revocations,
-        }))
+struct NoReplayProtection;
+
+impl ConnectAuthenticationReplayStore for NoReplayProtection {
+    fn consume<'a>(
+        &'a self,
+        _binding: ConnectAuthenticationReplayBinding,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(async { true })
     }
 }
 
