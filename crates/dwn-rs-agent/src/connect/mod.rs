@@ -14,6 +14,7 @@ pub mod owner_authentication;
 pub mod provider;
 pub mod sas;
 pub mod status;
+pub mod transport;
 pub mod types;
 pub mod uri;
 pub mod validate_grants;
