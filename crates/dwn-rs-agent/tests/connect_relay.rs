@@ -3,10 +3,14 @@
 //! helpers (fetch request, publish handshake, verify SAS, seal response, post
 //! callback, poll completion).
 
-use std::collections::{HashMap, HashSet};
+#[path = "common/connect_relay.rs"]
+mod connect_relay_support;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use connect_relay_support::{FakeRelay, FAST_POLL_INTERVAL, GENEROUS_TIMEOUT};
 
 use dwn_rs_agent::connect::client::{
     random_token, ConnectClient, ConnectClientAuthenticateParams, ConnectClientParams,
@@ -26,10 +30,7 @@ use dwn_rs_agent::connect::transport::relay::{
     fetch_relay_request, poll_relay_complete, post_relay_handshake, post_relay_response,
     RelayClientTransport,
 };
-use dwn_rs_agent::connect::transport::{
-    ConnectTransportError, RelayHttp, RelayHttpFuture, RelayHttpMethod, RelayHttpRequest,
-    RelayHttpResponse, WalletUriHandoff,
-};
+use dwn_rs_agent::connect::transport::{RelayHttpMethod, RelayHttpRequest, WalletUriHandoff};
 use dwn_rs_agent::connect::types::{
     ConnectAuthenticationParams, ConnectRequestType, ConnectResponse, ReplyDescriptor,
     SealedDelegateDid, SessionRevocation, CONNECT_DENIED_TOKEN,
@@ -45,174 +46,6 @@ use tokio::sync::Notify;
 const CONNECT_SERVER_URL: &str = "https://relay.example/connect";
 const WALLET_URI: &str = "https://wallet.example/connect/app";
 const PROVIDER_DID: &str = "did:example:provider";
-
-#[derive(Default)]
-struct RelayState {
-    requests: HashMap<String, String>,
-    next_request_id: usize,
-    claimed: HashSet<String>,
-    handshakes: HashMap<String, Value>,
-    tokens: HashMap<String, String>,
-    completed: HashSet<String>,
-    complete_posts: usize,
-    par_count: usize,
-}
-
-struct FakeRelay {
-    state: Mutex<RelayState>,
-}
-
-impl FakeRelay {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            state: Mutex::new(RelayState::default()),
-        })
-    }
-
-    fn route(&self, request: RelayHttpRequest) -> Result<RelayHttpResponse, ConnectTransportError> {
-        let parsed = url::Url::parse(&request.url)
-            .map_err(|_| ConnectTransportError::InvalidRequest("invalid URL"))?;
-        let path = parsed.path().trim_start_matches("/connect");
-        let mut state = self.state.lock().unwrap();
-        match (request.method, path) {
-            (RelayHttpMethod::Post, "/par") => {
-                let body: Value = serde_json::from_slice(request.body.as_deref().unwrap_or(&[]))
-                    .map_err(|_| ConnectTransportError::InvalidRequest("bad PAR body"))?;
-                let jwe = body
-                    .get("request")
-                    .and_then(Value::as_str)
-                    .ok_or(ConnectTransportError::InvalidRequest("missing request"))?
-                    .to_string();
-                state.par_count += 1;
-                state.next_request_id += 1;
-                let request_id = format!("r{}", state.next_request_id);
-                state.requests.insert(request_id.clone(), jwe);
-                Ok(json_response(
-                    201,
-                    json!({
-                        "request_uri": format!("{CONNECT_SERVER_URL}/authorize/{request_id}.jwt"),
-                        "expires_in": 600
-                    }),
-                ))
-            }
-            (RelayHttpMethod::Get, path) if path.starts_with("/authorize/") => {
-                let request_id = path
-                    .trim_start_matches("/authorize/")
-                    .trim_end_matches(".jwt");
-                match state.requests.remove(request_id) {
-                    Some(jwe) => {
-                        state.claimed.insert(request_id.to_string());
-                        Ok(text_response(200, &jwe))
-                    }
-                    None => Ok(text_response(404, "Not Found")),
-                }
-            }
-            (RelayHttpMethod::Post, "/handshake") => {
-                let body: Value = serde_json::from_slice(request.body.as_deref().unwrap_or(&[]))
-                    .map_err(|_| ConnectTransportError::InvalidRequest("bad handshake body"))?;
-                let correlator = body
-                    .get("state")
-                    .and_then(Value::as_str)
-                    .ok_or(ConnectTransportError::InvalidRequest("missing state"))?
-                    .to_string();
-                if state.handshakes.contains_key(&correlator) {
-                    return Ok(text_response(409, "Conflict"));
-                }
-                state.handshakes.insert(
-                    correlator,
-                    body.get("walletEpk").cloned().unwrap_or(Value::Null),
-                );
-                Ok(json_response(201, json!({"ok": true})))
-            }
-            (RelayHttpMethod::Get, path) if path.starts_with("/handshake/") => {
-                let correlator = path.trim_start_matches("/handshake/");
-                match state.handshakes.get(correlator) {
-                    Some(wallet_epk) => Ok(json_response(
-                        200,
-                        json!({"ready": true, "walletEpk": wallet_epk}),
-                    )),
-                    None => Ok(json_response(200, json!({"ready": false}))),
-                }
-            }
-            (RelayHttpMethod::Post, "/callback") => {
-                let body = String::from_utf8_lossy(request.body.as_deref().unwrap_or(&[]));
-                let mut state_value = None;
-                let mut id_token = None;
-                for (name, value) in url::form_urlencoded::parse(body.as_bytes()) {
-                    match name.as_ref() {
-                        "state" => state_value = Some(value.into_owned()),
-                        "id_token" => id_token = Some(value.into_owned()),
-                        _ => {}
-                    }
-                }
-                let (Some(state_value), Some(id_token)) = (state_value, id_token) else {
-                    return Ok(text_response(400, "Bad Request"));
-                };
-                state.tokens.insert(state_value, id_token);
-                Ok(json_response(201, json!({"ok": true})))
-            }
-            (RelayHttpMethod::Get, path) if path.starts_with("/token/") => {
-                let correlator = path.trim_start_matches("/token/").trim_end_matches(".jwt");
-                match state.tokens.remove(correlator) {
-                    Some(token) => Ok(text_response(200, &token)),
-                    None => Ok(text_response(204, "")),
-                }
-            }
-            (RelayHttpMethod::Get, path) if path.starts_with("/status/") => {
-                let request_id = path.trim_start_matches("/status/");
-                Ok(json_response(
-                    200,
-                    json!({"claimed": state.claimed.contains(request_id)}),
-                ))
-            }
-            (RelayHttpMethod::Post, "/complete") => {
-                let body: Value = serde_json::from_slice(request.body.as_deref().unwrap_or(&[]))
-                    .map_err(|_| ConnectTransportError::InvalidRequest("bad complete body"))?;
-                let correlator = body
-                    .get("state")
-                    .and_then(Value::as_str)
-                    .ok_or(ConnectTransportError::InvalidRequest("missing state"))?
-                    .to_string();
-                state.completed.insert(correlator);
-                state.complete_posts += 1;
-                Ok(json_response(201, json!({"ok": true})))
-            }
-            (RelayHttpMethod::Get, path) if path.starts_with("/complete/") => {
-                let correlator = path.trim_start_matches("/complete/");
-                Ok(json_response(
-                    200,
-                    json!({"completed": state.completed.contains(correlator)}),
-                ))
-            }
-            _ => Ok(text_response(404, "Not Found")),
-        }
-    }
-}
-
-impl RelayHttp for FakeRelay {
-    fn request<'a>(
-        &'a self,
-        request: RelayHttpRequest,
-    ) -> RelayHttpFuture<'a, Result<RelayHttpResponse, ConnectTransportError>> {
-        Box::pin(async move { self.route(request) })
-    }
-}
-
-fn json_response(status: u16, value: Value) -> RelayHttpResponse {
-    RelayHttpResponse {
-        status,
-        headers: Vec::new(),
-        body: serde_json::to_vec(&value).unwrap(),
-    }
-}
-
-fn text_response(status: u16, body: &str) -> RelayHttpResponse {
-    RelayHttpResponse {
-        status,
-        headers: Vec::new(),
-        body: body.as_bytes().to_vec(),
-    }
-}
 
 fn sealed_delegate(uri: &str) -> SealedDelegateDid {
     SealedDelegateDid::new(
@@ -342,7 +175,7 @@ async fn rust_app_and_wallet_complete_a_relay_connect_with_sas_gating() {
                 relay.as_ref(),
                 &callback_url,
                 &correlator,
-                Duration::from_secs(10),
+                GENEROUS_TIMEOUT,
                 Duration::from_millis(5),
             )
             .await;
@@ -351,8 +184,8 @@ async fn rust_app_and_wallet_complete_a_relay_connect_with_sas_gating() {
     };
 
     let transport = RelayClientTransport::new(CONNECT_SERVER_URL, WALLET_URI, relay.clone())
-        .with_poll_interval(Duration::from_millis(2))
-        .with_timeout(Duration::from_secs(10))
+        .with_poll_interval(FAST_POLL_INTERVAL)
+        .with_timeout(GENEROUS_TIMEOUT)
         .with_on_claimed({
             let claimed_seen = claimed_seen.clone();
             let claimed_notify = claimed_notify.clone();
@@ -404,8 +237,8 @@ async fn rust_app_and_wallet_complete_a_relay_connect_with_sas_gating() {
         claimed_seen.load(Ordering::SeqCst) >= 1,
         "claimed status observed"
     );
-    let state = relay.state.lock().unwrap();
-    assert_eq!(state.complete_posts, 1);
+    assert_eq!(relay.complete_posts(), 1);
+    assert_eq!(relay.par_count(), 1);
 }
 
 #[tokio::test]
@@ -448,8 +281,8 @@ async fn rust_app_maps_a_wallet_denial_to_no_session() {
     };
 
     let transport = RelayClientTransport::new(CONNECT_SERVER_URL, WALLET_URI, relay.clone())
-        .with_poll_interval(Duration::from_millis(2))
-        .with_timeout(Duration::from_secs(10));
+        .with_poll_interval(FAST_POLL_INTERVAL)
+        .with_timeout(GENEROUS_TIMEOUT);
     let mut client = ConnectClient::new(transport)
         .with_on_wallet_uri_ready({
             let handoff = handoff.clone();
@@ -477,14 +310,14 @@ async fn rust_app_maps_a_wallet_denial_to_no_session() {
         .expect("denial is not an error");
     assert!(result.is_none());
     wallet_task.await.unwrap();
-    let state = relay.state.lock().unwrap();
     assert_eq!(
-        state.handshakes.len(),
+        relay.handshake_count(),
         0,
         "wallet never published a handshake"
     );
     assert_eq!(
-        state.complete_posts, 0,
+        relay.complete_posts(),
+        0,
         "denial never fires the completion marker"
     );
 }
@@ -552,8 +385,8 @@ async fn rust_app_refuses_a_relay_response_without_a_verified_handshake() {
     };
 
     let transport = RelayClientTransport::new(CONNECT_SERVER_URL, WALLET_URI, relay.clone())
-        .with_poll_interval(Duration::from_millis(2))
-        .with_timeout(Duration::from_secs(10));
+        .with_poll_interval(FAST_POLL_INTERVAL)
+        .with_timeout(GENEROUS_TIMEOUT);
     let mut client = ConnectClient::new(transport)
         .with_on_wallet_uri_ready({
             let handoff = handoff.clone();
@@ -585,7 +418,7 @@ async fn rust_app_refuses_a_relay_response_without_a_verified_handshake() {
         .contains("without a verified wallet handshake"));
     rogue_task.await.unwrap();
     assert_eq!(verification_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(relay.state.lock().unwrap().complete_posts, 0);
+    assert_eq!(relay.complete_posts(), 0);
 }
 
 struct OwnerKeySigner {
@@ -730,8 +563,8 @@ async fn rust_app_authenticates_over_relay_and_verifies_the_owner_proof() {
     };
 
     let transport = RelayClientTransport::new(CONNECT_SERVER_URL, WALLET_URI, relay.clone())
-        .with_poll_interval(Duration::from_millis(2))
-        .with_timeout(Duration::from_secs(10));
+        .with_poll_interval(FAST_POLL_INTERVAL)
+        .with_timeout(GENEROUS_TIMEOUT);
     let mut client = ConnectClient::new(transport)
         .with_on_wallet_uri_ready({
             let handoff = handoff.clone();
@@ -766,7 +599,125 @@ async fn rust_app_authenticates_over_relay_and_verifies_the_owner_proof() {
     assert_eq!(result.authentication.subject, owner.did);
     assert_eq!(result.authentication.challenge, challenge);
     assert_eq!(result.authentication.audience, "https://app.example");
-    assert_eq!(relay.state.lock().unwrap().complete_posts, 1);
+    assert_eq!(relay.complete_posts(), 1);
+}
+
+#[tokio::test]
+async fn rust_app_refuses_an_authentication_proof_over_a_wrong_challenge() {
+    // Covers: ENBOX-CONNECT-013
+    let owner = owner_identity();
+    let relay = FakeRelay::new();
+    let handoff = Arc::new(Mutex::new(None::<WalletUriHandoff>));
+    let handoff_notify = Arc::new(Notify::new());
+    let challenge = random_token();
+
+    let wallet_task = {
+        let relay = relay.clone();
+        let handoff = handoff.clone();
+        let handoff_notify = handoff_notify.clone();
+        let provider_did = owner.did.clone();
+        let document = owner.document.clone();
+        let signer = owner.signer.clone();
+        let challenge = challenge.clone();
+        tokio::spawn(async move {
+            handoff_notify.notified().await;
+            let handoff = handoff.lock().unwrap().clone().expect("wallet uri ready");
+            let params = parse_wallet_connect_uri(&handoff.wallet_uri).unwrap();
+            let request_jwe = fetch_relay_request(relay.as_ref(), &params.request_uri)
+                .await
+                .unwrap();
+            let request = open_request(
+                &request_jwe,
+                &ConnectRequestDecryption::Dir {
+                    request_key: &params.encryption_key,
+                },
+            )
+            .unwrap();
+            let ReplyDescriptor::DirectPost { callback_url } = &request.reply else {
+                panic!("relay requests reply by direct_post");
+            };
+            let callback_url = callback_url.clone();
+            let handshake = create_verification_handshake(&request, &request_jwe).unwrap();
+            post_relay_handshake(
+                relay.as_ref(),
+                &callback_url,
+                &request.state,
+                handshake.wallet_epk(),
+            )
+            .await
+            .unwrap();
+            // Sign a proof over a request payload whose challenge differs from the
+            // one the app expects to verify.
+            let mut tampered = serde_json::to_value(&request).unwrap();
+            let wrong_challenge = format!("wrong-{challenge}");
+            tampered["authentication"]["challenge"] = json!(wrong_challenge);
+            let proof = create_owner_authentication_proof(
+                PrepareOwnerAuthenticationProofParams {
+                    request_payload: &tampered,
+                    subject: &provider_did,
+                    document: &document,
+                    method_id: None,
+                    signer,
+                },
+                now_unix_seconds(),
+            )
+            .await
+            .unwrap();
+            let response_signer = JwtSigner::from_seed([43u8; 32]);
+            let response_jwe = ConnectProvider::seal_authentication_response(
+                &request,
+                &provider_did,
+                &proof,
+                &response_signer,
+                Some(handshake.wallet_epk()),
+                None,
+                now_unix_seconds(),
+            )
+            .unwrap();
+            post_relay_response(relay.as_ref(), &callback_url, &request.state, &response_jwe)
+                .await
+                .unwrap();
+        })
+    };
+
+    let transport = RelayClientTransport::new(CONNECT_SERVER_URL, WALLET_URI, relay.clone())
+        .with_poll_interval(FAST_POLL_INTERVAL)
+        .with_timeout(GENEROUS_TIMEOUT);
+    let mut client = ConnectClient::new(transport)
+        .with_on_wallet_uri_ready({
+            let handoff = handoff.clone();
+            let handoff_notify = handoff_notify.clone();
+            move |value| {
+                *handoff.lock().unwrap() = Some(value.clone());
+                handoff_notify.notify_one();
+                Ok(())
+            }
+        })
+        .with_on_verification_ready(|_| Ok(()));
+
+    let error = client
+        .authenticate(ConnectClientAuthenticateParams {
+            app_name: "Wrong Challenge Auth App".to_string(),
+            app_icon: None,
+            application_id: None,
+            client_metadata: None,
+            authentication: ConnectAuthenticationParams {
+                version: 1,
+                audience: "https://app.example".to_string(),
+                challenge: challenge.clone(),
+            },
+            expected_provider_did: Some(owner.did.clone()),
+            supported_did_methods: Some(vec!["did:jwk".to_string()]),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(error.code(), "context-mismatch");
+    wallet_task.await.unwrap();
+    assert_eq!(
+        relay.complete_posts(),
+        0,
+        "no session completion is signalled"
+    );
 }
 
 #[tokio::test]
@@ -809,8 +760,8 @@ async fn rust_app_maps_an_authentication_wallet_denial_to_no_result() {
     };
 
     let transport = RelayClientTransport::new(CONNECT_SERVER_URL, WALLET_URI, relay.clone())
-        .with_poll_interval(Duration::from_millis(2))
-        .with_timeout(Duration::from_secs(10));
+        .with_poll_interval(FAST_POLL_INTERVAL)
+        .with_timeout(GENEROUS_TIMEOUT);
     let mut client = ConnectClient::new(transport)
         .with_on_wallet_uri_ready({
             let handoff = handoff.clone();
@@ -841,7 +792,7 @@ async fn rust_app_maps_an_authentication_wallet_denial_to_no_result() {
         .expect("denial is not an error");
     assert!(result.is_none());
     wallet_task.await.unwrap();
-    assert_eq!(relay.state.lock().unwrap().complete_posts, 0);
+    assert_eq!(relay.complete_posts(), 0);
 }
 
 #[tokio::test]
@@ -914,8 +865,8 @@ async fn rust_app_refuses_an_authentication_response_carrying_delegate_fields() 
     };
 
     let transport = RelayClientTransport::new(CONNECT_SERVER_URL, WALLET_URI, relay.clone())
-        .with_poll_interval(Duration::from_millis(2))
-        .with_timeout(Duration::from_secs(10));
+        .with_poll_interval(FAST_POLL_INTERVAL)
+        .with_timeout(GENEROUS_TIMEOUT);
     let mut client = ConnectClient::new(transport)
         .with_on_wallet_uri_ready({
             let handoff = handoff.clone();
@@ -946,5 +897,143 @@ async fn rust_app_refuses_an_authentication_response_carrying_delegate_fields() 
         .unwrap_err();
     assert_eq!(error.code(), "invalid_response");
     wallet_task.await.unwrap();
-    assert_eq!(relay.state.lock().unwrap().complete_posts, 0);
+    assert_eq!(relay.complete_posts(), 0);
+}
+
+#[test]
+fn fake_relay_enforces_single_use_handshake_and_completion_semantics() {
+    let relay = FakeRelay::new();
+    let get = |url: String| {
+        relay
+            .route(RelayHttpRequest {
+                method: RelayHttpMethod::Get,
+                url,
+                headers: Vec::new(),
+                body: None,
+                follow_redirects: true,
+                timeout: Duration::from_secs(1),
+            })
+            .unwrap()
+    };
+    let post = |url: String, body: Value| {
+        relay
+            .route(RelayHttpRequest {
+                method: RelayHttpMethod::Post,
+                url,
+                headers: Vec::new(),
+                body: Some(serde_json::to_vec(&body).unwrap()),
+                follow_redirects: true,
+                timeout: Duration::from_secs(1),
+            })
+            .unwrap()
+    };
+
+    let par = post(
+        format!("{CONNECT_SERVER_URL}/par"),
+        json!({"request": "header..body.tag"}),
+    );
+    assert_eq!(par.status, 201);
+    let par_body: Value = serde_json::from_slice(&par.body).unwrap();
+    assert_eq!(par_body["expires_in"], 600);
+    let request_uri = par_body["request_uri"].as_str().unwrap().to_string();
+    let request_id = request_uri
+        .trim_end_matches(".jwt")
+        .rsplit('/')
+        .next()
+        .unwrap()
+        .to_string();
+    let status_url = format!("{CONNECT_SERVER_URL}/status/{request_id}");
+
+    let status = get(status_url.clone());
+    assert_eq!(status.status, 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&status.body).unwrap()["claimed"],
+        false
+    );
+    let fetched = get(request_uri.clone());
+    assert_eq!(fetched.status, 200);
+    assert_eq!(fetched.body, b"header..body.tag");
+    let refetched = get(request_uri);
+    assert_eq!(refetched.status, 404);
+    let status = get(status_url);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&status.body).unwrap()["claimed"],
+        true
+    );
+
+    let token_url = format!("{CONNECT_SERVER_URL}/token/state_1.jwt");
+    assert_eq!(get(token_url.clone()).status, 204);
+    let callback = relay
+        .route(RelayHttpRequest {
+            method: RelayHttpMethod::Post,
+            url: format!("{CONNECT_SERVER_URL}/callback"),
+            headers: Vec::new(),
+            body: Some(b"id_token=token-1&state=state_1".to_vec()),
+            follow_redirects: true,
+            timeout: Duration::from_secs(1),
+        })
+        .unwrap();
+    assert_eq!(callback.status, 201);
+    let token = get(token_url.clone());
+    assert_eq!(token.status, 200);
+    assert_eq!(token.body, b"token-1");
+    assert_eq!(get(token_url).status, 204);
+
+    let epk = json!({
+        "kty": "OKP",
+        "crv": "X25519",
+        "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
+    });
+    let handshake_url = format!("{CONNECT_SERVER_URL}/handshake");
+    assert_eq!(
+        post(
+            handshake_url.clone(),
+            json!({"state": "state_2", "walletEpk": epk})
+        )
+        .status,
+        201
+    );
+    assert_eq!(
+        post(
+            handshake_url.clone(),
+            json!({"state": "state_2", "walletEpk": epk})
+        )
+        .status,
+        200
+    );
+    let different = json!({"kty": "OKP", "crv": "X25519", "x": "different"});
+    assert_eq!(
+        post(
+            handshake_url.clone(),
+            json!({"state": "state_2", "walletEpk": different})
+        )
+        .status,
+        409
+    );
+    let published = get(format!("{CONNECT_SERVER_URL}/handshake/state_2"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&published.body).unwrap()["ready"],
+        true
+    );
+
+    let complete_url = format!("{CONNECT_SERVER_URL}/complete");
+    let complete_state = format!("{CONNECT_SERVER_URL}/complete/state_2");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&get(complete_state.clone()).body).unwrap()["completed"],
+        false
+    );
+    assert_eq!(post(complete_url, json!({"state": "state_2"})).status, 201);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&get(complete_state).body).unwrap()["completed"],
+        true
+    );
+    let cleared = get(format!("{CONNECT_SERVER_URL}/handshake/state_2"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&cleared.body).unwrap()["ready"],
+        false
+    );
+    assert_eq!(
+        post(handshake_url, json!({"state": "state_2", "walletEpk": epk})).status,
+        409
+    );
 }
