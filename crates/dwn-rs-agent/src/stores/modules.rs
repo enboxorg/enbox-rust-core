@@ -5,17 +5,15 @@ use std::collections::BTreeMap;
 use dwn_rs_core::modules::{Definition, RuleSet, Type};
 
 /// Module URI governing agent identities and portable DIDs.
-pub const IDENTITY_STORE_MODULE_URI: &str =
-    "https://identity.foundation/modules/web5/identity-store";
+pub const IDENTITY_STORE_MODULE_URI: &str = "https://identity.foundation/modules/identity-store";
 /// Schema URI of a portable DID record payload.
-pub const PORTABLE_DID_SCHEMA: &str = "https://identity.foundation/schemas/web5/portable-did";
+pub const PORTABLE_DID_SCHEMA: &str = "https://identity.foundation/schemas/portable-did";
 /// Schema URI of an identity metadata record payload.
-pub const IDENTITY_METADATA_SCHEMA: &str =
-    "https://identity.foundation/schemas/web5/identity-metadata";
+pub const IDENTITY_METADATA_SCHEMA: &str = "https://identity.foundation/schemas/identity-metadata";
 /// Module URI governing agent private keys.
-pub const JWK_STORE_MODULE_URI: &str = "https://identity.foundation/modules/web5/jwk-store";
+pub const JWK_STORE_MODULE_URI: &str = "https://identity.foundation/modules/jwk-store";
 /// Schema URI of a private JWK record payload.
-pub const PRIVATE_JWK_SCHEMA: &str = "https://identity.foundation/schemas/web5/private-jwk";
+pub const PRIVATE_JWK_SCHEMA: &str = "https://identity.foundation/schemas/private-jwk";
 
 const JSON_DATA_FORMAT: &str = "application/json";
 
@@ -78,15 +76,15 @@ mod tests {
         assert_eq!(
             serde_json::to_value(identity_module_definition()).unwrap(),
             json!({
-                "module": "https://identity.foundation/modules/web5/identity-store",
+                "module": "https://identity.foundation/modules/identity-store",
                 "published": false,
                 "types": {
                     "portableDid": {
-                        "schema": "https://identity.foundation/schemas/web5/portable-did",
+                        "schema": "https://identity.foundation/schemas/portable-did",
                         "dataFormats": ["application/json"]
                     },
                     "identityMetadata": {
-                        "schema": "https://identity.foundation/schemas/web5/identity-metadata",
+                        "schema": "https://identity.foundation/schemas/identity-metadata",
                         "dataFormats": ["application/json"]
                     }
                 },
@@ -103,11 +101,11 @@ mod tests {
         assert_eq!(
             serde_json::to_value(jwk_module_definition()).unwrap(),
             json!({
-                "module": "https://identity.foundation/modules/web5/jwk-store",
+                "module": "https://identity.foundation/modules/jwk-store",
                 "published": false,
                 "types": {
                     "privateJwk": {
-                        "schema": "https://identity.foundation/schemas/web5/private-jwk",
+                        "schema": "https://identity.foundation/schemas/private-jwk",
                         "dataFormats": ["application/json"],
                         "encryptionRequired": true
                     }

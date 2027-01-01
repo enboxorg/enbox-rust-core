@@ -366,7 +366,7 @@ mod tests {
         );
         assert_eq!(
             fixture.source.path,
-            "packages/dids/tests/fixtures/web5-spec-vectors/did_web/resolve.json"
+            "packages/dids/tests/fixtures/spec-vectors/did_web/resolve.json"
         );
 
         for vector in fixture.vectors {

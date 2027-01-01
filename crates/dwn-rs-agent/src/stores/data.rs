@@ -1070,7 +1070,7 @@ mod tests {
     fn deserializes_records_write_parts() {
         let timestamp: chrono::DateTime<Utc> = "2026-01-01T00:00:00Z".parse().unwrap();
         let descriptor = WriteDescriptor {
-            module: "https://identity.foundation/modules/web5/jwk-store".to_string(),
+            module: "https://identity.foundation/modules/jwk-store".to_string(),
             module_path: "privateJwk".to_string(),
             recipient: None,
             schema: Some(super::super::PRIVATE_JWK_SCHEMA.to_string()),

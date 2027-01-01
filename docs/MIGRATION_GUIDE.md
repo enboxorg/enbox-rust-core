@@ -129,7 +129,7 @@ The Rust sync engine writes durable `SyncCheckpoint` rows in SQLite, so a `deadl
 
 ### 3. Replace the identity vault
 
-Move identity initialization off the TypeScript `AgentKeyManager` / `Web5UserAgent` paths. The Rust `SqliteSecretStore` is the raw persistence backend in the same SQLite database opened by `EnboxCore.open`; `IdentityVault` is the password-gated owner of the identity and the credential vault on top of it.
+Move identity initialization off the TypeScript `AgentKeyManager` / `EnboxUserAgent` paths. The Rust `SqliteSecretStore` is the raw persistence backend in the same SQLite database opened by `EnboxCore.open`; `IdentityVault` is the password-gated owner of the identity and the credential vault on top of it.
 
 ```typescript
 const initialization = JSON.parse(await core.initializeVault(JSON.stringify({

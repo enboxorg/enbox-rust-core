@@ -106,7 +106,7 @@ pub type ReplicationBounds = (ProgressToken, ProgressToken);
 /// and deletes retain the epoch; clearing the store replaces it and invalidates
 /// cursors from the previous epoch.
 ///
-/// [DWN specification]: https://dwn-spec.pages.dev/
+/// [DWN specification]: https://dwn-spec.enbox.id/
 pub trait ReplicationFeedReader {
     /// Reads an ordered page of events for `tenant`.
     ///
