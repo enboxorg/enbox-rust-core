@@ -1,7 +1,10 @@
 //! Wallet-side provider operations: opening requests, sealing an approved
 //! response with channel binding, and the deny token.
 
-use super::envelope::{open_request, seal_response, ConnectRequestDecryption};
+use super::envelope::{
+    open_request, open_request_with_raw, seal_response, ConnectRequestDecryption,
+    OpenedConnectRequest,
+};
 use super::error::{ConnectError, ConnectResult, KEY_BYTE_LENGTH};
 use super::jwt::JwtSigner;
 use super::types::{
@@ -73,6 +76,15 @@ impl ConnectProvider {
         decryption: &ConnectRequestDecryption<'_>,
     ) -> ConnectResult<ConnectRequest> {
         open_request(jwe, decryption)
+    }
+
+    /// Opens a sealed connect request and returns the raw signed payload
+    /// needed to digest the authentication proof input.
+    pub fn open_request_with_raw(
+        jwe: &str,
+        decryption: &ConnectRequestDecryption<'_>,
+    ) -> ConnectResult<OpenedConnectRequest> {
+        open_request_with_raw(jwe, decryption)
     }
 
     /// Seals an approved ceremony's output into a response envelope:

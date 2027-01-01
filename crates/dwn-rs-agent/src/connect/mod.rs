@@ -10,6 +10,7 @@ pub mod envelope;
 pub mod error;
 pub mod jwe;
 pub mod jwt;
+pub mod owner_authentication;
 pub mod provider;
 pub mod sas;
 pub mod status;
