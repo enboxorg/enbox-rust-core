@@ -49,7 +49,8 @@ z32 = "1.3.0"
 zeroize = "1.9"
 
 [dev-dependencies]
-tokio = { version = "1.39.2", features = ["macros", "rt", "rt-multi-thread", "test-util"] }
+tokio = { version = "1.39.2", features = ["macros", "rt", "rt-multi-thread", "test-util", "process"] }
+reqwest = { version = "0.13.4", default-features = false, features = ["rustls"] }
 tempfile = "3.10"
 dwn-rs-stores = { path = "../dwn-rs-stores" }
 simple-dns = "0.12.0"
