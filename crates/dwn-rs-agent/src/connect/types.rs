@@ -597,7 +597,7 @@ pub(crate) fn validate_redirect_uri(value: &str) -> ConnectResult<()> {
     Ok(())
 }
 
-fn is_relay_state(state: &str) -> bool {
+pub(crate) fn is_relay_state(state: &str) -> bool {
     !state.is_empty()
         && state.chars().count() <= 256
         && state
