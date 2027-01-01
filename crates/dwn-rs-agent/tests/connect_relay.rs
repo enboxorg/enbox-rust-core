@@ -771,6 +771,7 @@ async fn rust_app_authenticates_over_relay_and_verifies_the_owner_proof() {
 
 #[tokio::test]
 async fn rust_app_maps_an_authentication_wallet_denial_to_no_result() {
+    // Covers: ENBOX-CONNECT-013
     let relay = FakeRelay::new();
     let handoff = Arc::new(Mutex::new(None::<WalletUriHandoff>));
     let handoff_notify = Arc::new(Notify::new());
