@@ -6,6 +6,8 @@
 //! supply the concrete client (reqwest, FFI bridge, or an in-process fake in
 //! tests).
 
+pub mod relay;
+
 use std::future::Future;
 use std::pin::Pin;
 use std::time::Duration;
@@ -350,6 +352,48 @@ fn hex_value(byte: u8) -> Option<u8> {
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
+}
+
+/// Sends one relay request through a host [`RelayHttp`], enforcing the body
+/// cap, the per-request timeout, and an optional cancellation token.
+pub(crate) async fn send_relay_request(
+    http: &dyn RelayHttp,
+    request: RelayHttpRequest,
+    cancellation: Option<&tokio_util::sync::CancellationToken>,
+) -> ConnectTransportResult<RelayHttpResponse> {
+    if let Some(body) = &request.body {
+        if body.len() > RELAY_HTTP_MAX_BODY_BYTES {
+            return Err(ConnectTransportError::BodyTooLarge {
+                limit: RELAY_HTTP_MAX_BODY_BYTES,
+            });
+        }
+    }
+    let timeout = request.timeout;
+    let call = async move {
+        match tokio::time::timeout(timeout, http.request(request)).await {
+            Ok(result) => result,
+            Err(_) => Err(ConnectTransportError::HttpTimeout),
+        }
+    };
+    let response = match cancellation {
+        Some(token) => {
+            if token.is_cancelled() {
+                return Err(ConnectTransportError::Cancelled);
+            }
+            tokio::select! {
+                biased;
+                _ = token.cancelled() => return Err(ConnectTransportError::Cancelled),
+                result = call => result?,
+            }
+        }
+        None => call.await?,
+    };
+    if response.body.len() > RELAY_HTTP_MAX_BODY_BYTES {
+        return Err(ConnectTransportError::BodyTooLarge {
+            limit: RELAY_HTTP_MAX_BODY_BYTES,
+        });
+    }
+    Ok(response)
 }
 
 #[cfg(test)]
