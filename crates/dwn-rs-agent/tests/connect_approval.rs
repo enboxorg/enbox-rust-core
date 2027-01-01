@@ -653,6 +653,7 @@ async fn approve_minted_delegate_with_real_dwn_and_two_endpoints() {
             approved_session_ttl_seconds: Some(120.0),
             approved_module_overrides: Vec::new(),
             sas_evidence: Some(evidence),
+            owner_authentication: None,
         })
         .await
         .expect("approval succeeds");
@@ -860,6 +861,7 @@ async fn approve_supplied_delegate_wraps_grant_keys_and_returns_no_key_material(
             approved_session_ttl_seconds: None,
             approved_module_overrides: Vec::new(),
             sas_evidence: None,
+            owner_authentication: None,
         })
         .await
         .expect("supplied-delegate approval succeeds");
@@ -963,6 +965,7 @@ async fn illegal_scope_fails_before_any_module_install_or_send() {
             approved_session_ttl_seconds: None,
             approved_module_overrides: Vec::new(),
             sas_evidence: None,
+            owner_authentication: None,
         })
         .await
         .unwrap_err();
@@ -1029,6 +1032,7 @@ async fn dependency_failure_stops_before_dependent_and_before_grants() {
             approved_session_ttl_seconds: None,
             approved_module_overrides: Vec::new(),
             sas_evidence: None,
+            owner_authentication: None,
         })
         .await
         .unwrap_err();
@@ -1081,6 +1085,7 @@ async fn grant_delivery_failure_reports_typed_error() {
             approved_session_ttl_seconds: None,
             approved_module_overrides: Vec::new(),
             sas_evidence: None,
+            owner_authentication: None,
         })
         .await
         .unwrap_err();
@@ -1118,6 +1123,7 @@ async fn revocation_delivery_failure_does_not_fail_the_approval() {
             approved_session_ttl_seconds: None,
             approved_module_overrides: Vec::new(),
             sas_evidence: None,
+            owner_authentication: None,
         })
         .await
         .expect("revocation delivery is best effort");
@@ -1173,6 +1179,7 @@ async fn rust_connect_approval_for_ts_consumer() {
             approved_session_ttl_seconds: None,
             approved_module_overrides: Vec::new(),
             sas_evidence: Some(evidence),
+            owner_authentication: None,
         })
         .await
         .expect("approval of the TS-sealed request succeeds");

@@ -2,14 +2,14 @@
 //! response with channel binding, and the deny token.
 
 use super::envelope::{
-    open_request, open_request_with_raw, seal_response, ConnectRequestDecryption,
-    OpenedConnectRequest,
+    open_request, open_request_with_raw, seal_authentication_response, seal_response,
+    ConnectRequestDecryption, OpenedConnectRequest,
 };
 use super::error::{ConnectError, ConnectResult, KEY_BYTE_LENGTH};
 use super::jwt::JwtSigner;
 use super::types::{
-    ConnectRequest, ConnectRequestType, ConnectResponse, ReplyDescriptor, SealedDelegateDid,
-    SessionRevocation, CONNECT_DENIED_TOKEN,
+    ConnectAuthenticationResponse, ConnectRequest, ConnectRequestType, ConnectResponse,
+    ReplyDescriptor, SealedDelegateDid, SessionRevocation, CONNECT_DENIED_TOKEN,
 };
 use serde_json::Value;
 
@@ -140,6 +140,48 @@ impl ConnectProvider {
             response_type: None,
         };
         seal_response(
+            &response,
+            signer,
+            &request.response_key,
+            handshake_key,
+            response_secret,
+        )
+    }
+
+    /// Seals an identity-only approval's proof into the exact 8-key
+    /// authentication response variant.
+    #[allow(clippy::too_many_arguments)]
+    pub fn seal_authentication_response(
+        request: &ConnectRequest,
+        provider_did: &str,
+        authentication_proof: &str,
+        signer: &JwtSigner,
+        handshake_key: Option<&super::types::X25519PublicJwk>,
+        response_secret: Option<&[u8; KEY_BYTE_LENGTH]>,
+        now_unix_seconds: i64,
+    ) -> ConnectResult<String> {
+        assert_expected_provider_did(request, provider_did)?;
+        assert_channel_binding(request, handshake_key, response_secret)?;
+        if request.request_type != Some(ConnectRequestType::Authenticate)
+            || request.authentication.is_none()
+        {
+            return Err(ConnectError::InvalidRequest(
+                "authentication-only responses require an authenticate request",
+            ));
+        }
+        let response = ConnectAuthenticationResponse {
+            response_type: "authentication".to_string(),
+            provider_did: provider_did.to_string(),
+            aud: request.client_did.clone(),
+            iat: now_unix_seconds,
+            exp: now_unix_seconds
+                .checked_add(CONNECT_RESPONSE_TTL_SECONDS)
+                .ok_or(ConnectError::InvalidTimeWindow)?,
+            nonce: request.nonce.clone(),
+            state: request.state.clone(),
+            authentication_proof: authentication_proof.to_string(),
+        };
+        seal_authentication_response(
             &response,
             signer,
             &request.response_key,

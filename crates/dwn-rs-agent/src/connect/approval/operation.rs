@@ -27,6 +27,9 @@ use crate::permissions::{
 };
 use crate::stores::{StoreDwnProcessor, StoreDwnSigner};
 
+use super::authentication::{
+    prepare_connect_approval_authentication, OwnerAuthenticationApprovalParams,
+};
 use super::checks::{
     create_connect_session_metadata, module_request_requires_grant_keys, validate_approval_request,
 };
@@ -67,6 +70,8 @@ pub struct ExecuteConnectApprovalParams {
     pub approved_module_overrides: Vec<String>,
     /// SAS evidence required for `direct_post` and refused otherwise.
     pub sas_evidence: Option<VerifiedHandshake>,
+    /// Owner authentication proof inputs when the request asked for one.
+    pub owner_authentication: Option<OwnerAuthenticationApprovalParams>,
 }
 
 /// The approval result: the kernel [`ConnectApproval`] plus the response
@@ -162,6 +167,7 @@ impl ConnectApprovalApi {
             approved_session_ttl_seconds,
             approved_module_overrides,
             sas_evidence,
+            owner_authentication,
         } = params;
         let now = (self.clock)();
         let overrides: BTreeSet<String> = approved_module_overrides.into_iter().collect();
@@ -175,6 +181,20 @@ impl ConnectApprovalApi {
             sas_evidence.as_ref(),
             approved_session_ttl_seconds,
         )?;
+        // Validate and snapshot owner authentication before any delegate or
+        // DWN side effect; the proof lifetime starts when it is signed below.
+        let prepared_authentication = prepare_connect_approval_authentication(
+            &owner,
+            &request,
+            verified_requester_origin.as_deref(),
+            owner_authentication,
+        )
+        .map_err(|error| {
+            phase_error(
+                ConnectApprovalPhase::Checks,
+                ConnectApprovalErrorKind::OwnerAuthentication(error),
+            )
+        })?;
 
         // Phase 2: read-only planning against the owner's local modules.
         let plan = resolve_connect_module_preparation_plan(
@@ -574,13 +594,24 @@ impl ConnectApprovalApi {
             .map(|record| record.message)
             .collect();
         delegate_grants.extend(revocation_messages.into_iter().map(|record| record.message));
+        let authentication_proof = match prepared_authentication {
+            Some(prepared) => Some(prepared.sign((self.clock)().timestamp()).await.map_err(
+                |error| {
+                    phase_error(
+                        ConnectApprovalPhase::Checks,
+                        ConnectApprovalErrorKind::OwnerAuthentication(error.into()),
+                    )
+                },
+            )?),
+            None => None,
+        };
         Ok(ConnectApprovalOutput {
             approval: ConnectApproval {
                 delegate_did,
                 delegate_portable_did,
                 delegate_grants,
                 session_revocations,
-                authentication_proof: None,
+                authentication_proof,
             },
             response_signer,
         })
@@ -711,6 +742,7 @@ mod tests {
             approved_session_ttl_seconds: None,
             approved_module_overrides: Vec::new(),
             sas_evidence: None,
+            owner_authentication: None,
         }
     }
 
@@ -930,6 +962,7 @@ mod tests {
             approved_session_ttl_seconds: None,
             approved_module_overrides: Vec::new(),
             sas_evidence: None,
+            owner_authentication: None,
         }
     }
 
@@ -1395,6 +1428,7 @@ mod tests {
         assert!(output.approval.delegate_grants.is_empty());
         assert!(output.approval.session_revocations.is_empty());
         assert!(output.approval.delegate_portable_did.is_some());
+        assert!(output.approval.authentication_proof.is_none());
         assert_eq!(output.response_signer.did(), output.approval.delegate_did);
         assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
         assert!(processor.events().is_empty());
@@ -1586,5 +1620,205 @@ mod tests {
         assert_eq!(transport.resolve_calls.load(Ordering::SeqCst), 0);
         assert_eq!(transport.send_calls.load(Ordering::SeqCst), 0);
         assert_eq!(backend.calls.load(Ordering::SeqCst), 0);
+    }
+
+    struct TestOwnerSigner {
+        key_id: String,
+        jwk: ssi_jwk::JWK,
+    }
+
+    impl crate::connect::owner_authentication::OwnerAuthenticationSigner for TestOwnerSigner {
+        fn algorithm(&self) -> crate::connect::owner_authentication::SigningAlgorithm {
+            crate::connect::owner_authentication::SigningAlgorithm::EdDsa
+        }
+
+        fn key_id(&self) -> &str {
+            &self.key_id
+        }
+
+        fn sign<'a>(
+            &'a self,
+            signing_input: &'a [u8],
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<
+                            Vec<u8>,
+                            crate::connect::owner_authentication::ConnectAuthenticationError,
+                        >,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move {
+                ssi_jws::sign_bytes(ssi_jwk::Algorithm::EdDSA, signing_input, &self.jwk).map_err(
+                    |_| {
+                        crate::connect::owner_authentication::ConnectAuthenticationFailure::InvalidSignature
+                            .into()
+                    },
+                )
+            })
+        }
+    }
+
+    struct SingleDocumentResolver(Document);
+
+    impl DidResolver for SingleDocumentResolver {
+        fn resolve<'a>(
+            &'a self,
+            _did: &'a str,
+        ) -> ResolverFuture<'a, Result<Resolution, ResolverError>> {
+            let document = self.0.clone();
+            Box::pin(async move { Ok(Resolution::new(document)) })
+        }
+    }
+
+    struct AcceptAllReplay;
+
+    impl crate::connect::owner_authentication::ConnectAuthenticationReplayStore for AcceptAllReplay {
+        fn consume<'a>(
+            &'a self,
+            _binding: crate::connect::owner_authentication::ConnectAuthenticationReplayBinding,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+            Box::pin(async { true })
+        }
+    }
+
+    fn owner_with_authentication() -> (
+        PortableDid,
+        Arc<TestOwnerSigner>,
+        crate::agent::IdentityMetadata,
+    ) {
+        let jwk = ssi_jwk::JWK::generate_ed25519().unwrap();
+        let method_id = format!("{OWNER_DID}#login");
+        let document: Document = serde_json::from_value(json!({
+            "id": OWNER_DID,
+            "verificationMethod": [{
+                "id": method_id,
+                "type": "JsonWebKey2020",
+                "controller": OWNER_DID,
+                "publicKeyJwk": serde_json::to_value(jwk.to_public()).unwrap(),
+            }],
+            "authentication": [method_id]
+        }))
+        .unwrap();
+        let signer = Arc::new(TestOwnerSigner {
+            key_id: method_id,
+            jwk,
+        });
+        let metadata = crate::agent::IdentityMetadata {
+            name: "Owner".to_string(),
+            tenant: "tenant".to_string(),
+            uri: OWNER_DID.to_string(),
+            connected_did: None,
+        };
+        let owner = PortableDid {
+            uri: OWNER_DID.to_string(),
+            document,
+            metadata: Default::default(),
+            private_keys: None,
+        };
+        (owner, signer, metadata)
+    }
+
+    fn hybrid_request() -> ConnectRequest {
+        serde_json::from_value(json!({
+            "clientDid": "did:jwk:eyJr",
+            "appName": "Test App",
+            "permissionRequests": [],
+            "requestType": "connect",
+            "authentication": {
+                "version": 1,
+                "audience": "https://identity.example",
+                "challenge": "ABCDEFGHIJKLMNOPQRSTUV"
+            },
+            "nonce": "abcdefghijklmnopqrstuv",
+            "state": "zyxwvutsrqponmlkjihgfea",
+            "supportedDidMethods": ["did:example"],
+            "responseKey": X25519PrivateJwk::from_bytes([0x22u8; 32]).to_public().to_value(),
+            "reply": {"mode": "post_message"}
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn hybrid_approval_signs_proof_and_no_other_request_does() {
+        // Covers: ENBOX-CONNECT-013
+        let (owner, auth_signer, identity_metadata) = owner_with_authentication();
+        let request = hybrid_request();
+        let payload = serde_json::to_value(&request).unwrap();
+        let transport = Arc::new(RecordingTransport::new(ResolveBehavior::Endpoints(vec![])));
+        let api = ConnectApprovalApi::new(
+            Arc::new(EmptyModuleProcessor::new()),
+            Arc::new(RecordingSigner {
+                calls: AtomicUsize::new(0),
+            }),
+            Arc::new(crate::agent::MemoryKeyManager::default()),
+            Arc::new(RecordingBackend {
+                calls: AtomicUsize::new(0),
+            }),
+        )
+        .with_transport(transport.clone())
+        .with_clock(Arc::new(|| {
+            chrono::DateTime::from_timestamp(1_800_000_000, 0).expect("valid timestamp")
+        }));
+        let output = api
+            .execute_connect_approval(ExecuteConnectApprovalParams {
+                owner: owner.clone(),
+                request: request.clone(),
+                verified_requester_origin: Some("https://identity.example".to_string()),
+                approved_session_ttl_seconds: None,
+                approved_module_overrides: Vec::new(),
+                sas_evidence: None,
+                owner_authentication: Some(
+                    crate::connect::approval::OwnerAuthenticationApprovalParams {
+                        request_payload: payload.clone(),
+                        identity_metadata: identity_metadata.clone(),
+                        signer: auth_signer,
+                        method_id: None,
+                    },
+                ),
+            })
+            .await
+            .expect("hybrid approval succeeds");
+        let proof = output
+            .approval
+            .authentication_proof
+            .clone()
+            .expect("hybrid approval attaches the proof");
+        let clock = || 1_800_000_000i64;
+        let verified = crate::connect::owner_authentication::verify_owner_authentication_proof(
+            &proof,
+            &payload,
+            crate::connect::owner_authentication::ExpectedAuthentication {
+                audience: "https://identity.example",
+                challenge: "ABCDEFGHIJKLMNOPQRSTUV",
+            },
+            OWNER_DID,
+            &SingleDocumentResolver(owner.document.clone()),
+            &clock,
+            &AcceptAllReplay,
+        )
+        .await
+        .expect("hybrid proof verifies");
+        assert_eq!(verified.subject, OWNER_DID);
+        assert_eq!(verified.issued_at, 1_800_000_000);
+
+        // Without owner authentication inputs the hybrid request fails closed
+        // before any side effect.
+        let error = api
+            .execute_connect_approval(ExecuteConnectApprovalParams {
+                owner: owner.clone(),
+                request,
+                verified_requester_origin: Some("https://identity.example".to_string()),
+                approved_session_ttl_seconds: None,
+                approved_module_overrides: Vec::new(),
+                sas_evidence: None,
+                owner_authentication: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.phase(), ConnectApprovalPhase::Checks);
+        assert_eq!(error.code(), "owner-authentication-required");
     }
 }
