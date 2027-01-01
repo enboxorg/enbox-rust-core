@@ -659,6 +659,47 @@ fn authorize_request_id(request_uri: &str) -> Option<&str> {
     Some(request_id)
 }
 
+impl super::ConnectTransport for RelayClientTransport {
+    fn requires_handshake(&self) -> bool {
+        true
+    }
+
+    fn request_profile(
+        &mut self,
+        state: &str,
+    ) -> ConnectTransportResult<super::ConnectRequestProfile> {
+        let (request_key, reply) = RelayClientTransport::request_profile(self, state)?;
+        Ok(super::ConnectRequestProfile {
+            encryption: super::RequestProfileEncryption::Dir { request_key },
+            reply,
+        })
+    }
+
+    fn deliver_request<'a>(
+        &'a mut self,
+        jwe: &'a str,
+    ) -> super::ConnectTransportFuture<'a, ConnectTransportResult<Option<WalletUriHandoff>>> {
+        Box::pin(async move {
+            Ok(Some(
+                RelayClientTransport::deliver_request(self, jwe).await?,
+            ))
+        })
+    }
+
+    fn await_response<'a>(
+        &'a mut self,
+        on_handshake: Option<HandshakeCallback<'a>>,
+    ) -> super::ConnectTransportFuture<'a, ConnectTransportResult<String>> {
+        Box::pin(async move { RelayClientTransport::await_response(self, on_handshake).await })
+    }
+
+    fn confirm_complete<'a>(
+        &'a mut self,
+    ) -> super::ConnectTransportFuture<'a, ConnectTransportResult<()>> {
+        Box::pin(async move { RelayClientTransport::confirm_complete(self).await })
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

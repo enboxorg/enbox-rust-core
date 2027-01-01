@@ -162,14 +162,15 @@ impl ConnectTransportError {
 
 pub type ConnectTransportResult<T> = Result<T, ConnectTransportError>;
 
-/// Signs that the request profile fields are validated and ready to seal.
+/// Channel profile a transport supplies before the request is sealed: the
+/// encryption input and the reply descriptor.
 pub struct ConnectRequestProfile {
-    pub encryption: ConnectRequestEncryption,
+    pub encryption: RequestProfileEncryption,
     pub reply: ReplyDescriptor,
 }
 
 /// Channel-specific encryption input supplied by a transport.
-pub enum ConnectRequestEncryption {
+pub enum RequestProfileEncryption {
     Dir {
         request_key: Zeroizing<[u8; 32]>,
     },
@@ -191,6 +192,8 @@ pub struct WalletUriHandoff {
     pub expires_in: f64,
 }
 
+pub type ConnectTransportFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
 /// App-side transport contract mirroring the TypeScript `ConnectTransport`.
 pub trait ConnectTransport {
     /// Whether responses on this channel carry a pre-approval SAS handshake.
@@ -201,16 +204,20 @@ pub trait ConnectTransport {
 
     /// Delivers the sealed request JWE, returning a handoff when the user must
     /// carry the pointer to the wallet out-of-band.
-    fn deliver_request(&mut self, jwe: &str) -> ConnectTransportResult<Option<WalletUriHandoff>>;
+    fn deliver_request<'a>(
+        &'a mut self,
+        jwe: &'a str,
+    ) -> ConnectTransportFuture<'a, ConnectTransportResult<Option<WalletUriHandoff>>>;
 
     /// Awaits the wallet response ciphertext, or the literal `DENIED` token.
-    fn await_response(
-        &mut self,
-        on_handshake: Option<HandshakeCallback<'_>>,
-    ) -> ConnectTransportResult<String>;
+    fn await_response<'a>(
+        &'a mut self,
+        on_handshake: Option<HandshakeCallback<'a>>,
+    ) -> ConnectTransportFuture<'a, ConnectTransportResult<String>>;
 
     /// Best-effort completion signal; callers swallow failures.
-    fn confirm_complete(&mut self) -> ConnectTransportResult<()>;
+    fn confirm_complete<'a>(&'a mut self)
+        -> ConnectTransportFuture<'a, ConnectTransportResult<()>>;
 }
 
 /// Callback a transport invokes when the wallet publishes its ephemeral
