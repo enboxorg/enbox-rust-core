@@ -10,7 +10,9 @@ use crate::agent::PortableDid;
 use crate::connect::jwe::b64u_encode;
 use crate::connect::provider::assert_expected_provider_did;
 use crate::connect::sas::VerifiedHandshake;
-use crate::connect::types::{validate_connect_request, ConnectRequest, ReplyDescriptor};
+use crate::connect::types::{
+    validate_connect_request, ConnectRequest, ConnectRequestType, ReplyDescriptor,
+};
 
 use super::{
     ConnectApprovalError, ConnectApprovalErrorKind, ConnectApprovalPhase, ConnectApprovalResult,
@@ -223,6 +225,11 @@ pub fn validate_approval_request(
 ) -> ConnectApprovalResult<CheckedApproval> {
     validate_connect_request(request)
         .map_err(|error| check_error(ConnectApprovalErrorKind::InvalidRequest(error)))?;
+    if request.request_type == Some(ConnectRequestType::Authenticate) {
+        return Err(check_error(
+            ConnectApprovalErrorKind::AuthenticationOnlyRequest,
+        ));
+    }
 
     let owner_document_id = owner.document.id.to_string();
     if owner_document_id != owner.uri {
@@ -322,8 +329,7 @@ pub fn validate_approval_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::connect::error::ConnectError;
-    use crate::connect::types::{ConnectRequestType, X25519PrivateJwk};
+    use crate::connect::types::X25519PrivateJwk;
     use dwn_rs_core::interfaces::messages::modules::{Action, ActionRole, Can, RuleSet, Type};
     use dwn_rs_core::permissions::{RecordsMethod, RecordsScope};
     use serde_json::{json, Number};
@@ -425,14 +431,26 @@ mod tests {
     #[test]
     fn b1_request_shape_and_authentication_are_rejected() {
         // Covers: ENBOX-CONNECT-001, ENBOX-CONNECT-013
-        let mut authenticate = request();
-        authenticate.request_type = Some(ConnectRequestType::Authenticate);
+        let authenticate: ConnectRequest = serde_json::from_value(json!({
+            "clientDid": "did:jwk:eyJr",
+            "appName": "Test App",
+            "permissionRequests": [],
+            "requestType": "authenticate",
+            "authentication": {
+                "version": 1,
+                "audience": "https://identity.example",
+                "challenge": "ABCDEFGHIJKLMNOPQRSTUV"
+            },
+            "nonce": "abcdefghijklmnopqrstuv",
+            "state": "zyxwvutsrqponmlkjihgfea",
+            "supportedDidMethods": ["did:jwk"],
+            "responseKey": X25519PrivateJwk::from_bytes([0x22u8; 32]).to_public().to_value(),
+            "reply": {"mode": "post_message"}
+        }))
+        .unwrap();
         let kind = check_kind(&authenticate, &owner(), None, None).expect("rejected");
         assert!(
-            matches!(
-                kind,
-                ConnectApprovalErrorKind::InvalidRequest(ConnectError::UnsupportedAuthentication)
-            ),
+            matches!(kind, ConnectApprovalErrorKind::AuthenticationOnlyRequest),
             "{kind:?}"
         );
         let mut hybrid = request();

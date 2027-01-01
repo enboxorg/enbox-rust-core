@@ -9,8 +9,9 @@ use super::jwe::{
 };
 use super::jwt::{sign_jwt, verify_jwt, JwtSigner};
 use super::types::{
-    validate_connect_request, validate_connect_response, ConnectRequest, ConnectResponse,
-    X25519PrivateJwk, X25519PublicJwk,
+    validate_connect_authentication_response, validate_connect_request, validate_connect_response,
+    ConnectAuthenticationResponse, ConnectRequest, ConnectResponse, X25519PrivateJwk,
+    X25519PublicJwk,
 };
 use serde_json::{Map, Value};
 
@@ -177,15 +178,16 @@ fn validate_raw_module_metadata(definition: &Map<String, Value>) -> ConnectResul
 }
 
 /// Raw-payload checks that typed deserialization cannot express: explicit
-/// `null` where an optional field is absent-or-typed, any `authentication`
-/// key at all (even `null` or malformed), and the strict top-level key set
-/// plus reserved `$encryption` namespace on each raw `moduleDefinition`.
+/// `null` where an optional field is absent-or-typed, authentication request
+/// validation on the untyped payload, and the strict top-level key set plus
+/// reserved `$encryption` namespace on each raw `moduleDefinition`.
 fn check_raw_request_payload(payload: &Value) -> ConnectResult<()> {
-    if payload.get("authentication").is_some() {
-        return Err(ConnectError::UnsupportedAuthentication);
-    }
-    if payload.get("requestType").and_then(Value::as_str) == Some("authenticate") {
-        return Err(ConnectError::UnsupportedAuthentication);
+    let has_authentication = payload.get("authentication").is_some();
+    let is_authenticate_type =
+        payload.get("requestType").and_then(Value::as_str) == Some("authenticate");
+    if has_authentication || is_authenticate_type {
+        super::owner_authentication::assert_connect_request_authentication(payload)
+            .map_err(|_| ConnectError::InvalidRequest("invalid connect authentication request"))?;
     }
     for field in [
         "appIcon",
@@ -341,11 +343,59 @@ pub fn open_request_with_raw(
     })
 }
 
-/// Signs a connect response as a JWT and seals it to the request's
-/// `responseKey` with `apu = b64u(state)`, optionally binding
-/// `handshakeKey.x` into `apv` or mixing a `response_secret` into the CEK.
-pub fn seal_response(
-    response: &ConnectResponse,
+/// Raw-payload checks for authentication-only responses: the exact 8-key
+/// shape with no delegation fields.
+fn check_raw_authentication_response_payload(payload: &Value) -> ConnectResult<()> {
+    const RESPONSE_KEYS: [&str; 8] = [
+        "responseType",
+        "providerDid",
+        "aud",
+        "iat",
+        "exp",
+        "nonce",
+        "state",
+        "authenticationProof",
+    ];
+    let invalid = || {
+        ConnectError::InvalidResponse("payload does not match the authentication response shape")
+    };
+    let object = payload.as_object().ok_or_else(invalid)?;
+    if object.len() != RESPONSE_KEYS.len()
+        || !RESPONSE_KEYS.iter().all(|key| object.contains_key(*key))
+        || object.get("responseType").and_then(Value::as_str) != Some("authentication")
+    {
+        return Err(invalid());
+    }
+    for key in [
+        "providerDid",
+        "aud",
+        "nonce",
+        "state",
+        "authenticationProof",
+    ] {
+        if !object.get(key).is_some_and(Value::is_string) {
+            return Err(invalid());
+        }
+    }
+    for key in ["iat", "exp"] {
+        let valid = object
+            .get(key)
+            .and_then(Value::as_f64)
+            .is_some_and(|number| {
+                number.is_finite()
+                    && number.fract() == 0.0
+                    && number.abs() <= 9_007_199_254_740_991.0
+            });
+        if !valid {
+            return Err(invalid());
+        }
+    }
+    Ok(())
+}
+
+fn seal_response_payload<T: serde::Serialize>(
+    response: &T,
+    state: &str,
     signer: &JwtSigner,
     response_key: &X25519PublicJwk,
     handshake_key: Option<&X25519PublicJwk>,
@@ -363,7 +413,7 @@ pub fn seal_response(
     let mut header = base_header(ALG_ECDH_ES, CONNECT_RESPONSE_JWE_TYP);
     header.insert(
         "apu".to_string(),
-        Value::String(b64u_encode(response.state.as_bytes())),
+        Value::String(b64u_encode(state.as_bytes())),
     );
     if let Some(handshake_key) = handshake_key {
         header.insert(
@@ -381,18 +431,52 @@ pub fn seal_response(
     )
 }
 
-/// Opens a sealed connect response: decrypts (ECDH-ES/XC20P only), checks
-/// `typ`/`cty`/`apu`/`apv` binding, verifies the JWT and response shape,
-/// then enforces `aud`/`nonce`/`state`/provider equality and the
-/// `exp > iat`, `iat <= now + 60`, `now < exp` window. There is no
-/// open-time maximum-lifetime check.
-pub fn open_response(
+/// Signs a connect response as a JWT and seals it to the request's
+/// `responseKey` with `apu = b64u(state)`, optionally binding
+/// `handshakeKey.x` into `apv` or mixing a `response_secret` into the CEK.
+pub fn seal_response(
+    response: &ConnectResponse,
+    signer: &JwtSigner,
+    response_key: &X25519PublicJwk,
+    handshake_key: Option<&X25519PublicJwk>,
+    response_secret: Option<&[u8; KEY_BYTE_LENGTH]>,
+) -> ConnectResult<String> {
+    seal_response_payload(
+        response,
+        &response.state,
+        signer,
+        response_key,
+        handshake_key,
+        response_secret,
+    )
+}
+
+/// Seals an authentication-only response with the same channel encryption,
+/// without delegation fields.
+pub fn seal_authentication_response(
+    response: &ConnectAuthenticationResponse,
+    signer: &JwtSigner,
+    response_key: &X25519PublicJwk,
+    handshake_key: Option<&X25519PublicJwk>,
+    response_secret: Option<&[u8; KEY_BYTE_LENGTH]>,
+) -> ConnectResult<String> {
+    validate_connect_authentication_response(response)?;
+    seal_response_payload(
+        response,
+        &response.state,
+        signer,
+        response_key,
+        handshake_key,
+        response_secret,
+    )
+}
+
+fn open_response_payload(
     jwe: &str,
     recipient_private_key: &X25519PrivateJwk,
     expected: &ExpectedResponse<'_>,
     response_secret: Option<&[u8; KEY_BYTE_LENGTH]>,
-    now_unix_seconds: i64,
-) -> ConnectResult<ConnectResponse> {
+) -> ConnectResult<Value> {
     if expected.handshake_key.is_some() && response_secret.is_some() {
         return Err(ConnectError::CombinedHandshakeAndSecret);
     }
@@ -429,41 +513,111 @@ pub fn open_response(
     let jwt = std::str::from_utf8(&plaintext)
         .map_err(|_| ConnectError::MalformedJwt("payload must be UTF-8"))?;
     let verified = verify_jwt(jwt)?;
-    check_raw_response_payload(&verified.payload)?;
-    let response: ConnectResponse = serde_json::from_value(verified.payload).map_err(|_| {
-        ConnectError::InvalidResponse("payload does not match the ConnectResponse shape")
-    })?;
-    validate_connect_response(&response)?;
-    if response.aud != expected.client_did {
+    Ok(verified.payload)
+}
+
+fn assert_response_context_and_time(
+    aud: &str,
+    nonce: &str,
+    state: &str,
+    response_provider_did: &str,
+    iat: i64,
+    exp: i64,
+    expected: &ExpectedResponse<'_>,
+    now_unix_seconds: i64,
+) -> ConnectResult<()> {
+    if aud != expected.client_did {
         return Err(ConnectError::AudienceMismatch);
     }
-    if response.nonce != expected.nonce {
+    if nonce != expected.nonce {
         return Err(ConnectError::NonceMismatch);
     }
-    if response.state != expected.state {
+    if state != expected.state {
         return Err(ConnectError::StateMismatch);
     }
     if let Some(provider_did) = expected.provider_did {
-        if response.provider_did != provider_did {
+        if response_provider_did != provider_did {
             return Err(ConnectError::ProviderMismatch);
         }
     }
-    if response.exp <= response.iat {
+    if exp <= iat {
         return Err(ConnectError::InvalidTimeWindow);
     }
-    if response.iat > now_unix_seconds.saturating_add(CONNECT_RESPONSE_MAX_CLOCK_SKEW_SECONDS) {
+    if iat > now_unix_seconds.saturating_add(CONNECT_RESPONSE_MAX_CLOCK_SKEW_SECONDS) {
         return Err(ConnectError::IssuedInFuture);
     }
-    if now_unix_seconds >= response.exp {
+    if now_unix_seconds >= exp {
         return Err(ConnectError::Expired);
     }
+    Ok(())
+}
+
+/// Opens a sealed connect response: decrypts (ECDH-ES/XC20P only), checks
+/// `typ`/`cty`/`apu`/`apv` binding, verifies the JWT and response shape,
+/// then enforces `aud`/`nonce`/`state`/provider equality and the
+/// `exp > iat`, `iat <= now + 60`, `now < exp` window. There is no
+/// open-time maximum-lifetime check.
+pub fn open_response(
+    jwe: &str,
+    recipient_private_key: &X25519PrivateJwk,
+    expected: &ExpectedResponse<'_>,
+    response_secret: Option<&[u8; KEY_BYTE_LENGTH]>,
+    now_unix_seconds: i64,
+) -> ConnectResult<ConnectResponse> {
+    let payload = open_response_payload(jwe, recipient_private_key, expected, response_secret)?;
+    check_raw_response_payload(&payload)?;
+    let response: ConnectResponse = serde_json::from_value(payload).map_err(|_| {
+        ConnectError::InvalidResponse("payload does not match the ConnectResponse shape")
+    })?;
+    validate_connect_response(&response)?;
+    assert_response_context_and_time(
+        &response.aud,
+        &response.nonce,
+        &response.state,
+        &response.provider_did,
+        response.iat,
+        response.exp,
+        expected,
+        now_unix_seconds,
+    )?;
+    Ok(response)
+}
+
+/// Opens only the authentication response variant. Owner proof verification
+/// is a separate mandatory client step.
+pub fn open_authentication_response(
+    jwe: &str,
+    recipient_private_key: &X25519PrivateJwk,
+    expected: &ExpectedResponse<'_>,
+    response_secret: Option<&[u8; KEY_BYTE_LENGTH]>,
+    now_unix_seconds: i64,
+) -> ConnectResult<ConnectAuthenticationResponse> {
+    let payload = open_response_payload(jwe, recipient_private_key, expected, response_secret)?;
+    check_raw_authentication_response_payload(&payload)?;
+    let response: ConnectAuthenticationResponse =
+        serde_json::from_value(payload).map_err(|_| {
+            ConnectError::InvalidResponse(
+                "payload does not match the authentication response shape",
+            )
+        })?;
+    validate_connect_authentication_response(&response)?;
+    assert_response_context_and_time(
+        &response.aud,
+        &response.nonce,
+        &response.state,
+        &response.provider_did,
+        response.iat,
+        response.exp,
+        expected,
+        now_unix_seconds,
+    )?;
     Ok(response)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::connect::types::ConnectRequestType;
+    use crate::connect::types::{ConnectAuthenticationParams, ConnectRequestType};
     use serde_json::json;
 
     const NOW: i64 = 1_700_000_000;
@@ -585,22 +739,72 @@ mod tests {
         );
     }
 
-    #[test]
-    fn authenticate_request_is_rejected_on_open() {
-        // Covers: ENBOX-CONNECT-013
+    fn authenticate_request() -> ConnectRequest {
         let mut request = valid_request();
+        request.permission_requests.clear();
+        request.nonce = "abcdefghijklmnopqrstuv".to_string();
+        request.state = "zyxwvutsrqponmlkjihgfea".to_string();
         request.request_type = Some(ConnectRequestType::Authenticate);
+        request.authentication = Some(ConnectAuthenticationParams {
+            version: 1,
+            audience: "https://identity.example".to_string(),
+            challenge: "ABCDEFGHIJKLMNOPQRSTUV".to_string(),
+        });
+        request
+    }
+
+    #[test]
+    fn authentication_requests_open_by_validation() {
+        // Covers: ENBOX-CONNECT-013
         let key = [7u8; 32];
+        let open_dir =
+            |jwe: &str| open_request(jwe, &ConnectRequestDecryption::Dir { request_key: &key });
+        let authenticate = authenticate_request();
         let jwe = seal_request(
-            &request,
+            &authenticate,
             &client_signer(),
             &ConnectRequestEncryption::Dir { request_key: &key },
         )
         .unwrap();
+        let opened =
+            open_request_with_raw(&jwe, &ConnectRequestDecryption::Dir { request_key: &key })
+                .unwrap();
+        assert_eq!(opened.request, authenticate);
         assert_eq!(
-            open_request(&jwe, &ConnectRequestDecryption::Dir { request_key: &key }),
-            Err(ConnectError::UnsupportedAuthentication)
+            opened.raw_payload,
+            serde_json::to_value(&authenticate).unwrap()
         );
+
+        // Hybrid: permission request plus valid authentication params opens.
+        let mut hybrid = valid_request();
+        hybrid.nonce = "abcdefghijklmnopqrstuv".to_string();
+        hybrid.state = "zyxwvutsrqponmlkjihgfea".to_string();
+        hybrid.authentication = Some(ConnectAuthenticationParams {
+            version: 1,
+            audience: "https://identity.example".to_string(),
+            challenge: "ABCDEFGHIJKLMNOPQRSTUV".to_string(),
+        });
+        let jwe = seal_request(
+            &hybrid,
+            &client_signer(),
+            &ConnectRequestEncryption::Dir { request_key: &key },
+        )
+        .unwrap();
+        assert_eq!(open_dir(&jwe).unwrap(), hybrid);
+
+        // Malformed authentication params fail closed.
+        let mut bad = authenticate;
+        bad.authentication.as_mut().unwrap().challenge = "short".to_string();
+        let jwe = seal_request(
+            &bad,
+            &client_signer(),
+            &ConnectRequestEncryption::Dir { request_key: &key },
+        )
+        .unwrap();
+        assert!(matches!(
+            open_dir(&jwe),
+            Err(ConnectError::InvalidRequest(_))
+        ));
     }
 
     #[test]
@@ -1081,15 +1285,24 @@ mod tests {
             p["authentication"] =
                 json!({"version": 1, "audience": "https://identity.example", "challenge": "c"});
         });
-        assert_eq!(open_dir(&jwe), Err(ConnectError::UnsupportedAuthentication));
+        assert!(matches!(
+            open_dir(&jwe),
+            Err(ConnectError::InvalidRequest(_))
+        ));
         let jwe = seal_mutated(&|p: &mut Value| {
             p["authentication"] = Value::Null;
         });
-        assert_eq!(open_dir(&jwe), Err(ConnectError::UnsupportedAuthentication));
+        assert!(matches!(
+            open_dir(&jwe),
+            Err(ConnectError::InvalidRequest(_))
+        ));
         let jwe = seal_mutated(&|p: &mut Value| {
             p["authentication"] = json!({"version": 2});
         });
-        assert_eq!(open_dir(&jwe), Err(ConnectError::UnsupportedAuthentication));
+        assert!(matches!(
+            open_dir(&jwe),
+            Err(ConnectError::InvalidRequest(_))
+        ));
         // delegateDid null on a redirect request.
         let jwe = seal_mutated(&|p: &mut Value| {
             p["reply"] = json!({"mode": "redirect", "callbackUrl": "https://relay.example/cb", "redirectUri": "https://app.example/return"});
@@ -1184,5 +1397,210 @@ mod tests {
             open(&jwe, &expected(&request)),
             Err(ConnectError::InvalidResponse(_))
         ));
+    }
+
+    fn valid_authentication_response(request: &ConnectRequest) -> ConnectAuthenticationResponse {
+        ConnectAuthenticationResponse {
+            response_type: "authentication".to_string(),
+            provider_did: "did:jwk:provider".to_string(),
+            aud: request.client_did.clone(),
+            iat: NOW,
+            exp: NOW + 600,
+            nonce: request.nonce.clone(),
+            state: request.state.clone(),
+            authentication_proof: "proof".to_string(),
+        }
+    }
+
+    #[test]
+    fn authentication_response_round_trip_and_rejection_matrix() {
+        // Covers: ENBOX-CONNECT-013
+        let request = valid_request();
+        let response = valid_authentication_response(&request);
+        let provider_signer = JwtSigner::from_seed([9u8; 32]);
+        let jwe = seal_authentication_response(
+            &response,
+            &provider_signer,
+            &request.response_key,
+            None,
+            None,
+        )
+        .unwrap();
+        let opened = open_authentication_response(
+            &jwe,
+            &response_key_pair(),
+            &expected(&request),
+            None,
+            NOW,
+        )
+        .unwrap();
+        assert_eq!(opened, response);
+
+        // A delegation response is not an authentication response, and an
+        // authentication response is never a delegation response.
+        let delegation = valid_response(&request);
+        let delegation_jwe = seal_response(
+            &delegation,
+            &provider_signer,
+            &request.response_key,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(
+            open_authentication_response(
+                &delegation_jwe,
+                &response_key_pair(),
+                &expected(&request),
+                None,
+                NOW,
+            ),
+            Err(ConnectError::InvalidResponse(_))
+        ));
+        assert!(matches!(
+            open_response(&jwe, &response_key_pair(), &expected(&request), None, NOW,),
+            Err(ConnectError::InvalidResponse(_))
+        ));
+
+        // Wrong typed responseType fails on seal.
+        let mut wrong_type = response.clone();
+        wrong_type.response_type = "connect".to_string();
+        assert!(matches!(
+            seal_authentication_response(
+                &wrong_type,
+                &provider_signer,
+                &request.response_key,
+                None,
+                None
+            ),
+            Err(ConnectError::InvalidResponse(_))
+        ));
+
+        // Raw payload rejection matrix: extra keys, delegate fields, nulls,
+        // wrong type, missing keys, and non-integer timestamps.
+        let mut payload = serde_json::to_value(&response).unwrap();
+        let ecdh_key = JweEncryptKey::EcdhEs {
+            peer_public_x: &request.response_key.x_bytes(),
+            response_secret: None,
+        };
+        let seal_raw_auth = |payload: Value| {
+            let mut header = base_header(ALG_ECDH_ES, CONNECT_RESPONSE_JWE_TYP);
+            header.insert(
+                "apu".to_string(),
+                Value::String(b64u_encode(request.state.as_bytes())),
+            );
+            seal_raw(payload, &provider_signer, header, &ecdh_key)
+        };
+        let cases: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
+            ("extra key", Box::new(|p| p["extra"] = json!(true))),
+            (
+                "delegateDid",
+                Box::new(|p| p["delegateDid"] = json!("did:jwk:delegate")),
+            ),
+            (
+                "delegateGrants",
+                Box::new(|p| p["delegateGrants"] = json!([])),
+            ),
+            (
+                "delegatePortableDid",
+                Box::new(|p| p["delegatePortableDid"] = Value::Null),
+            ),
+            (
+                "sessionRevocations",
+                Box::new(|p| p["sessionRevocations"] = json!([])),
+            ),
+            (
+                "null proof",
+                Box::new(|p| p["authenticationProof"] = Value::Null),
+            ),
+            (
+                "missing proof",
+                Box::new(|p| {
+                    p.as_object_mut().unwrap().remove("authenticationProof");
+                }),
+            ),
+            (
+                "responseType connect",
+                Box::new(|p| p["responseType"] = json!("connect")),
+            ),
+            (
+                "responseType null",
+                Box::new(|p| p["responseType"] = Value::Null),
+            ),
+            ("fractional iat", Box::new(|p| p["iat"] = json!(1.5))),
+            ("string exp", Box::new(|p| p["exp"] = json!("later"))),
+            (
+                "missing state",
+                Box::new(|p| {
+                    p.as_object_mut().unwrap().remove("state");
+                }),
+            ),
+        ];
+        for (label, mutate) in cases {
+            let mut changed = payload.clone();
+            mutate(&mut changed);
+            let jwe = seal_raw_auth(changed);
+            assert!(
+                matches!(
+                    open_authentication_response(
+                        &jwe,
+                        &response_key_pair(),
+                        &expected(&request),
+                        None,
+                        NOW,
+                    ),
+                    Err(ConnectError::InvalidResponse(_))
+                ),
+                "{label}"
+            );
+        }
+        // Context and time window checks apply to the authentication variant.
+        let mut wrong_aud = response.clone();
+        wrong_aud.aud = "did:jwk:other".to_string();
+        let jwe = seal_authentication_response(
+            &wrong_aud,
+            &provider_signer,
+            &request.response_key,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            open_authentication_response(
+                &jwe,
+                &response_key_pair(),
+                &expected(&request),
+                None,
+                NOW
+            ),
+            Err(ConnectError::AudienceMismatch)
+        );
+        assert_eq!(
+            open_authentication_response(
+                &jwe,
+                &response_key_pair(),
+                &expected(&request),
+                None,
+                NOW + 600
+            ),
+            Err(ConnectError::AudienceMismatch)
+        );
+        payload["aud"] = json!(request.client_did);
+        let expired_jwe = {
+            let mut expired = response.clone();
+            expired.iat = NOW;
+            expired.exp = NOW;
+            seal_raw_auth(serde_json::to_value(&expired).unwrap())
+        };
+        assert_eq!(
+            open_authentication_response(
+                &expired_jwe,
+                &response_key_pair(),
+                &expected(&request),
+                None,
+                NOW
+            ),
+            Err(ConnectError::InvalidTimeWindow)
+        );
     }
 }

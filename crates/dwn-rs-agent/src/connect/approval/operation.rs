@@ -1200,13 +1200,31 @@ mod tests {
 
         let mut cases: Vec<(&str, ExecuteConnectApprovalParams)> = Vec::new();
 
-        // 1. Invalid request, authenticate, and authentication-bearing requests.
+        // 1. Invalid request, authenticate, and malformed authentication params.
         let mut invalid = request();
         invalid.nonce = String::new();
         cases.push(("invalid_request", params(invalid)));
         let mut authenticate = request();
         authenticate.request_type = Some(ConnectRequestType::Authenticate);
         cases.push(("invalid_request", params(authenticate)));
+        let valid_authenticate: ConnectRequest = serde_json::from_value(json!({
+            "clientDid": "did:jwk:eyJr",
+            "appName": "Test App",
+            "permissionRequests": [],
+            "requestType": "authenticate",
+            "authentication": {
+                "version": 1,
+                "audience": "https://identity.example",
+                "challenge": "ABCDEFGHIJKLMNOPQRSTUV"
+            },
+            "nonce": "abcdefghijklmnopqrstuv",
+            "state": "zyxwvutsrqponmlkjihgfea",
+            "supportedDidMethods": ["did:jwk"],
+            "responseKey": X25519PrivateJwk::from_bytes([0x22u8; 32]).to_public().to_value(),
+            "reply": {"mode": "post_message"}
+        }))
+        .unwrap();
+        cases.push(("authentication_only_request", params(valid_authenticate)));
         let mut hybrid = request();
         hybrid.authentication = Some(ConnectAuthenticationParams {
             version: 1,

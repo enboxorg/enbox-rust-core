@@ -63,6 +63,8 @@ impl std::fmt::Display for ConnectApprovalPhase {
 pub enum ConnectApprovalErrorKind {
     #[error("invalid connect request: {0}")]
     InvalidRequest(ConnectError),
+    #[error("authentication-only requests use execute_connect_authentication")]
+    AuthenticationOnlyRequest,
     #[error("provider DID does not match expectedProviderDid")]
     ProviderMismatch,
     #[error("owner document id '{actual}' does not match provider DID '{expected}'")]
@@ -173,6 +175,7 @@ impl ConnectApprovalErrorKind {
     pub fn code(&self) -> &'static str {
         match self {
             Self::InvalidRequest(_) => "invalid_request",
+            Self::AuthenticationOnlyRequest => "authentication_only_request",
             Self::ProviderMismatch => "provider_mismatch",
             Self::OwnerDocumentMismatch { .. } => "owner_document_mismatch",
             Self::InvalidVerifiedOrigin => "invalid_verified_origin",
