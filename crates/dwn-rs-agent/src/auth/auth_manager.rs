@@ -15,6 +15,7 @@ use crate::agent::{
     normalize_dwn_endpoints, system_clock, AgentClock, AgentIdentityError, AgentIdentityResult,
     CredentialStore, IdentityMetadata, IdentityVault,
 };
+use crate::connect::client::VerifiedResponseAuthentication;
 use crate::connect::status::{
     compute_connection_status, reconcile_connection_status_grants, ConnectionCheckOptions,
     ConnectionCheckResult, ConnectionState, ConnectionStatus, ConnectionStatusGrant,
@@ -307,6 +308,50 @@ impl fmt::Debug for CompleteConnectOptions {
             .debug_struct("CompleteConnectOptions")
             .field("has_password", &self.password.is_some())
             .finish()
+    }
+}
+
+fn validate_completion_authentication(
+    request: &ConnectRequest,
+    provider_did: &str,
+    authentication_proof: Option<&str>,
+    witness: Option<VerifiedResponseAuthentication>,
+) -> Result<(), AuthManagerError> {
+    let invalid = |detail: &str| AuthManagerError::ConnectInvalid {
+        detail: detail.to_string(),
+    };
+    match (&request.authentication, witness) {
+        (None, None) => {
+            if authentication_proof.is_some() {
+                return Err(invalid(
+                    "response carries an authenticationProof without an authentication request",
+                ));
+            }
+            Ok(())
+        }
+        (None, Some(_)) => Err(invalid(
+            "authentication witness supplied without an authentication request",
+        )),
+        (Some(_), None) => Err(invalid(
+            "authentication proof verification is required for this request",
+        )),
+        (Some(authentication), Some(witness)) => {
+            let verified = witness.verified();
+            if verified.audience != authentication.audience
+                || verified.challenge != authentication.challenge
+                || verified.subject != provider_did
+            {
+                return Err(invalid(
+                    "verified authentication does not match the request and provider",
+                ));
+            }
+            if authentication_proof != Some(verified.proof.as_str()) {
+                return Err(invalid(
+                    "response authenticationProof does not match the verified proof",
+                ));
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1256,6 +1301,7 @@ impl AuthManager {
         pending: PendingConnect<'_>,
         request: &ConnectRequest,
         response: ConnectResponse,
+        authentication: Option<VerifiedResponseAuthentication>,
         options: CompleteConnectOptions,
     ) -> Result<AgentSession, AuthManagerError> {
         let PendingConnect { attempt } = pending;
@@ -1273,6 +1319,12 @@ impl AuthManager {
                 detail: "Connect completion requires a connect request".to_string(),
             });
         }
+        validate_completion_authentication(
+            request,
+            &response.provider_did,
+            response.authentication_proof.as_deref(),
+            authentication,
+        )?;
         if request
             .expected_provider_did
             .as_deref()
@@ -1569,6 +1621,7 @@ impl AuthManager {
         pending: PendingRefresh<'_>,
         request: &ConnectRequest,
         response: ConnectResponse,
+        authentication: Option<VerifiedResponseAuthentication>,
     ) -> Result<AgentSession, AuthManagerError> {
         let PendingRefresh {
             attempt,
@@ -1592,6 +1645,12 @@ impl AuthManager {
                 detail: "refresh requires a refresh request".to_string(),
             });
         }
+        validate_completion_authentication(
+            request,
+            &response.provider_did,
+            response.authentication_proof.as_deref(),
+            authentication,
+        )?;
         if request.delegate_did.as_deref() != Some(delegate_did.as_str()) {
             return Err(AuthManagerError::ConnectInvalid {
                 detail: "refresh request delegate does not match the active delegate".to_string(),
@@ -7800,7 +7859,7 @@ mod tests {
 
         let pending = manager.begin_refresh().await.unwrap();
         let new_session = manager
-            .complete_refresh(pending, &request, response)
+            .complete_refresh(pending, &request, response, None)
             .await
             .unwrap();
 
@@ -7886,7 +7945,7 @@ mod tests {
 
         let pending = manager.begin_refresh().await.unwrap();
         let error = manager
-            .complete_refresh(pending, &request, response)
+            .complete_refresh(pending, &request, response, None)
             .await
             .unwrap_err();
         assert_eq!(error.code(), "AuthStorageFailed");
@@ -7932,7 +7991,7 @@ mod tests {
 
         let pending = manager.begin_refresh().await.unwrap();
         manager
-            .complete_refresh(pending, &request, response)
+            .complete_refresh(pending, &request, response, None)
             .await
             .unwrap();
 
@@ -8010,7 +8069,7 @@ mod tests {
             }
             let pending = manager.begin_refresh().await.unwrap();
             let error = manager
-                .complete_refresh(pending, &request, response)
+                .complete_refresh(pending, &request, response, None)
                 .await
                 .unwrap_err();
             match case {
@@ -8156,6 +8215,7 @@ mod tests {
                 pending,
                 &request,
                 response,
+                None,
                 CompleteConnectOptions::with_password(PASSWORD),
             )
             .await
@@ -8206,6 +8266,7 @@ mod tests {
                 pending,
                 &request,
                 response,
+                None,
                 CompleteConnectOptions::with_password(PASSWORD),
             )
             .await
@@ -8248,6 +8309,7 @@ mod tests {
                 pending,
                 &request,
                 response,
+                None,
                 CompleteConnectOptions::default(),
             )
             .await
@@ -8316,6 +8378,7 @@ mod tests {
                 pending,
                 &request,
                 response,
+                None,
                 CompleteConnectOptions::default(),
             )
             .await
@@ -8945,7 +9008,7 @@ mod tests {
             started.notified().await;
             let pending = manager.begin_refresh().await.unwrap();
             let new_session = manager
-                .complete_refresh(pending, &request, response)
+                .complete_refresh(pending, &request, response, None)
                 .await
                 .unwrap();
             release.notify_one();
@@ -9008,7 +9071,7 @@ mod tests {
 
         let pending = manager.begin_refresh().await.unwrap();
         let new_session = manager
-            .complete_refresh(pending, &request, response)
+            .complete_refresh(pending, &request, response, None)
             .await
             .unwrap();
 
@@ -9064,6 +9127,7 @@ mod tests {
                 pending,
                 &request,
                 response,
+                None,
                 CompleteConnectOptions::with_password(PASSWORD),
             )
             .await
@@ -9151,6 +9215,7 @@ mod tests {
             pending,
             &request,
             response,
+            None,
             CompleteConnectOptions::with_password(PASSWORD),
         ));
         tokio::select! {
@@ -9269,6 +9334,7 @@ mod tests {
             pending,
             &request,
             response,
+            None,
             CompleteConnectOptions::with_password(PASSWORD),
         ));
         tokio::select! {
@@ -9332,6 +9398,7 @@ mod tests {
             pending,
             &request,
             response,
+            None,
             CompleteConnectOptions::with_password(PASSWORD),
         ));
         tokio::select! {
@@ -9397,7 +9464,7 @@ mod tests {
         );
         let pending = manager.begin_refresh().await.unwrap();
         let new_session = manager
-            .complete_refresh(pending, &request, response)
+            .complete_refresh(pending, &request, response, None)
             .await
             .unwrap();
         let _ = fixture.sync.register(new_session.sync_binding());
@@ -9529,6 +9596,7 @@ mod tests {
             pending,
             &request,
             response,
+            None,
             CompleteConnectOptions::with_password(PASSWORD),
         ));
         tokio::select! {
@@ -9684,7 +9752,7 @@ mod tests {
 
         let pending = manager.begin_refresh().await.unwrap();
         manager
-            .complete_refresh(pending, &request, response)
+            .complete_refresh(pending, &request, response, None)
             .await
             .unwrap();
 
@@ -10614,5 +10682,228 @@ mod tests {
             .unwrap()
             .iter()
             .any(|entry| entry.starts_with("send:")));
+    }
+
+    struct WitnessDocumentResolver(ssi_dids_core::Document);
+
+    impl dwn_rs_core::auth::resolver::DidResolver for WitnessDocumentResolver {
+        fn resolve<'a>(
+            &'a self,
+            _did: &'a str,
+        ) -> dwn_rs_core::auth::resolver::ResolverFuture<
+            'a,
+            Result<
+                dwn_rs_core::auth::resolver::Resolution,
+                dwn_rs_core::auth::resolver::ResolverError,
+            >,
+        > {
+            let document = self.0.clone();
+            Box::pin(async move { Ok(dwn_rs_core::auth::resolver::Resolution::new(document)) })
+        }
+    }
+
+    struct WitnessReplayStore;
+
+    impl crate::connect::owner_authentication::ConnectAuthenticationReplayStore for WitnessReplayStore {
+        fn consume<'a>(
+            &'a self,
+            _binding: crate::connect::owner_authentication::ConnectAuthenticationReplayBinding,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+            Box::pin(async { true })
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_connect_rejects_missing_and_stray_authentication_proofs() {
+        // Covers: ENBOX-CONNECT-013
+        let fixture = fixture_with_vault(true).await;
+        fixture.vault.lock().await.unwrap();
+        let source = RecordingGrantSource::new(false);
+        let mut options = manager_options(&fixture);
+        options.remote_grant_source = Some(source);
+        let manager = AuthManager::create(options).await.unwrap();
+        let authentication = || crate::connect::types::ConnectAuthenticationParams {
+            version: 1,
+            audience: "https://identity.example".to_string(),
+            challenge: "ABCDEFGHIJKLMNOPQRSTUV".to_string(),
+        };
+
+        // Request asks for authentication, but no proof or witness is supplied.
+        let (delegate_did, portable) = connect_delegate_portable(31);
+        let (mut request, response) = connect_exchange(
+            &delegate_did,
+            Some(portable),
+            "did:example:owner",
+            "grant-1",
+        );
+        request.authentication = Some(authentication());
+        let pending = manager.begin_connect().unwrap();
+        let error = manager
+            .complete_connect(
+                pending,
+                &request,
+                response,
+                None,
+                CompleteConnectOptions::with_password(PASSWORD),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "AuthManagerConnectInvalid");
+        assert!(manager.session().is_none());
+
+        // Request asks for authentication, response carries a proof, but no
+        // verified witness was supplied.
+        let (delegate_did, portable) = connect_delegate_portable(32);
+        let (mut request, mut response) = connect_exchange(
+            &delegate_did,
+            Some(portable),
+            "did:example:owner",
+            "grant-1",
+        );
+        request.authentication = Some(authentication());
+        response.authentication_proof = Some("proof".to_string());
+        let pending = manager.begin_connect().unwrap();
+        let error = manager
+            .complete_connect(
+                pending,
+                &request,
+                response,
+                None,
+                CompleteConnectOptions::with_password(PASSWORD),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "AuthManagerConnectInvalid");
+        assert!(manager.session().is_none());
+
+        // A stray proof without an authentication request is refused.
+        let (delegate_did, portable) = connect_delegate_portable(33);
+        let (request, mut response) = connect_exchange(
+            &delegate_did,
+            Some(portable),
+            "did:example:owner",
+            "grant-1",
+        );
+        response.authentication_proof = Some("stray".to_string());
+        let pending = manager.begin_connect().unwrap();
+        let error = manager
+            .complete_connect(
+                pending,
+                &request,
+                response,
+                None,
+                CompleteConnectOptions::with_password(PASSWORD),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "AuthManagerConnectInvalid");
+        assert!(manager.session().is_none());
+    }
+
+    #[tokio::test]
+    async fn complete_connect_accepts_verified_authentication_witness() {
+        // Covers: ENBOX-CONNECT-013
+        let fixture_value: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../fixtures/interop/connect-owner-auth.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let now = fixture_value["inputs"]["now"].as_i64().unwrap();
+        let request_payload = fixture_value["request"].clone();
+        let vector = &fixture_value["vectors"]["edDsa"];
+        let provider_did = vector["providerDid"].as_str().unwrap().to_string();
+        let proof = vector["proof"].as_str().unwrap().to_string();
+        let document: ssi_dids_core::Document =
+            serde_json::from_value(vector["document"].clone()).unwrap();
+        let resolver = WitnessDocumentResolver(document);
+        let clock = || now;
+        let witness = crate::connect::client::verify_response_authentication(
+            &request_payload,
+            Some(&proof),
+            &provider_did,
+            &resolver,
+            &clock,
+            &WitnessReplayStore,
+        )
+        .await
+        .unwrap()
+        .expect("verified witness");
+        let authentication: crate::connect::types::ConnectAuthenticationParams =
+            serde_json::from_value(fixture_value["request"]["authentication"].clone()).unwrap();
+
+        let fixture = fixture_with_vault(true).await;
+        fixture.vault.lock().await.unwrap();
+        let source = RecordingGrantSource::new(false);
+        let mut options = manager_options(&fixture);
+        options.remote_grant_source = Some(source);
+        let manager = AuthManager::create(options).await.unwrap();
+        let (delegate_did, portable) = connect_delegate_portable(34);
+        let (mut request, mut response) =
+            connect_exchange(&delegate_did, Some(portable), &provider_did, "grant-1");
+        request.authentication = Some(authentication);
+        response.authentication_proof = Some(proof);
+        let pending = manager.begin_connect().unwrap();
+        let session = manager
+            .complete_connect(
+                pending,
+                &request,
+                response,
+                Some(witness),
+                CompleteConnectOptions::with_password(PASSWORD),
+            )
+            .await
+            .unwrap();
+        assert_eq!(session.did(), provider_did);
+        assert_eq!(manager.state(), AuthState::Connected);
+    }
+
+    #[tokio::test]
+    async fn complete_refresh_rejects_unverified_and_stray_authentication_proofs() {
+        // Covers: ENBOX-CONNECT-013
+        let fixture = fixture_with_vault(true).await;
+        let source = RecordingGrantSource::new(false);
+        let (manager, old_session) = refresh_manager(&fixture, source.clone()).await;
+
+        // Stray proof with no authentication request.
+        let request = refresh_request("did:example:delegate", "did:example:owner");
+        let mut response = refresh_response(
+            "did:example:delegate",
+            "did:example:owner",
+            "new-grant",
+            "new-rev",
+        );
+        response.authentication_proof = Some("stray".to_string());
+        let pending = manager.begin_refresh().await.unwrap();
+        let error = manager
+            .complete_refresh(pending, &request, response, None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "AuthManagerConnectInvalid");
+        assert!(old_session.ensure_active().await.is_ok());
+
+        // Authentication requested without a verified witness.
+        let mut request = refresh_request("did:example:delegate", "did:example:owner");
+        request.authentication = Some(crate::connect::types::ConnectAuthenticationParams {
+            version: 1,
+            audience: "https://identity.example".to_string(),
+            challenge: "ABCDEFGHIJKLMNOPQRSTUV".to_string(),
+        });
+        let mut response = refresh_response(
+            "did:example:delegate",
+            "did:example:owner",
+            "new-grant",
+            "new-rev",
+        );
+        response.authentication_proof = Some("proof".to_string());
+        let pending = manager.begin_refresh().await.unwrap();
+        let error = manager
+            .complete_refresh(pending, &request, response, None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), "AuthManagerConnectInvalid");
+        assert!(old_session.ensure_active().await.is_ok());
     }
 }

@@ -10,12 +10,17 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Mutex;
 
+use dwn_rs_agent::connect::client::{
+    verify_authentication_response, verify_connect_response_authentication,
+    verify_response_authentication,
+};
 use dwn_rs_agent::connect::owner_authentication::{
     connect_authentication_request_digest, create_owner_authentication_proof,
     verify_owner_authentication_proof, ConnectAuthenticationError, ConnectAuthenticationFailure,
     ConnectAuthenticationReplayBinding, ConnectAuthenticationReplayStore, ExpectedAuthentication,
     OwnerAuthenticationSigner, PrepareOwnerAuthenticationProofParams, SigningAlgorithm,
 };
+use dwn_rs_agent::connect::types::{ConnectAuthenticationResponse, ConnectResponse};
 use dwn_rs_core::auth::resolver::{DidResolver, Resolution, ResolverError, ResolverFuture};
 use serde_json::{json, Value};
 use ssi_dids_core::Document;
@@ -266,6 +271,7 @@ async fn rust_owner_proof_vectors_for_ts_consumer() {
         )
         .unwrap();
     }
+
     let checked_in: Value = serde_json::from_str(
         &std::fs::read_to_string(RUST_BLOB_PATH)
             .expect("run with BLESS_CONNECT_AUTH_FIXTURES=1 to create the blob"),
@@ -299,4 +305,100 @@ async fn rust_owner_proof_vectors_for_ts_consumer() {
         .unwrap_or_else(|error| panic!("{key}: {error}"));
         assert_eq!(verified.method_id, vector["methodId"].as_str().unwrap());
     }
+}
+
+// Covers: ENBOX-CONNECT-013
+#[tokio::test]
+async fn ts_hybrid_and_auth_only_responses_verify_in_rust() {
+    let fixture: Value =
+        serde_json::from_str(&std::fs::read_to_string(TS_FIXTURE_PATH).unwrap()).unwrap();
+    let now = fixture["inputs"]["now"].as_i64().unwrap();
+    let request = fixture["request"].clone();
+    let vector = &fixture["vectors"]["edDsa"];
+    let provider_did = vector["providerDid"].as_str().unwrap().to_string();
+    let proof = vector["proof"].as_str().unwrap().to_string();
+    let document: Document = serde_json::from_value(vector["document"].clone()).unwrap();
+    let resolver = StaticResolver { document };
+    let clock = || now;
+
+    let hybrid = ConnectResponse {
+        provider_did: provider_did.clone(),
+        delegate_did: "did:jwk:delegate".to_string(),
+        aud: "did:jwk:client".to_string(),
+        iat: now,
+        exp: now + 600,
+        nonce: "n".to_string(),
+        state: "s".to_string(),
+        delegate_grants: vec![],
+        delegate_portable_did: None,
+        session_revocations: vec![],
+        authentication_proof: Some(proof.clone()),
+        response_type: None,
+    };
+    let store = RecordingReplayStore::new();
+    let witness =
+        verify_connect_response_authentication(&request, &hybrid, &resolver, &clock, &store)
+            .await
+            .unwrap()
+            .expect("hybrid response has a verified witness");
+    assert_eq!(witness.verified().proof, proof);
+    assert_eq!(witness.verified().subject, provider_did);
+    assert_eq!(
+        witness.verified().method_id,
+        vector["methodId"].as_str().unwrap()
+    );
+
+    let store = RecordingReplayStore::new();
+    let auth_only = ConnectAuthenticationResponse {
+        response_type: "authentication".to_string(),
+        provider_did: provider_did.clone(),
+        aud: "did:jwk:client".to_string(),
+        iat: now,
+        exp: now + 600,
+        nonce: "n".to_string(),
+        state: "s".to_string(),
+        authentication_proof: proof.clone(),
+    };
+    let witness = verify_authentication_response(&request, &auth_only, &resolver, &clock, &store)
+        .await
+        .unwrap();
+    assert_eq!(witness.verified().proof, proof);
+
+    // A missing proof fails closed when authentication was requested.
+    let mut missing = hybrid.clone();
+    missing.authentication_proof = None;
+    let store = RecordingReplayStore::new();
+    let error =
+        verify_connect_response_authentication(&request, &missing, &resolver, &clock, &store)
+            .await
+            .unwrap_err();
+    assert_eq!(error.code(), "invalid-proof");
+
+    // A stray proof fails closed when authentication was not requested.
+    let mut no_auth = request.clone();
+    no_auth.as_object_mut().unwrap().remove("authentication");
+    let store = RecordingReplayStore::new();
+    let error = verify_response_authentication(
+        &no_auth,
+        Some(&proof),
+        &provider_did,
+        &resolver,
+        &clock,
+        &store,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code(), "context-mismatch");
+    let store = RecordingReplayStore::new();
+    assert!(verify_response_authentication(
+        &no_auth,
+        None,
+        &provider_did,
+        &resolver,
+        &clock,
+        &store,
+    )
+    .await
+    .unwrap()
+    .is_none());
 }
