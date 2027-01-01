@@ -101,14 +101,12 @@ impl ConnectProvider {
     ) -> ConnectResult<String> {
         assert_expected_provider_did(request, provider_did)?;
         assert_channel_binding(request, handshake_key, response_secret)?;
-        if request.authentication.is_some()
-            || request.request_type == Some(ConnectRequestType::Authenticate)
-        {
+        if request.request_type == Some(ConnectRequestType::Authenticate) {
             return Err(ConnectError::UnsupportedAuthentication);
         }
-        if approval.authentication_proof.is_some() {
+        if request.authentication.is_some() != approval.authentication_proof.is_some() {
             return Err(ConnectError::InvalidResponse(
-                "authenticationProof without an authentication request",
+                "authenticationProof must match the authentication request",
             ));
         }
         match &request.delegate_did {
@@ -138,7 +136,7 @@ impl ConnectProvider {
             delegate_grants: approval.delegate_grants,
             delegate_portable_did: approval.delegate_portable_did,
             session_revocations: approval.session_revocations,
-            authentication_proof: None,
+            authentication_proof: approval.authentication_proof,
             response_type: None,
         };
         seal_response(
@@ -432,21 +430,39 @@ mod tests {
             Err(ConnectError::DelegateMismatch)
         );
 
-        // Authentication-bearing requests and stray proofs never seal.
+        // Hybrid requests need exactly one proof; stray proofs never seal.
         let mut authenticated = request(json!({"mode": "post_message"}));
         authenticated.authentication = Some(crate::connect::types::ConnectAuthenticationParams {
             version: 1,
             audience: "https://identity.example".to_string(),
-            challenge: "challenge".to_string(),
+            challenge: "ABCDEFGHIJKLMNOPQRSTUV".to_string(),
         });
-        assert_eq!(
+        assert!(matches!(
             seal(&authenticated, approval(true), None, None),
-            Err(ConnectError::UnsupportedAuthentication)
-        );
+            Err(ConnectError::InvalidResponse(_))
+        ));
         let mut with_proof = approval(true);
         with_proof.authentication_proof = Some("proof".to_string());
+        let jwe = seal(&authenticated, with_proof, None, None).expect("hybrid response seals");
+        let opened = crate::connect::envelope::open_response(
+            &jwe,
+            &X25519PrivateJwk::from_bytes([0x22u8; 32]),
+            &crate::connect::envelope::ExpectedResponse {
+                client_did: &authenticated.client_did,
+                nonce: &authenticated.nonce,
+                state: &authenticated.state,
+                provider_did: Some("did:jwk:provider"),
+                handshake_key: None,
+            },
+            None,
+            NOW,
+        )
+        .expect("hybrid response opens");
+        assert_eq!(opened.authentication_proof.as_deref(), Some("proof"));
+        let mut stray = approval(true);
+        stray.authentication_proof = Some("proof".to_string());
         assert!(matches!(
-            seal(&post_message, with_proof, None, None),
+            seal(&post_message, stray, None, None),
             Err(ConnectError::InvalidResponse(_))
         ));
     }

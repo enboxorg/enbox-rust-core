@@ -526,6 +526,21 @@ impl fmt::Debug for ConnectResponse {
     }
 }
 
+/// Authentication-only wire response. Delegation fields are forbidden, not
+/// empty placeholders.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectAuthenticationResponse {
+    pub response_type: String,
+    pub provider_did: String,
+    pub aud: String,
+    pub iat: i64,
+    pub exp: i64,
+    pub nonce: String,
+    pub state: String,
+    pub authentication_proof: String,
+}
+
 /// Whether `origin` is a canonical `https:` origin or loopback `http:` origin.
 pub fn is_safe_connect_origin(origin: &str) -> bool {
     let Ok(parsed) = url::Url::parse(origin) else {
@@ -606,13 +621,16 @@ fn is_relay_state(state: &str) -> bool {
 }
 
 /// Validates a connect request at the boundary, before any consent or
-/// approval side effects. Authentication-bearing requests are rejected
-/// fail-closed with [`ConnectError::UnsupportedAuthentication`].
+/// approval side effects. Authentication-bearing requests are validated
+/// against the owner authentication rules.
 pub fn validate_connect_request(request: &ConnectRequest) -> ConnectResult<()> {
     if request.authentication.is_some()
         || request.request_type == Some(ConnectRequestType::Authenticate)
     {
-        return Err(ConnectError::UnsupportedAuthentication);
+        let raw = serde_json::to_value(request)
+            .map_err(|_| ConnectError::InvalidRequest("request must serialize"))?;
+        super::owner_authentication::assert_connect_request_authentication(&raw)
+            .map_err(|_| ConnectError::InvalidRequest("invalid connect authentication request"))?;
     }
     match &request.reply {
         ReplyDescriptor::DirectPost { callback_url } => validate_callback_url(callback_url)?,
@@ -686,6 +704,25 @@ pub fn validate_connect_response(response: &ConnectResponse) -> ConnectResult<()
     Ok(())
 }
 
+/// Validates an authentication-only response: exact 8-key shape with only
+/// authentication fields and safe-integer timestamps.
+pub fn validate_connect_authentication_response(
+    response: &ConnectAuthenticationResponse,
+) -> ConnectResult<()> {
+    const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+    if response.response_type != "authentication" {
+        return Err(ConnectError::InvalidResponse(
+            "responseType must identify only authentication fields",
+        ));
+    }
+    if response.iat.abs() > MAX_SAFE_INTEGER || response.exp.abs() > MAX_SAFE_INTEGER {
+        return Err(ConnectError::InvalidResponse(
+            "iat and exp must be safe integers",
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -720,24 +757,81 @@ mod tests {
     }
 
     #[test]
-    fn authentication_requests_are_rejected_fail_closed() {
+    fn authentication_requests_are_validated_fail_closed() {
         // Covers: ENBOX-CONNECT-013
         let mut authenticate = valid_request();
+        authenticate.permission_requests.clear();
+        authenticate.nonce = "abcdefghijklmnopqrstuv".to_string();
+        authenticate.state = "zyxwvutsrqponmlkjihgfea".to_string();
         authenticate.request_type = Some(ConnectRequestType::Authenticate);
-        assert_eq!(
-            validate_connect_request(&authenticate),
-            Err(ConnectError::UnsupportedAuthentication)
-        );
+        authenticate.authentication = Some(ConnectAuthenticationParams {
+            version: 1,
+            audience: "https://identity.example".to_string(),
+            challenge: "ABCDEFGHIJKLMNOPQRSTUV".to_string(),
+        });
+        assert!(validate_connect_request(&authenticate).is_ok());
+
         let mut hybrid = valid_request();
+        hybrid.nonce = "abcdefghijklmnopqrstuv".to_string();
+        hybrid.state = "zyxwvutsrqponmlkjihgfea".to_string();
         hybrid.authentication = Some(ConnectAuthenticationParams {
             version: 1,
             audience: "https://identity.example".to_string(),
-            challenge: "challenge".to_string(),
+            challenge: "ABCDEFGHIJKLMNOPQRSTUV".to_string(),
         });
-        assert_eq!(
-            validate_connect_request(&hybrid),
-            Err(ConnectError::UnsupportedAuthentication)
-        );
+        assert!(validate_connect_request(&hybrid).is_ok());
+
+        let mut bad_version = authenticate.clone();
+        bad_version.authentication.as_mut().unwrap().version = 2;
+        assert!(matches!(
+            validate_connect_request(&bad_version),
+            Err(ConnectError::InvalidRequest(_))
+        ));
+        let mut bad_challenge = authenticate.clone();
+        bad_challenge.authentication.as_mut().unwrap().challenge = "challenge".to_string();
+        assert!(matches!(
+            validate_connect_request(&bad_challenge),
+            Err(ConnectError::InvalidRequest(_))
+        ));
+        let mut authenticate_with_permissions = authenticate;
+        authenticate_with_permissions.permission_requests = vec![ConnectPermissionRequest {
+            module_definition: valid_request().permission_requests[0]
+                .module_definition
+                .clone(),
+            permission_scopes: vec![],
+        }];
+        assert!(matches!(
+            validate_connect_request(&authenticate_with_permissions),
+            Err(ConnectError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn authentication_response_validation_matrix() {
+        // Covers: ENBOX-CONNECT-013
+        let valid = ConnectAuthenticationResponse {
+            response_type: "authentication".to_string(),
+            provider_did: "did:jwk:provider".to_string(),
+            aud: "did:jwk:client".to_string(),
+            iat: 100,
+            exp: 700,
+            nonce: "n".to_string(),
+            state: "s".to_string(),
+            authentication_proof: "proof".to_string(),
+        };
+        assert!(validate_connect_authentication_response(&valid).is_ok());
+        let mut wrong_type = valid.clone();
+        wrong_type.response_type = "connect".to_string();
+        assert!(matches!(
+            validate_connect_authentication_response(&wrong_type),
+            Err(ConnectError::InvalidResponse(_))
+        ));
+        let mut unsafe_time = valid;
+        unsafe_time.iat = 9_007_199_254_740_992;
+        assert!(matches!(
+            validate_connect_authentication_response(&unsafe_time),
+            Err(ConnectError::InvalidResponse(_))
+        ));
     }
 
     #[test]
