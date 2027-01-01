@@ -200,69 +200,66 @@ async fn rust_owner_proof_vectors_for_ts_consumer() {
     let expected_challenge = "ABCDEFGHIJKLMNOPQRSTUV";
     let digest = connect_authentication_request_digest(&request).unwrap();
 
-    let mut vectors = serde_json::Map::new();
-    let mut current_documents: Vec<(String, Document)> = Vec::new();
-    for (key, algorithm, signing_algorithm) in [
-        ("edDsa", "EdDSA", SigningAlgorithm::EdDsa),
-        ("es256k", "ES256K", SigningAlgorithm::Es256K),
-        ("es256", "ES256", SigningAlgorithm::Es256),
-    ] {
-        let jwk = match signing_algorithm {
-            SigningAlgorithm::EdDsa => JWK::generate_ed25519().unwrap(),
-            SigningAlgorithm::Es256K => JWK::generate_secp256k1(),
-            SigningAlgorithm::Es256 => JWK::generate_p256(),
-        };
-        let did = "did:example:owner".to_string();
-        let method_id = format!("{did}#login");
-        let document = rust_document(&did, &method_id, &jwk);
-        let signer = std::sync::Arc::new(TestSigner {
-            algorithm: signing_algorithm,
-            key_id: method_id.clone(),
-            jwk,
-        });
-        let proof = create_owner_authentication_proof(
-            PrepareOwnerAuthenticationProofParams {
-                request_payload: &request,
-                subject: &did,
-                document: &document,
-                method_id: None,
-                signer,
-            },
-            NOW,
-        )
-        .await
-        .unwrap();
-        current_documents.push((key.to_string(), document.clone()));
-        vectors.insert(
-            key.to_string(),
-            json!({
-                "algorithm": algorithm,
-                "providerDid": did,
-                "methodId": method_id,
-                "proof": proof,
-                "document": document,
-            }),
-        );
-    }
-
-    let blob = json!({
-        "schemaVersion": 1,
-        "oracle": "rust",
-        "source": {
-            "repository": "enboxorg/enbox-rust-core",
-            "tool": "crates/dwn-rs-agent/tests/connect_owner_auth_interop.rs",
-            "generator": "BLESS_CONNECT_AUTH_FIXTURES=1",
-        },
-        "inputs": {
-            "now": NOW,
-            "audience": expected_audience,
-            "challenge": expected_challenge,
-        },
-        "request": request,
-        "digest": digest,
-        "vectors": Value::Object(vectors),
-    });
     if std::env::var("BLESS_CONNECT_AUTH_FIXTURES").is_ok() {
+        let mut vectors = serde_json::Map::new();
+        for (key, algorithm, signing_algorithm) in [
+            ("edDsa", "EdDSA", SigningAlgorithm::EdDsa),
+            ("es256k", "ES256K", SigningAlgorithm::Es256K),
+            ("es256", "ES256", SigningAlgorithm::Es256),
+        ] {
+            let jwk = match signing_algorithm {
+                SigningAlgorithm::EdDsa => JWK::generate_ed25519().unwrap(),
+                SigningAlgorithm::Es256K => JWK::generate_secp256k1(),
+                SigningAlgorithm::Es256 => JWK::generate_p256(),
+            };
+            let did = "did:example:owner".to_string();
+            let method_id = format!("{did}#login");
+            let document = rust_document(&did, &method_id, &jwk);
+            let signer = std::sync::Arc::new(TestSigner {
+                algorithm: signing_algorithm,
+                key_id: method_id.clone(),
+                jwk,
+            });
+            let proof = create_owner_authentication_proof(
+                PrepareOwnerAuthenticationProofParams {
+                    request_payload: &request,
+                    subject: &did,
+                    document: &document,
+                    method_id: None,
+                    signer,
+                },
+                NOW,
+            )
+            .await
+            .unwrap();
+            vectors.insert(
+                key.to_string(),
+                json!({
+                    "algorithm": algorithm,
+                    "providerDid": did,
+                    "methodId": method_id,
+                    "proof": proof,
+                    "document": document,
+                }),
+            );
+        }
+        let blob = json!({
+            "schemaVersion": 1,
+            "oracle": "rust",
+            "source": {
+                "repository": "enboxorg/enbox-rust-core",
+                "tool": "crates/dwn-rs-agent/tests/connect_owner_auth_interop.rs",
+                "generator": "BLESS_CONNECT_AUTH_FIXTURES=1",
+            },
+            "inputs": {
+                "now": NOW,
+                "audience": expected_audience,
+                "challenge": expected_challenge,
+            },
+            "request": request,
+            "digest": digest,
+            "vectors": Value::Object(vectors),
+        });
         std::fs::write(
             RUST_BLOB_PATH,
             serde_json::to_string_pretty(&blob).unwrap() + "\n",
@@ -276,18 +273,14 @@ async fn rust_owner_proof_vectors_for_ts_consumer() {
     .unwrap();
     let now = checked_in["inputs"]["now"].as_i64().unwrap();
     let request = checked_in["request"].clone();
-    for (key, document) in &current_documents {
+    assert_eq!(
+        connect_authentication_request_digest(&request).unwrap(),
+        checked_in["digest"].as_str().unwrap()
+    );
+    for key in ["edDsa", "es256k", "es256"] {
         let vector = &checked_in["vectors"][key];
-        let document_checked: Document =
-            serde_json::from_value(vector["document"].clone()).unwrap();
-        assert_eq!(
-            serde_json::to_value(&document_checked).unwrap(),
-            serde_json::to_value(document).unwrap(),
-            "{key}"
-        );
-        let resolver = StaticResolver {
-            document: document_checked,
-        };
+        let document: Document = serde_json::from_value(vector["document"].clone()).unwrap();
+        let resolver = StaticResolver { document };
         let store = RecordingReplayStore::new();
         let clock = || now;
         let verified = verify_owner_authentication_proof(
