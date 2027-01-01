@@ -1,5 +1,8 @@
 //! Connect approval ceremony against real DWN admission.
 
+#[path = "common/connect_relay.rs"]
+mod connect_relay_support;
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -7,6 +10,9 @@ use std::sync::{Arc, Mutex};
 use base64::prelude::{Engine, BASE64_URL_SAFE_NO_PAD as base64url};
 use bytes::Bytes;
 use chrono::{DateTime, Utc};
+use connect_relay_support::{
+    FakeRelay, FAKE_CONNECT_SERVER_URL, FAST_POLL_INTERVAL, GENEROUS_TIMEOUT,
+};
 use dwn_rs_agent::agent::{
     AgentClock, AgentKeyManager, DidMetadata, MemoryKeyManager, PortableDid,
 };
@@ -14,14 +20,25 @@ use dwn_rs_agent::auth::setup::inject_module_encryption;
 use dwn_rs_agent::connect::approval::{
     ConnectApprovalApi, ExecuteConnectApprovalParams, MintedConnectDelegate,
 };
-use dwn_rs_agent::connect::envelope::{open_response, ExpectedResponse};
+use dwn_rs_agent::connect::client::{
+    ConnectClient, ConnectClientError, ConnectClientParams, ConnectResult,
+};
+use dwn_rs_agent::connect::envelope::{
+    now_unix_seconds, open_request, open_response, ConnectRequestDecryption, ExpectedResponse,
+};
 use dwn_rs_agent::connect::jwt::JwtSigner;
 use dwn_rs_agent::connect::provider::ConnectProvider;
-use dwn_rs_agent::connect::sas::create_verification_handshake;
+use dwn_rs_agent::connect::sas::{create_verification_handshake, VerificationSymbol};
+use dwn_rs_agent::connect::transport::relay::{
+    fetch_relay_request, poll_relay_complete, post_relay_handshake, post_relay_response,
+    RelayClientTransport,
+};
+use dwn_rs_agent::connect::transport::WalletUriHandoff;
 use dwn_rs_agent::connect::types::{
     ConnectClientMetadata, ConnectPermissionRequest, ConnectRequest, ConnectRequestType,
     ConnectResponse, ReplyDescriptor, X25519PrivateJwk, X25519PublicJwk,
 };
+use dwn_rs_agent::connect::uri::parse_wallet_connect_uri;
 use dwn_rs_agent::permissions::{
     NativePermissionBackend, PermissionFuture, PermissionRecordSigner,
 };
@@ -50,6 +67,7 @@ use serde_json::{json, Value};
 use ssi_dids_core::Document;
 use ssi_jwk::JWK;
 use ssi_jws::JwsPayload;
+use tokio::sync::Notify;
 
 const OWNER: &str = "did:example:owner";
 const OWNER_KEY: &str = "did:example:owner#key1";
@@ -1263,4 +1281,291 @@ async fn rust_connect_approval_for_ts_consumer() {
         serde_json::to_value(&opened).unwrap(),
         checked_in["approval"]["response"]
     );
+}
+
+const RELAY_WALLET_URI: &str = "https://wallet.example/connect/app";
+
+struct RelayApprovalOutcome {
+    delegate_did: String,
+    delegate_grant_count: usize,
+    delegate_portable_returned: bool,
+    symbols: [VerificationSymbol; 3],
+    completed: bool,
+}
+
+async fn answer_relay_connect(
+    relay: Arc<FakeRelay>,
+    handoff: Arc<Mutex<Option<WalletUriHandoff>>>,
+    handoff_ready: Arc<Notify>,
+    verification_ready: Arc<Notify>,
+    owner: PortableDid,
+    api: ConnectApprovalApi,
+) -> RelayApprovalOutcome {
+    handoff_ready.notified().await;
+    let handoff = handoff.lock().unwrap().clone().expect("wallet uri ready");
+    let params = parse_wallet_connect_uri(&handoff.wallet_uri).expect("wallet URI");
+    let request_jwe = fetch_relay_request(relay.as_ref(), &params.request_uri)
+        .await
+        .expect("request fetched");
+    let request = open_request(
+        &request_jwe,
+        &ConnectRequestDecryption::Dir {
+            request_key: &params.encryption_key,
+        },
+    )
+    .expect("request opens");
+    let ReplyDescriptor::DirectPost { callback_url } = &request.reply else {
+        panic!("relay requests reply by direct_post");
+    };
+    let callback_url = callback_url.clone();
+    let mut handshake = create_verification_handshake(&request, &request_jwe).expect("handshake");
+    let symbols = *handshake.symbols();
+    post_relay_handshake(
+        relay.as_ref(),
+        &callback_url,
+        &request.state,
+        handshake.wallet_epk(),
+    )
+    .await
+    .expect("handshake posted");
+    verification_ready.notified().await;
+    let targets: Vec<u8> = handshake.symbols().iter().map(|symbol| symbol.id).collect();
+    let evidence = handshake
+        .verify_selection(&targets)
+        .expect("selection matches");
+    let wallet_epk = evidence.wallet_epk().clone();
+
+    // Approval is gated on SAS verification for the relay's direct_post reply.
+    let refused = api
+        .execute_connect_approval(ExecuteConnectApprovalParams {
+            owner: owner.clone(),
+            request: request.clone(),
+            verified_requester_origin: Some("https://verified.example".to_string()),
+            approved_session_ttl_seconds: Some(120.0),
+            approved_module_overrides: Vec::new(),
+            sas_evidence: None,
+        })
+        .await
+        .expect_err("direct_post approval requires SAS evidence");
+    assert_eq!(refused.code(), "sas_evidence_required");
+
+    let output = api
+        .execute_connect_approval(ExecuteConnectApprovalParams {
+            owner,
+            request: request.clone(),
+            verified_requester_origin: Some("https://verified.example".to_string()),
+            approved_session_ttl_seconds: Some(120.0),
+            approved_module_overrides: Vec::new(),
+            sas_evidence: Some(evidence),
+        })
+        .await
+        .expect("approval succeeds");
+    let delegate_did = output.approval.delegate_did.clone();
+    let delegate_grant_count = output.approval.delegate_grants.len();
+    let delegate_portable_returned = output.approval.delegate_portable_did.is_some();
+    let response_jwe = ConnectProvider::seal_approved_response(
+        &request,
+        OWNER,
+        output.approval,
+        &output.response_signer,
+        Some(&wallet_epk),
+        None,
+        now_unix_seconds(),
+    )
+    .expect("approval seals");
+    post_relay_response(relay.as_ref(), &callback_url, &request.state, &response_jwe)
+        .await
+        .expect("response posted");
+    let completed = poll_relay_complete(
+        relay.as_ref(),
+        &callback_url,
+        &request.state,
+        GENEROUS_TIMEOUT,
+        FAST_POLL_INTERVAL,
+    )
+    .await;
+    RelayApprovalOutcome {
+        delegate_did,
+        delegate_grant_count,
+        delegate_portable_returned,
+        symbols,
+        completed,
+    }
+}
+
+async fn run_relay_app(
+    relay: Arc<FakeRelay>,
+    params: ConnectClientParams,
+    handoff: Arc<Mutex<Option<WalletUriHandoff>>>,
+    handoff_ready: Arc<Notify>,
+    verification_ready: Arc<Notify>,
+    app_symbols: Arc<Mutex<Option<[VerificationSymbol; 3]>>>,
+) -> Result<Option<ConnectResult>, ConnectClientError> {
+    let transport = RelayClientTransport::new(FAKE_CONNECT_SERVER_URL, RELAY_WALLET_URI, relay)
+        .with_poll_interval(FAST_POLL_INTERVAL)
+        .with_timeout(GENEROUS_TIMEOUT);
+    let mut client = ConnectClient::new(transport)
+        .with_on_wallet_uri_ready({
+            let handoff = handoff.clone();
+            let handoff_ready = handoff_ready.clone();
+            move |value| {
+                *handoff.lock().unwrap() = Some(value.clone());
+                handoff_ready.notify_one();
+                Ok(())
+            }
+        })
+        .with_on_verification_ready({
+            let app_symbols = app_symbols.clone();
+            let verification_ready = verification_ready.clone();
+            move |symbols| {
+                *app_symbols.lock().unwrap() = Some(*symbols);
+                verification_ready.notify_one();
+                Ok(())
+            }
+        });
+    client.connect(params).await
+}
+
+#[tokio::test]
+// Covers: ENBOX-CONNECT-003, ENBOX-CONNECT-004, ENBOX-CONNECT-007
+async fn relay_approval_ceremony_establishes_a_delegate_session() {
+    let relay = FakeRelay::new();
+    let fixture = fixture().await;
+    let transport = Arc::new(FakeTransport::new(&[ENDPOINT_1], &[]));
+    let api = fixture.api(transport);
+    let handoff = Arc::new(Mutex::new(None::<WalletUriHandoff>));
+    let handoff_ready = Arc::new(Notify::new());
+    let verification_ready = Arc::new(Notify::new());
+    let app_symbols = Arc::new(Mutex::new(None::<[VerificationSymbol; 3]>));
+
+    let wallet_task = tokio::spawn(answer_relay_connect(
+        relay.clone(),
+        handoff.clone(),
+        handoff_ready.clone(),
+        verification_ready.clone(),
+        fixture.owner.clone(),
+        api,
+    ));
+
+    let result = run_relay_app(
+        relay.clone(),
+        ConnectClientParams {
+            app_name: "Relay Approval App".to_string(),
+            application_id: Some("app-1".to_string()),
+            permission_requests: vec![ConnectPermissionRequest {
+                module_definition: notes_definition(MODULE, true),
+                permission_scopes: vec![read_scope(MODULE)],
+            }],
+            ..Default::default()
+        },
+        handoff,
+        handoff_ready,
+        verification_ready,
+        app_symbols.clone(),
+    )
+    .await
+    .expect("connect completes")
+    .expect("wallet approved");
+    let outcome = wallet_task.await.expect("wallet task");
+
+    let app = app_symbols.lock().unwrap().expect("app symbols");
+    assert_eq!(app, outcome.symbols);
+    assert!(outcome.completed, "app signalled the completion marker");
+    assert_eq!(relay.complete_posts(), 1);
+    assert_eq!(relay.par_count(), 1);
+    assert_eq!(
+        relay.handshake_count(),
+        0,
+        "completion clears the handshake key"
+    );
+    assert_eq!(outcome.delegate_grant_count, 2);
+    assert!(outcome.delegate_portable_returned);
+    assert_eq!(result.connected_did, OWNER);
+    assert_eq!(result.delegate_portable_did.uri(), outcome.delegate_did);
+    assert!(result.delegate_portable_did.has_private_keys());
+    assert_eq!(result.delegate_grants.len(), 2);
+    assert_eq!(result.session_revocations.len(), 1);
+}
+
+#[tokio::test]
+// Covers: ENBOX-CONNECT-003, ENBOX-CONNECT-004, ENBOX-CONNECT-007
+async fn relay_refresh_approval_grants_the_supplied_delegate() {
+    let relay = FakeRelay::new();
+    let fixture = fixture().await;
+    let transport = Arc::new(FakeTransport::new(&[ENDPOINT_1], &[]));
+    let api = fixture.api(transport);
+    let handoff = Arc::new(Mutex::new(None::<WalletUriHandoff>));
+    let handoff_ready = Arc::new(Notify::new());
+    let verification_ready = Arc::new(Notify::new());
+    let app_symbols = Arc::new(Mutex::new(None::<[VerificationSymbol; 3]>));
+
+    let minted = MintedConnectDelegate::mint().expect("mint a delegate");
+    let supplied_uri = minted.delegate_did().to_string();
+    let supplied_portable = minted.portable_did().clone();
+    let supplied_private_keys = supplied_portable
+        .private_keys()
+        .into_iter()
+        .map(|key| serde_json::from_value::<JWK>(key).expect("delegate private key"))
+        .collect();
+    let app_delegate = PortableDid {
+        uri: supplied_uri.clone(),
+        document: serde_json::from_value(supplied_portable.document().clone())
+            .expect("delegate document"),
+        metadata: DidMetadata {
+            published: Some(false),
+            extra: BTreeMap::new(),
+        },
+        private_keys: Some(supplied_private_keys),
+    };
+
+    let wallet_task = tokio::spawn(answer_relay_connect(
+        relay.clone(),
+        handoff.clone(),
+        handoff_ready.clone(),
+        verification_ready.clone(),
+        fixture.owner.clone(),
+        api,
+    ));
+
+    let result = run_relay_app(
+        relay.clone(),
+        ConnectClientParams {
+            app_name: "Relay Refresh App".to_string(),
+            application_id: Some("app-1".to_string()),
+            permission_requests: vec![ConnectPermissionRequest {
+                module_definition: notes_definition(MODULE, true),
+                permission_scopes: vec![read_scope(MODULE)],
+            }],
+            request_type: Some(ConnectRequestType::Refresh),
+            delegate_portable_did: Some(app_delegate),
+            expected_provider_did: Some(OWNER.to_string()),
+            ..Default::default()
+        },
+        handoff,
+        handoff_ready,
+        verification_ready,
+        app_symbols.clone(),
+    )
+    .await
+    .expect("refresh completes")
+    .expect("wallet approved");
+    let outcome = wallet_task.await.expect("wallet task");
+
+    let app = app_symbols.lock().unwrap().expect("app symbols");
+    assert_eq!(app, outcome.symbols);
+    assert!(outcome.completed);
+    assert_eq!(outcome.delegate_did, supplied_uri);
+    assert!(
+        !outcome.delegate_portable_returned,
+        "a refresh returns no new delegate key material"
+    );
+    assert_eq!(outcome.delegate_grant_count, 2);
+    assert_eq!(result.connected_did, OWNER);
+    assert_eq!(result.delegate_portable_did.uri(), supplied_uri);
+    assert_eq!(
+        *result.delegate_portable_did.document(),
+        *supplied_portable.document()
+    );
+    assert_eq!(relay.complete_posts(), 1);
+    assert_eq!(relay.par_count(), 1);
 }
