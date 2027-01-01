@@ -72,6 +72,59 @@ fn form_encode(part: &str) -> String {
     out
 }
 
+/// Pushes the sealed request to `POST /connect/par` and returns the wallet URI
+/// handoff carrying the returned `request_uri` and the fragment `request_key`.
+pub async fn push_par_request(
+    http: &dyn RelayHttp,
+    connect_server_url: &str,
+    wallet_uri: &str,
+    request_jwe: &str,
+    request_key: &Zeroizing<[u8; 32]>,
+    timeout: Duration,
+    cancellation: Option<&CancellationToken>,
+) -> ConnectTransportResult<WalletUriHandoff> {
+    let par_url = concatenate_url(connect_server_url, "par")?;
+    let body = serde_json::to_vec(&json!({"request": request_jwe}))
+        .map_err(|_| ConnectTransportError::InvalidRequest("PAR body must serialize"))?;
+    let response = send_relay_request(
+        http,
+        RelayHttpRequest {
+            method: RelayHttpMethod::Post,
+            url: par_url,
+            headers: json_headers(),
+            body: Some(body),
+            timeout,
+        },
+        cancellation,
+    )
+    .await?;
+    if !response.is_success() {
+        return Err(ConnectTransportError::ParFailed {
+            status: response.status,
+        });
+    }
+    let parsed: Value =
+        serde_json::from_slice(&response.body).map_err(|_| ConnectTransportError::ParMalformed)?;
+    let request_uri = parsed
+        .get("request_uri")
+        .and_then(Value::as_str)
+        .ok_or(ConnectTransportError::ParMalformed)?
+        .to_string();
+    let expires_in = parsed
+        .get("expires_in")
+        .and_then(Value::as_f64)
+        .ok_or(ConnectTransportError::ParMalformed)?;
+    let wallet_uri =
+        build_wallet_connect_uri(wallet_uri, &request_uri, request_key).map_err(|_| {
+            ConnectTransportError::InvalidRequest("wallet URI or request URI is invalid")
+        })?;
+    Ok(WalletUriHandoff {
+        wallet_uri,
+        request_uri,
+        expires_in,
+    })
+}
+
 /// Fetches the sealed request JWE from the relay `request_uri` carried by the
 /// wallet connect URI fragment. The pointer is single-use; a non-OK status
 /// means it was already consumed or has expired.
@@ -307,47 +360,18 @@ impl RelayClientTransport {
             .as_ref()
             .ok_or(ConnectTransportError::ProfileRequired("deliver_request"))?
             .clone();
-        let par_url = concatenate_url(&self.connect_server_url, "par")?;
-        let body = serde_json::to_vec(&json!({"request": jwe}))
-            .map_err(|_| ConnectTransportError::InvalidRequest("PAR body must serialize"))?;
-        let response = send_relay_request(
+        let handoff = push_par_request(
             self.http.as_ref(),
-            RelayHttpRequest {
-                method: RelayHttpMethod::Post,
-                url: par_url,
-                headers: json_headers(),
-                body: Some(body),
-                timeout: RELAY_HTTP_TIMEOUT,
-            },
+            &self.connect_server_url,
+            &self.wallet_uri,
+            jwe,
+            &request_key,
+            RELAY_HTTP_TIMEOUT,
             self.cancellation.as_ref(),
         )
         .await?;
-        if !response.is_success() {
-            return Err(ConnectTransportError::ParFailed {
-                status: response.status,
-            });
-        }
-        let parsed: Value = serde_json::from_slice(&response.body)
-            .map_err(|_| ConnectTransportError::ParMalformed)?;
-        let request_uri = parsed
-            .get("request_uri")
-            .and_then(Value::as_str)
-            .ok_or(ConnectTransportError::ParMalformed)?
-            .to_string();
-        let expires_in = parsed
-            .get("expires_in")
-            .and_then(Value::as_f64)
-            .ok_or(ConnectTransportError::ParMalformed)?;
-        let wallet_uri = build_wallet_connect_uri(&self.wallet_uri, &request_uri, &request_key)
-            .map_err(|_| {
-                ConnectTransportError::InvalidRequest("wallet URI or request URI is invalid")
-            })?;
-        self.request_uri = Some(request_uri.clone());
-        Ok(WalletUriHandoff {
-            wallet_uri,
-            request_uri,
-            expires_in,
-        })
+        self.request_uri = Some(handoff.request_uri.clone());
+        Ok(handoff)
     }
 
     /// Polls `GET /connect/handshake/{state}` and `GET /connect/token/{state}.jwt`
