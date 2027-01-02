@@ -99,7 +99,32 @@ async function pickPort() {
   });
 }
 
-async function startRelay() {
+async function buildDidResolver(workdir) {
+  let owner;
+  try {
+    owner = JSON.parse(await readFile(join(workdir, 'owner-did.json'), 'utf8'));
+  } catch {
+    return undefined;
+  }
+  const { DidJwk } = await importEnbox('packages/dids/dist/esm/index.js');
+  return {
+    async resolve(did) {
+      if (did === owner.uri) {
+        return {
+          didDocument: owner.document,
+          didResolutionMetadata: { contentType: 'application/did+json' },
+          didDocumentMetadata: {},
+        };
+      }
+      if (did.startsWith('did:jwk:')) {
+        return await DidJwk.resolve(did);
+      }
+      return { didResolutionMetadata: { error: 'notFound' }, didDocumentMetadata: {} };
+    },
+  };
+}
+
+async function startRelay(workdir) {
   const port = await pickPort();
   const baseUrl = `http://127.0.0.1:${port}`;
   const config = {
@@ -113,15 +138,19 @@ async function startRelay() {
     ttlCacheUrl: 'sqlite://',
     registrationStoreUrl: undefined,
   };
-  const server = new DwnServer({ config });
+  const didResolver = await buildDidResolver(workdir);
+  const server = new DwnServer({
+    config,
+    ...(didResolver === undefined ? {} : { didResolver }),
+  });
   await server.start();
   return { server, port, baseUrl, connectServerUrl: `${baseUrl}/connect` };
 }
 
 async function runTsApp() {
-  const { server, connectServerUrl } = await startRelay();
+  const { server, baseUrl, connectServerUrl } = await startRelay(workdir);
   try {
-    await writeJson(join(workdir, 'relay.json'), { connectServerUrl });
+    await writeJson(join(workdir, 'relay.json'), { baseUrl, connectServerUrl });
 
     let appSymbols;
     const client = new ConnectClient({
@@ -168,7 +197,7 @@ async function runTsApp() {
 }
 
 async function runTsWallet() {
-  const { server, port, connectServerUrl } = await startRelay();
+  const { server, port, connectServerUrl } = await startRelay(workdir);
   try {
     await writeJson(join(workdir, 'relay.json'), { connectServerUrl });
 
