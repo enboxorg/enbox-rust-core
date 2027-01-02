@@ -286,7 +286,9 @@ impl<T: ConnectTransport + Clone + Send + 'static> ConnectClient<T> {
     }
 
     /// Executes one authentication-only handshake and returns the verified
-    /// owner authentication, or `None` when the user denied the request.
+    /// owner authentication, or `None` when the user denied the request. After
+    /// a successful open the completion marker is fired on a detached task so
+    /// `authenticate()` returns promptly; its failures are swallowed.
     pub async fn authenticate(
         &mut self,
         params: ConnectClientAuthenticateParams,
@@ -346,7 +348,7 @@ impl<T: ConnectTransport + Clone + Send + 'static> ConnectClient<T> {
         .ok_or(ConnectClientError::Authentication(
             ConnectAuthenticationFailure::InvalidProof.into(),
         ))?;
-        let _ = self.transport.confirm_complete().await;
+        spawn_completion_signal(self.transport.clone());
         Ok(Some(ConnectAuthenticationResult {
             connected_did: response.provider_did,
             authentication,
@@ -723,21 +725,32 @@ fn portable_to_sealed(portable: &PortableDid) -> Result<SealedDelegateDid, Conne
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use serde_json::json;
+    use ssi_dids_core::Document;
+    use ssi_jwk::JWK;
 
     use crate::agent::{DidMetadata, PortableDid};
     use zeroize::Zeroizing;
 
     use crate::connect::envelope::{open_request, ConnectRequestDecryption};
+    use crate::connect::owner_authentication::{
+        prepare_owner_authentication_proof, ConnectAuthenticationFailure,
+        OwnerAuthenticationSigner, PrepareOwnerAuthenticationProofParams,
+        SigningAlgorithm as AuthSigningAlgorithm,
+    };
     use crate::connect::provider::{ConnectApproval, ConnectProvider};
     use crate::connect::sas::{create_verification_handshake, VerificationSymbol};
     use crate::connect::transport::{
         ConnectRequestProfile, ConnectTransportFuture, ConnectTransportResult,
         RequestProfileEncryption,
     };
-    use crate::connect::types::{ConnectRequestType, ReplyDescriptor, X25519PrivateJwk};
+    use crate::connect::types::{
+        ConnectAuthenticationParams, ConnectRequestType, ReplyDescriptor, X25519PrivateJwk,
+    };
 
     const PROVIDER_DID: &str = "did:example:provider";
     const RELAY_CALLBACK_URL: &str = "https://relay.example/connect/callback";
@@ -933,6 +946,101 @@ mod tests {
             wallet_symbols: *handshake.symbols(),
             wallet_epk: handshake.wallet_epk().clone(),
         }
+    }
+
+    struct OwnerAuthSigner {
+        key_id: String,
+        jwk: JWK,
+    }
+
+    impl OwnerAuthenticationSigner for OwnerAuthSigner {
+        fn algorithm(&self) -> AuthSigningAlgorithm {
+            AuthSigningAlgorithm::EdDsa
+        }
+
+        fn key_id(&self) -> &str {
+            &self.key_id
+        }
+
+        fn sign<'a>(
+            &'a self,
+            signing_input: &'a [u8],
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<u8>, ConnectAuthenticationError>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                ssi_jws::sign_bytes(ssi_jwk::Algorithm::EdDSA, signing_input, &self.jwk)
+                    .map_err(|_| ConnectAuthenticationFailure::InvalidSignature.into())
+            })
+        }
+    }
+
+    fn owner_identity() -> (String, Document, Arc<dyn OwnerAuthenticationSigner>) {
+        let jwk = JWK::generate_ed25519().unwrap();
+        let public = jwk.to_public();
+        let did = format!(
+            "did:jwk:{}",
+            crate::connect::jwe::b64u_encode(&serde_json::to_vec(&public).unwrap())
+        );
+        let method_id = format!("{did}#0");
+        let document: Document = serde_json::from_value(json!({
+            "id": did.clone(),
+            "verificationMethod": [{
+                "id": method_id.clone(),
+                "type": "JsonWebKey2020",
+                "controller": did.clone(),
+                "publicKeyJwk": serde_json::to_value(&public).unwrap(),
+            }],
+            "authentication": [method_id.clone()],
+        }))
+        .unwrap();
+        let signer: Arc<dyn OwnerAuthenticationSigner> = Arc::new(OwnerAuthSigner {
+            key_id: method_id,
+            jwk,
+        });
+        (did, document, signer)
+    }
+
+    fn poll_ready<F: Future>(future: F) -> F::Output {
+        let waker = std::task::Waker::noop();
+        let mut context = std::task::Context::from_waker(waker);
+        let mut future = std::pin::pin!(future);
+        match future.as_mut().poll(&mut context) {
+            std::task::Poll::Ready(output) => output,
+            std::task::Poll::Pending => panic!("test signer future must be immediately ready"),
+        }
+    }
+
+    fn approve_authentication(
+        jwe: &str,
+        request_key: &[u8; 32],
+        owner_did: &str,
+        document: &Document,
+        signer: &Arc<dyn OwnerAuthenticationSigner>,
+    ) -> (String, Vec<X25519PublicJwk>) {
+        let request = open_request(jwe, &ConnectRequestDecryption::Dir { request_key }).unwrap();
+        let handshake = create_verification_handshake(&request, jwe).unwrap();
+        let request_payload = serde_json::to_value(&request).unwrap();
+        let prepared = prepare_owner_authentication_proof(PrepareOwnerAuthenticationProofParams {
+            request_payload: &request_payload,
+            subject: owner_did,
+            document,
+            method_id: None,
+            signer: signer.clone(),
+        })
+        .unwrap();
+        let proof = poll_ready(prepared.sign(now_unix_seconds())).unwrap();
+        let response_signer = JwtSigner::from_seed([41u8; 32]);
+        let response_jwe = ConnectProvider::seal_authentication_response(
+            &request,
+            owner_did,
+            &proof,
+            &response_signer,
+            Some(handshake.wallet_epk()),
+            None,
+            now_unix_seconds(),
+        )
+        .unwrap();
+        (response_jwe, vec![handshake.wallet_epk().clone()])
     }
 
     fn local_delegate() -> (PortableDid, String) {
@@ -1473,6 +1581,53 @@ mod tests {
         assert!(
             started.elapsed() < std::time::Duration::from_secs(1),
             "connect must not wait for the completion signal"
+        );
+        yield_spawned_tasks().await;
+        assert_eq!(confirm_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn authenticate_returns_without_waiting_for_a_hung_completion_signal() {
+        let (owner_did, document, signer) = owner_identity();
+        let document = Arc::new(document);
+        let owner_for_wallet = owner_did.clone();
+        let document_for_wallet = document.clone();
+        let signer_for_wallet = signer.clone();
+        let (mut transport, confirm_calls) = relay_loopback(move |jwe, request_key| {
+            approve_authentication(
+                jwe,
+                request_key,
+                &owner_for_wallet,
+                &document_for_wallet,
+                &signer_for_wallet,
+            )
+        });
+        transport.confirm_complete_hangs = true;
+        let mut client = ConnectClient::new(transport).with_on_verification_ready(|_| Ok(()));
+
+        let started = std::time::Instant::now();
+        let result = client
+            .authenticate(ConnectClientAuthenticateParams {
+                app_name: "Hung Auth Completion App".to_string(),
+                app_icon: None,
+                application_id: None,
+                client_metadata: None,
+                authentication: ConnectAuthenticationParams {
+                    version: 1,
+                    audience: "https://app.example".to_string(),
+                    challenge: random_token(),
+                },
+                expected_provider_did: Some(owner_did.clone()),
+                supported_did_methods: Some(vec!["did:jwk".to_string()]),
+            })
+            .await
+            .unwrap()
+            .expect("owner authenticated");
+        assert_eq!(result.connected_did, owner_did);
+        assert_eq!(result.authentication.subject, owner_did);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "authenticate must not wait for the completion signal"
         );
         yield_spawned_tasks().await;
         assert_eq!(confirm_calls.load(Ordering::SeqCst), 1);

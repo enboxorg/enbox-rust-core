@@ -47,6 +47,19 @@ const CONNECT_SERVER_URL: &str = "https://relay.example/connect";
 const WALLET_URI: &str = "https://wallet.example/connect/app";
 const PROVIDER_DID: &str = "did:example:provider";
 
+async fn wait_for_complete_posts(relay: &FakeRelay, expected: usize) {
+    for _ in 0..200 {
+        if relay.complete_posts() == expected {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!(
+        "expected {expected} completion posts, saw {}",
+        relay.complete_posts()
+    );
+}
+
 fn sealed_delegate(uri: &str) -> SealedDelegateDid {
     SealedDelegateDid::new(
         uri.to_string(),
@@ -599,7 +612,7 @@ async fn rust_app_authenticates_over_relay_and_verifies_the_owner_proof() {
     assert_eq!(result.authentication.subject, owner.did);
     assert_eq!(result.authentication.challenge, challenge);
     assert_eq!(result.authentication.audience, "https://app.example");
-    assert_eq!(relay.complete_posts(), 1);
+    wait_for_complete_posts(&relay, 1).await;
 }
 
 #[tokio::test]
