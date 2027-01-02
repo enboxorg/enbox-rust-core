@@ -10,16 +10,22 @@
 //!
 //! Without the prerequisites each test prints a skip note and returns.
 
+#[allow(dead_code)]
+#[path = "common/approval_harness.rs"]
+mod approval_harness;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
+use approval_harness::{fixture, OWNER};
+use chrono::Utc;
+use dwn_rs_agent::connect::approval::{ConnectApprovalApi, ExecuteConnectApprovalParams};
 use dwn_rs_agent::connect::client::{ConnectClient, ConnectClientParams};
 use dwn_rs_agent::connect::envelope::{now_unix_seconds, open_request, ConnectRequestDecryption};
-use dwn_rs_agent::connect::jwt::JwtSigner;
-use dwn_rs_agent::connect::provider::{ConnectApproval, ConnectProvider};
+use dwn_rs_agent::connect::provider::ConnectProvider;
 use dwn_rs_agent::connect::sas::create_verification_handshake;
 use dwn_rs_agent::connect::transport::relay::{
     fetch_relay_request, poll_relay_complete, post_relay_handshake, post_relay_response,
@@ -29,20 +35,24 @@ use dwn_rs_agent::connect::transport::{
     ConnectTransportError, RelayHttp, RelayHttpFuture, RelayHttpMethod, RelayHttpRequest,
     RelayHttpResponse,
 };
-use dwn_rs_agent::connect::types::{
-    ConnectPermissionRequest, ReplyDescriptor, SealedDelegateDid, SessionRevocation,
-};
+use dwn_rs_agent::connect::types::{ConnectPermissionRequest, ConnectResponse, ReplyDescriptor};
 use dwn_rs_agent::connect::uri::parse_wallet_connect_uri;
+use dwn_rs_agent::connect::validate_grants::validate_connect_grants;
+use dwn_rs_agent::dwn::{
+    DwnEndpointError, DwnFuture, DwnRequest, DwnResponse, DwnTransportError, RemoteDwnTransport,
+};
+use dwn_rs_agent::permissions::NativePermissionBackend;
 use dwn_rs_core::interfaces::messages::modules::{Definition, RuleSet, Type};
 use dwn_rs_core::permissions::{
     ModulePath, PermissionScope, RecordsMethod, RecordsScope, RecordsSelector,
 };
+use dwn_rs_core::replies::Status;
+use dwn_rs_core::utils::http_rpc_framing::{encode_request_body, HTTP_DWN_RPC_MEDIA_TYPE};
 use serde_json::{json, Value};
 use tokio::process::Child;
 
 const MODULE: &str = "https://example.com/modules/notes";
 const WALLET_URI: &str = "https://wallet.example/connect/app";
-const PROVIDER_DID: &str = "did:example:provider";
 const FIXTURE_TIMEOUT: Duration = Duration::from_secs(120);
 const FILE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -214,34 +224,92 @@ async fn finish_fixture(mut child: Child, label: &str) {
     assert!(status.success(), "{label} fixture exited with {status}");
 }
 
-fn minted_wallet_approval() -> (ConnectApproval, JwtSigner) {
-    let signer = JwtSigner::from_seed([0x5a; 32]);
-    let delegate_did = signer.did().to_string();
-    let portable = SealedDelegateDid::new(
-        delegate_did.clone(),
-        json!({"id": delegate_did}),
-        json!({"published": false}),
-        Some(vec![json!({
-            "kty": "OKP",
-            "crv": "Ed25519",
-            "x": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo"
-        })]),
-    )
-    .expect("portable delegate");
-    let approval = ConnectApproval {
-        delegate_did: delegate_did.clone(),
-        delegate_portable_did: Some(portable),
-        delegate_grants: vec![json!({
-            "recordId": "grant-1",
-            "encodedData": "ZW5jb2RlZC1ncmFudC0x"
-        })],
-        session_revocations: vec![SessionRevocation {
-            grant_id: "grant-1".to_string(),
-            revocation_grant_id: "revocation-1".to_string(),
-        }],
-        authentication_proof: None,
-    };
-    (approval, signer)
+/// Remote DWN transport that delivers approval messages to the TypeScript
+/// `dwn-server` over its HTTP JSON-RPC framing, reusing the reqwest relay
+/// HTTP implementation.
+struct TsDwnHttpTransport {
+    endpoint: String,
+    http: Arc<ReqwestRelayHttp>,
+}
+
+impl TsDwnHttpTransport {
+    fn new(endpoint: String, http: Arc<ReqwestRelayHttp>) -> Self {
+        Self { endpoint, http }
+    }
+}
+
+impl RemoteDwnTransport for TsDwnHttpTransport {
+    fn resolve_endpoints<'a>(
+        &'a self,
+        _target_did: &'a str,
+    ) -> DwnFuture<'a, Result<Vec<String>, DwnEndpointError>> {
+        let endpoint = self.endpoint.clone();
+        Box::pin(async move { Ok(vec![endpoint]) })
+    }
+
+    fn send<'a>(
+        &'a self,
+        endpoint: &'a str,
+        request: &'a DwnRequest,
+    ) -> DwnFuture<'a, Result<DwnResponse, DwnTransportError>> {
+        Box::pin(async move {
+            let envelope = json!({
+                "jsonrpc": "2.0",
+                "id": "1",
+                "method": "dwn.processMessage",
+                "params": {
+                    "target": request.tenant,
+                    "message": request.message,
+                },
+            });
+            let envelope_bytes = serde_json::to_vec(&envelope)
+                .map_err(|error| DwnTransportError::Transport(error.to_string()))?;
+            let framed = encode_request_body(&envelope_bytes, request.data.as_deref())
+                .map_err(|error| DwnTransportError::Transport(error.to_string()))?;
+            let response = self
+                .http
+                .request(RelayHttpRequest {
+                    method: RelayHttpMethod::Post,
+                    url: endpoint.to_string(),
+                    headers: vec![(
+                        "Content-Type".to_string(),
+                        HTTP_DWN_RPC_MEDIA_TYPE.to_string(),
+                    )],
+                    body: Some(framed.to_vec()),
+                    follow_redirects: true,
+                    timeout: Duration::from_secs(30),
+                })
+                .await
+                .map_err(|error| DwnTransportError::Transport(error.to_string()))?;
+            let header_envelope = response
+                .headers
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case("dwn-response"))
+                .map(|(_, value)| value.clone());
+            let raw = match header_envelope {
+                Some(envelope) => envelope.into_bytes(),
+                None => response.body,
+            };
+            let json_rpc: Value = serde_json::from_slice(&raw).map_err(|error| {
+                DwnTransportError::Transport(format!("invalid JSON-RPC reply: {error}"))
+            })?;
+            if let Some(error) = json_rpc.get("error") {
+                return Err(DwnTransportError::Rpc(error.to_string()));
+            }
+            let reply = json_rpc["result"]["reply"].clone();
+            let status_value = reply
+                .get("status")
+                .cloned()
+                .ok_or_else(|| DwnTransportError::Rpc("reply is missing status".to_string()))?;
+            let status: Status = serde_json::from_value(status_value)
+                .map_err(|error| DwnTransportError::Rpc(format!("bad status: {error}")))?;
+            let mut body = reply;
+            if let Some(object) = body.as_object_mut() {
+                object.remove("status");
+            }
+            Ok(DwnResponse::new(status, body))
+        })
+    }
 }
 
 #[tokio::test]
@@ -253,7 +321,15 @@ async fn ts_app_completes_connect_against_the_rust_wallet() {
         );
         return;
     };
+    let harness = fixture().await;
     let workdir = tempfile::tempdir().expect("tempdir");
+    write_json(
+        &workdir.path().join("owner-did.json"),
+        &json!({
+            "uri": harness.owner.uri,
+            "document": serde_json::to_value(&harness.owner.document).expect("owner document"),
+        }),
+    );
     let child = spawn_fixture("ts-app", workdir.path(), &prerequisites);
 
     let relay = wait_for_json(&workdir.path().join("relay.json"), FILE_TIMEOUT).await;
@@ -261,6 +337,10 @@ async fn ts_app_completes_connect_against_the_rust_wallet() {
         relay["connectServerUrl"].is_string(),
         "fixture wrote the relay URL"
     );
+    let base_url = relay["baseUrl"]
+        .as_str()
+        .expect("fixture wrote the DWN base URL")
+        .to_string();
     let handoff = wait_for_json(&workdir.path().join("wallet-uri.json"), FILE_TIMEOUT).await;
     let wallet_uri = handoff["walletUri"]
         .as_str()
@@ -309,16 +389,79 @@ async fn ts_app_completes_connect_against_the_rust_wallet() {
     let evidence = handshake
         .verify_selection(&wallet_symbols)
         .expect("selection matches");
-    let (approval, delegate_signer) = minted_wallet_approval();
-    let delegate_did = approval.delegate_did.clone();
-    let grant_count = approval.delegate_grants.len();
-    let revocation_count = approval.session_revocations.len();
+    let wallet_epk = evidence.wallet_epk().clone();
+
+    let http = Arc::new(ReqwestRelayHttp::new());
+    let transport = Arc::new(TsDwnHttpTransport::new(base_url, http.clone()));
+    let backend = Arc::new(NativePermissionBackend::new(
+        harness.processor.clone(),
+        harness.signer.clone(),
+    ));
+    let api = ConnectApprovalApi::new(
+        harness.processor.clone(),
+        harness.signer.clone(),
+        harness.key_manager.clone(),
+        backend,
+    )
+    .with_transport(transport);
+
+    let refused = api
+        .execute_connect_approval(ExecuteConnectApprovalParams {
+            owner: harness.owner.clone(),
+            request: request.clone(),
+            verified_requester_origin: None,
+            approved_session_ttl_seconds: Some(120.0),
+            approved_module_overrides: Vec::new(),
+            sas_evidence: None,
+        })
+        .await
+        .expect_err("direct_post approval requires SAS evidence");
+    assert_eq!(refused.code(), "sas_evidence_required");
+
+    let output = api
+        .execute_connect_approval(ExecuteConnectApprovalParams {
+            owner: harness.owner.clone(),
+            request: request.clone(),
+            verified_requester_origin: None,
+            approved_session_ttl_seconds: Some(120.0),
+            approved_module_overrides: Vec::new(),
+            sas_evidence: Some(evidence),
+        })
+        .await
+        .expect("approval ceremony succeeds over the TS relay DWN");
+    assert!(output.approval.delegate_did.starts_with("did:jwk:"));
+    assert!(output.approval.delegate_portable_did.is_some());
+    let delegate_did = output.approval.delegate_did.clone();
+    let grant_count = output.approval.delegate_grants.len();
+    let revocation_count = output.approval.session_revocations.len();
+    assert_eq!(grant_count, 2);
+    assert_eq!(revocation_count, 1);
+
+    let response_view = ConnectResponse {
+        provider_did: OWNER.to_string(),
+        delegate_did: delegate_did.clone(),
+        aud: request.client_did.clone(),
+        iat: now_unix_seconds(),
+        exp: now_unix_seconds() + 600,
+        nonce: request.nonce.clone(),
+        state: request.state.clone(),
+        delegate_grants: output.approval.delegate_grants.clone(),
+        delegate_portable_did: output.approval.delegate_portable_did.clone(),
+        session_revocations: output.approval.session_revocations.clone(),
+        authentication_proof: None,
+        response_type: None,
+    };
+    let validated =
+        validate_connect_grants(&response_view, &request.permission_requests, Utc::now())
+            .expect("ceremony grants validate");
+    assert_eq!(validated.len(), grant_count);
+
     let response_jwe = ConnectProvider::seal_approved_response(
         &request,
-        PROVIDER_DID,
-        approval,
-        &delegate_signer,
-        Some(evidence.wallet_epk()),
+        OWNER,
+        output.approval,
+        &output.response_signer,
+        Some(&wallet_epk),
         None,
         now_unix_seconds(),
     )
@@ -337,7 +480,7 @@ async fn ts_app_completes_connect_against_the_rust_wallet() {
     assert!(completed, "the TS app signalled completion");
 
     let result = wait_for_json(&workdir.path().join("ts-result.json"), FILE_TIMEOUT).await;
-    assert_eq!(result["connectedDid"].as_str(), Some(PROVIDER_DID));
+    assert_eq!(result["connectedDid"].as_str(), Some(OWNER));
     assert_eq!(result["delegateDid"].as_str(), Some(delegate_did.as_str()));
     assert_eq!(
         result["delegateGrantCount"].as_u64(),
