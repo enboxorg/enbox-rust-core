@@ -219,6 +219,7 @@ pub async fn poll_relay_complete(
 /// handshake and token routes until the wallet publishes its ephemeral
 /// `walletEpk` and later responds, the user denies, or the poll budget is
 /// exhausted.
+#[derive(Clone)]
 pub struct RelayClientTransport {
     connect_server_url: String,
     wallet_uri: String,
@@ -226,7 +227,7 @@ pub struct RelayClientTransport {
     timeout: Duration,
     http: Arc<dyn RelayHttp>,
     cancellation: Option<CancellationToken>,
-    on_claimed: Option<Box<dyn Fn() + Send + Sync>>,
+    on_claimed: Option<Arc<dyn Fn() + Send + Sync>>,
     request_key: Option<Zeroizing<[u8; 32]>>,
     state: Option<String>,
     request_uri: Option<String>,
@@ -277,7 +278,7 @@ impl RelayClientTransport {
     }
 
     pub fn with_on_claimed(mut self, on_claimed: impl Fn() + Send + Sync + 'static) -> Self {
-        self.on_claimed = Some(Box::new(on_claimed));
+        self.on_claimed = Some(Arc::new(on_claimed));
         self
     }
 

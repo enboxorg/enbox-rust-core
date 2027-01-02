@@ -195,13 +195,16 @@ impl<T: ConnectTransport> ConnectClient<T> {
         self.on_verification_ready = Some(Arc::new(callback));
         self
     }
+}
 
+impl<T: ConnectTransport + Clone + Send + 'static> ConnectClient<T> {
     /// Executes one connect handshake and returns the delegated credentials,
     /// or `None` when the user denied the request in the wallet. A transport
     /// that requires the pre-approval SAS handshake must have an
     /// `on_verification_ready` callback, and a response arriving without that
     /// verified handshake is refused. After a successful open the completion
-    /// marker is fired best-effort.
+    /// marker is fired on a detached task so `connect()` returns promptly; its
+    /// failures are swallowed.
     pub async fn connect(
         &mut self,
         params: ConnectClientParams,
@@ -224,7 +227,7 @@ impl<T: ConnectTransport> ConnectClient<T> {
         let Some(result) = self.exchange(params).await? else {
             return Ok(None);
         };
-        let _ = self.transport.confirm_complete().await;
+        spawn_completion_signal(self.transport.clone());
         Ok(Some(result))
     }
 
@@ -415,6 +418,18 @@ impl<T: ConnectTransport> ConnectClient<T> {
     }
 }
 
+/// Fires the observational completion marker on a detached task so a slow or
+/// hung relay cannot delay returning the opened session. Failures are ignored:
+/// the marker proves nothing beyond liveness.
+fn spawn_completion_signal<T>(mut transport: T)
+where
+    T: ConnectTransport + Send + 'static,
+{
+    tokio::spawn(async move {
+        let _ = transport.confirm_complete().await;
+    });
+}
+
 fn random_bytes_32() -> Result<[u8; 32], ConnectClientError> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|_| {
@@ -465,6 +480,12 @@ mod tests {
     const PROVIDER_DID: &str = "did:example:provider";
     const RELAY_CALLBACK_URL: &str = "https://relay.example/connect/callback";
 
+    async fn yield_spawned_tasks() {
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+    }
+
     fn test_grants() -> Vec<Value> {
         vec![
             json!({"recordId": "grant-1", "encodedData": "ZW5jb2RlZC1ncmFudC0x"}),
@@ -485,9 +506,10 @@ mod tests {
         ]
     }
 
-    type WalletHandler = Box<dyn Fn(&str) -> (String, Vec<X25519PublicJwk>) + Send + Sync>;
-    type ProfileFactory = Box<dyn Fn() -> ConnectRequestProfile + Send + Sync>;
+    type WalletHandler = Arc<dyn Fn(&str) -> (String, Vec<X25519PublicJwk>) + Send + Sync>;
+    type ProfileFactory = Arc<dyn Fn() -> ConnectRequestProfile + Send + Sync>;
 
+    #[derive(Clone)]
     struct LoopbackTransport {
         requires_handshake: bool,
         profile: ProfileFactory,
@@ -495,6 +517,7 @@ mod tests {
         handoff: Option<WalletUriHandoff>,
         pending: Option<(String, Vec<X25519PublicJwk>)>,
         confirm_complete_calls: Arc<AtomicUsize>,
+        confirm_complete_hangs: bool,
     }
 
     impl LoopbackTransport {
@@ -507,11 +530,12 @@ mod tests {
             (
                 Self {
                     requires_handshake,
-                    profile: Box::new(profile),
-                    handler: Box::new(handler),
+                    profile: Arc::new(profile),
+                    handler: Arc::new(handler),
                     handoff: None,
                     pending: None,
                     confirm_complete_calls: counter.clone(),
+                    confirm_complete_hangs: false,
                 },
                 counter,
             )
@@ -559,7 +583,13 @@ mod tests {
             &'a mut self,
         ) -> ConnectTransportFuture<'a, ConnectTransportResult<()>> {
             self.confirm_complete_calls.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Ok(()) })
+            let hangs = self.confirm_complete_hangs;
+            Box::pin(async move {
+                if hangs {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            })
         }
     }
 
@@ -733,6 +763,7 @@ mod tests {
         assert_eq!(result.delegate_portable_did.uri(), delegate_uri);
         assert_eq!(result.delegate_grants, test_grants());
         assert_eq!(result.session_revocations, test_revocations());
+        yield_spawned_tasks().await;
         assert_eq!(confirm_calls.load(Ordering::SeqCst), 1);
     }
 
@@ -970,6 +1001,7 @@ mod tests {
             result.delegate_portable_did.document(),
             &serde_json::to_value(&local.document).unwrap()
         );
+        yield_spawned_tasks().await;
         assert_eq!(confirm_calls.load(Ordering::SeqCst), 1);
     }
 
@@ -1155,5 +1187,32 @@ mod tests {
             .expect("approved connect");
         assert_eq!(result.connected_did, PROVIDER_DID);
         assert_eq!(*received_handoff.lock().unwrap(), Some(handoff));
+    }
+
+    #[tokio::test]
+    async fn connect_returns_without_waiting_for_a_hung_completion_signal() {
+        let (mut transport, confirm_calls) = relay_loopback(|jwe, request_key| {
+            let approved = approve_with_minted_delegate(jwe, request_key, PROVIDER_DID, None);
+            (approved.response_jwe, vec![approved.wallet_epk])
+        });
+        transport.confirm_complete_hangs = true;
+        let mut client = ConnectClient::new(transport).with_on_verification_ready(|_| Ok(()));
+
+        let started = std::time::Instant::now();
+        let result = client
+            .connect(ConnectClientParams {
+                app_name: "Hung Completion App".to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .expect("approved connect");
+        assert_eq!(result.connected_did, PROVIDER_DID);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "connect must not wait for the completion signal"
+        );
+        yield_spawned_tasks().await;
+        assert_eq!(confirm_calls.load(Ordering::SeqCst), 1);
     }
 }
